@@ -1,6 +1,6 @@
 [package]
 name = "nexoravault"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["NexoraHost"]
@@ -44,6 +44,11 @@ regex = "1"
 subtle = "2"
 mimalloc = { version = "0.1", default-features = false }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
+# E-Mail-Import (IMAP)
+async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
+mail-parser = "0.11"
 
 [dev-dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }

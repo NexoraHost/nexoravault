@@ -14,7 +14,9 @@ mod extract;
 mod features;
 mod keybackup;
 mod mail;
+mod mailimport;
 mod matching;
+mod mirror;
 mod net;
 mod paperless;
 mod pdf;
@@ -24,6 +26,7 @@ mod spaces;
 mod state;
 mod storage;
 mod users;
+mod views;
 mod web;
 
 use anyhow::Context;
@@ -122,7 +125,7 @@ async fn run() -> anyhow::Result<()> {
         tracing::warn!("Verschlüsselung ist AUS – Dokumente liegen unverschlüsselt in {}", cfg.data_dir.display());
     }
 
-    let state = AppState { db, cfg: Arc::new(cfg), vault, worker: Default::default(), login_attempts: Default::default(), write_lock: Default::default() };
+    let state = AppState { db, cfg: Arc::new(cfg), vault, worker: Default::default(), login_attempts: Default::default(), write_lock: Default::default(), mirror: Default::default(), mail_wake: Default::default() };
 
     // Kommandozeile: Passwort zurücksetzen, falls man sich ausgesperrt hat.
     if args.first().map(String::as_str) == Some("reset-password") {
@@ -161,6 +164,8 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(process::run(state.clone()));
     tokio::spawn(mail::reminder_loop(state.clone()));
     tokio::spawn(housekeeping(state.clone()));
+    tokio::spawn(mirror::run(state.clone()));
+    tokio::spawn(mailimport::run(state.clone()));
 
     let listen: SocketAddr = state.cfg.listen.parse().with_context(|| format!("NV_LISTEN ungültig: {}", state.cfg.listen))?;
     let app = router(state.clone());
@@ -237,6 +242,8 @@ async fn status(State(state): State<AppState>, mut parts: axum::http::request::P
         "setup_needed": false,
         "tools": process::tools(),
         "encrypted": encrypted,
+        // Ablage-Ordner (Speicherpfade): nur ohne Verschlüsselung; Ort nur für Admins
+        "ablage": {"available": mirror::available(&state), "dir": if user.is_admin { Some(state.cfg.mirror_dir.display().to_string()) } else { None }},
         // Erinnerung „Notfall-Schlüssel sichern“ nur für Admins, nur bei Verschlüsselung
         "key_backup_needed": user.is_admin && encrypted && !keybackup::is_confirmed(&state).await,
     }))
@@ -261,11 +268,23 @@ fn router(state: AppState) -> Router {
         .route("/spaces/{id}/members", get(spaces::members))
         .route("/spaces/{id}/members/{user}", put(spaces::set_member).delete(spaces::remove_member))
         .route("/spaces/{id}/meta", get(spaces::meta_all))
+        .route("/spaces/{id}/mirror", put(spaces::set_mirror))
+        .route("/path-preview", post(spaces::path_preview))
+        .route("/views", get(views::list).post(views::create))
+        .route("/views/{id}", put(views::update).delete(views::delete))
+        .route("/mail-import", get(mailimport::overview))
+        .route("/mail-import/accounts", post(mailimport::create_account))
+        .route("/mail-import/accounts/{id}", put(mailimport::update_account).delete(mailimport::delete_account))
+        .route("/mail-import/accounts/{id}/test", post(mailimport::test_account))
+        .route("/mail-import/accounts/{id}/run", post(mailimport::run_now))
+        .route("/mail-import/rules", post(mailimport::create_rule))
+        .route("/mail-import/rules/{id}", put(mailimport::update_rule).delete(mailimport::delete_rule))
         .route("/spaces/{id}/audit", get(audit::list))
         .route("/spaces/{id}/match-test", post(spaces::meta_test))
         .route("/spaces/{id}/{kind}", post(spaces::meta_create))
         .route("/spaces/{id}/{kind}/{item}", put(spaces::meta_update).delete(spaces::meta_delete))
         .route("/documents", get(documents::list).post(documents::upload).layer(DefaultBodyLimit::max(max)))
+        .route("/documents/bulk", post(documents::bulk))
         .route("/documents/{id}", get(documents::get).put(documents::update).delete(documents::delete))
         .route("/documents/{id}/file", get(documents::file))
         .route("/documents/{id}/thumb", get(documents::thumb))

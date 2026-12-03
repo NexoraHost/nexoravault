@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { Copy as CopyIcon, FileQuestion, TrendingUp, X, AlertTriangle, ArrowRight, CalendarClock, FileText, Handshake, Loader2, Wallet } from 'lucide-react'
-import { api, type Notice, type Overview as OverviewData } from '../api'
-import { useApp } from '../app'
+import { api, type DocRow, type Notice, type Overview as OverviewData, type SavedView } from '../api'
+import { useApp, useViews } from '../app'
 import { CATEGORIES, daysUntil, fmtDate, fmtMoney, relDays } from '../format'
 import { Badge, Card, CardHeader, cx, Empty, Loading, PageHeader, useToast } from '../ui'
 import { DocThumb } from './Documents'
@@ -47,6 +47,7 @@ export default function Overview() {
       </div>
 
       <Notices />
+      <ViewCards />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
         <Card className="lg:col-span-3">
@@ -205,6 +206,66 @@ function Notices() {
         })}
       </ul>
       {items.length > 6 && <p className="border-t border-line px-5 py-2 text-xs text-muted">… und {items.length - 6} weitere</p>}
+    </Card>
+  )
+}
+
+/** Gespeicherte Ansichten mit den neuesten Dokumenten (wie die Dashboard-Ansichten in Paperless) */
+function ViewCards() {
+  const views = useViews().filter((v) => v.on_overview)
+  if (!views.length) return null
+  return (
+    <div className={cx('mb-6 grid grid-cols-1 gap-6', views.length > 1 && 'lg:grid-cols-2')}>
+      {views.map((v) => (
+        <ViewCard key={v.id} view={v} />
+      ))}
+    </div>
+  )
+}
+
+function ViewCard({ view }: { view: SavedView }) {
+  const { space, revision } = useApp()
+  const [data, setData] = useState<{ total: number; items: DocRow[] } | null>(null)
+  useEffect(() => {
+    const p = new URLSearchParams(view.query)
+    if (space) p.set('space', space)
+    p.set('per_page', '5')
+    api<{ total: number; items: DocRow[] }>('/documents?' + p.toString())
+      .then(setData)
+      .catch(() => setData({ total: 0, items: [] }))
+  }, [view.query, space, revision])
+  const link = `/documents?${view.query}${view.query ? '&' : ''}view=${view.id}`
+  return (
+    <Card>
+      <CardHeader
+        title={view.name}
+        subtitle={data ? `${data.total} ${data.total === 1 ? 'Dokument' : 'Dokumente'}` : undefined}
+        actions={
+          <Link to={link} className="flex items-center gap-1 text-sm text-muted hover:text-fg">
+            Alle <ArrowRight className="size-3.5" />
+          </Link>
+        }
+      />
+      {!data ? (
+        <div className="h-24" />
+      ) : data.items.length === 0 ? (
+        <p className="px-5 py-6 text-sm text-muted">Nichts – alles erledigt.</p>
+      ) : (
+        <ul className="divide-y divide-line">
+          {data.items.map((d) => (
+            <li key={d.id}>
+              <Link to={`/documents/${d.id}`} className="flex items-center gap-3 px-5 py-2.5 hover:bg-surface-2/50">
+                <DocThumb id={d.id} hasThumb={d.has_thumb} mime={d.mime} className="h-10 w-8 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium">{d.title}</div>
+                  <div className="truncate text-xs text-muted">{[d.correspondent, d.doc_type].filter(Boolean).join(' · ') || d.original_name}</div>
+                </div>
+                <span className="shrink-0 text-xs tabular-nums text-muted">{fmtDate(d.doc_date)}</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
     </Card>
   )
 }

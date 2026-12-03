@@ -385,6 +385,8 @@ pub struct Assignment {
     pub correspondent: Option<String>,
     pub doc_type: Option<String>,
     pub tags: Vec<String>,
+    /// Speicherpfad – nur über feste Regeln (nicht gelernt)
+    pub storage_path: Option<String>,
 }
 
 /// Feste Regeln zuerst, dann der gelernte Vorschlag (nur für Einträge mit „automatisch“).
@@ -394,11 +396,17 @@ pub async fn assign(db: &SqlitePool, space: &str, title: &str, content: &str) ->
     let corr_rules = rules(db, "correspondents", space).await?;
     let type_rules = rules(db, "doc_types", space).await?;
     let tag_rules = rules(db, "tags", space).await?;
+    let path_rules = rules(db, "storage_paths", space).await?;
     // Regeln prüfen kostet Rechenzeit → nicht im Async-Thread
     let (mut out, text, corr_rules, type_rules, tag_rules) = tokio::task::spawn_blocking(move || {
         let norm = normalize(&text);
         let first = |rules: &[Rule]| rules.iter().filter(|r| matches(r, &text, &norm)).max_by_key(|r| r.text.chars().count()).map(|r| r.id.clone());
-        let out = Assignment { correspondent: first(&corr_rules), doc_type: first(&type_rules), tags: tag_rules.iter().filter(|r| matches(r, &text, &norm)).map(|r| r.id.clone()).collect() };
+        let out = Assignment {
+            correspondent: first(&corr_rules),
+            doc_type: first(&type_rules),
+            tags: tag_rules.iter().filter(|r| matches(r, &text, &norm)).map(|r| r.id.clone()).collect(),
+            storage_path: first(&path_rules),
+        };
         (out, text, corr_rules, type_rules, tag_rules)
     })
     .await?;

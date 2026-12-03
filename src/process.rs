@@ -298,9 +298,10 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     if let Some(a) = assignment {
-        sqlx::query("UPDATE documents SET correspondent_id = COALESCE(correspondent_id, ?), doc_type_id = COALESCE(doc_type_id, ?) WHERE id = ?")
+        sqlx::query("UPDATE documents SET correspondent_id = COALESCE(correspondent_id, ?), doc_type_id = COALESCE(doc_type_id, ?), storage_path_id = COALESCE(storage_path_id, ?) WHERE id = ?")
             .bind(&a.correspondent)
             .bind(&a.doc_type)
+            .bind(&a.storage_path)
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -310,6 +311,7 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
     }
     crate::documents::reindex_conn(&mut tx, id).await?;
     tx.commit().await?;
+    crate::mirror::touch(state);
     Ok(())
 }
 

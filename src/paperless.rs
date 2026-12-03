@@ -168,8 +168,9 @@ fn paperless_rule(item: &Value) -> Option<MatchRule> {
     })
 }
 
-async fn map_meta(state: &AppState, client: &Client, space: &str, path: &str, meta: Meta) -> anyhow::Result<HashMap<i64, String>> {
+async fn map_meta(state: &AppState, client: &Client, space: &str, path: &str, meta: Meta) -> anyhow::Result<(HashMap<i64, String>, usize)> {
     let mut map = HashMap::new();
+    let mut new = 0;
     for item in client.all(path).await? {
         let (Some(pid), Some(name)) = (id_of(&item["id"]), item["name"].as_str()) else { continue };
         let name: String = name.trim().chars().take(60).collect();
@@ -178,8 +179,22 @@ async fn map_meta(state: &AppState, client: &Client, space: &str, path: &str, me
         }
         let color = item["color"].as_str();
         let (ours, created) = insert_meta_new(&state.db, space, meta, &name, color).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        new += created as usize;
+        // Schon vorhandener Speicherpfad mit Standardvorlage: Vorlage aus Paperless übernehmen
+        if let (false, Meta::Paths, Some(path)) = (created, meta, item["path"].as_str()) {
+            let path = path.trim();
+            if path != crate::mirror::DEFAULT_TEMPLATE && crate::mirror::validate(path).is_ok() {
+                sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ? AND path = ?").bind(path).bind(&ours).bind(crate::mirror::DEFAULT_TEMPLATE).execute(&state.db).await?;
+            }
+        }
         // Zuordnungsregel aus Paperless übernehmen (nur bei neu angelegten Einträgen)
         if created {
+            // Speicherpfad: Vorlage übernehmen, wenn wir sie verstehen
+            if let (Meta::Paths, Some(path)) = (meta, item["path"].as_str()) {
+                let path = path.trim();
+                let path = if crate::mirror::validate(path).is_ok() { path } else { crate::mirror::DEFAULT_TEMPLATE };
+                sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(path).bind(&ours).execute(&state.db).await?;
+            }
             if let Some(rule) = paperless_rule(&item) {
                 if let Err(e) = set_rule(&state.db, meta, &ours, &rule).await {
                     tracing::warn!("Regel für {name} nicht übernommen: {e}");
@@ -188,7 +203,7 @@ async fn map_meta(state: &AppState, client: &Client, space: &str, path: &str, me
         }
         map.insert(pid, ours);
     }
-    Ok(map)
+    Ok((map, new))
 }
 
 async fn bump(state: &AppState, job: &str, col: &str) {
@@ -196,9 +211,19 @@ async fn bump(state: &AppState, job: &str, col: &str) {
 }
 
 async fn run(state: &AppState, job: &str, space: &str, user: &str, client: Client) -> anyhow::Result<()> {
-    let tags = map_meta(state, &client, space, "/api/tags/", Meta::Tags).await?;
-    let correspondents = map_meta(state, &client, space, "/api/correspondents/", Meta::Correspondents).await?;
-    let types = map_meta(state, &client, space, "/api/document_types/", Meta::Types).await?;
+    let (tags, nt) = map_meta(state, &client, space, "/api/tags/", Meta::Tags).await?;
+    let (correspondents, nc) = map_meta(state, &client, space, "/api/correspondents/", Meta::Correspondents).await?;
+    let (types, ny) = map_meta(state, &client, space, "/api/document_types/", Meta::Types).await?;
+    // Ältere Paperless-Versionen kennen keine Speicherpfade
+    let (paths, np) = map_meta(state, &client, space, "/api/storage_paths/", Meta::Paths).await.unwrap_or_default();
+    let summary = format!(
+        "Zugeordnet: {} Schlagwörter ({nt} neu), {} Absender ({nc} neu), {} Dokumentarten ({ny} neu), {} Speicherpfade ({np} neu)",
+        tags.len(),
+        correspondents.len(),
+        types.len(),
+        paths.len()
+    );
+    let _ = sqlx::query("UPDATE import_jobs SET summary = ? WHERE id = ?").bind(&summary).bind(job).execute(&state.db).await;
     let mut errors = Vec::new();
     for page in 1..=100_000 {
         let v = client.json(&format!("/api/documents/?page_size=25&page={page}&ordering=id")).await?;
@@ -210,7 +235,7 @@ async fn run(state: &AppState, job: &str, space: &str, user: &str, client: Clien
                 bump(state, job, "skipped").await;
                 continue;
             }
-            match import_one(state, &client, space, user, d, pid, &tags, &correspondents, &types).await {
+            match import_one(state, &client, space, user, d, pid, &tags, &correspondents, &types, &paths).await {
                 Ok(true) => bump(state, job, "imported").await,
                 Ok(false) => bump(state, job, "skipped").await,
                 Err(e) => {
@@ -243,6 +268,7 @@ async fn import_one(
     tags: &HashMap<i64, String>,
     correspondents: &HashMap<i64, String>,
     types: &HashMap<i64, String>,
+    paths: &HashMap<i64, String>,
 ) -> anyhow::Result<bool> {
     let original = client.bytes(&format!("/api/documents/{pid}/download/?original=true")).await?;
     let archive = if d["archived_file_name"].as_str().is_some_and(|s| !s.is_empty()) { client.bytes(&format!("/api/documents/{pid}/download/")).await.ok() } else { None };
@@ -257,6 +283,7 @@ async fn import_one(
         doc_date: date,
         correspondent_id: id_of(&d["correspondent"]).and_then(|c| correspondents.get(&c).cloned()),
         doc_type_id: id_of(&d["document_type"]).and_then(|t| types.get(&t).cloned()),
+        storage_path_id: id_of(&d["storage_path"]).and_then(|t| paths.get(&t).cloned()),
         tag_ids: d["tags"].as_array().map(|a| a.iter().filter_map(id_of).filter_map(|t| tags.get(&t).cloned()).collect()).unwrap_or_default(),
         notes,
         source: "paperless",
@@ -287,6 +314,7 @@ pub struct JobRow {
     skipped: i64,
     failed: i64,
     message: String,
+    summary: String,
     created_at: String,
     finished_at: Option<String>,
 }
@@ -298,7 +326,7 @@ pub struct JobsQuery {
 
 pub async fn jobs(State(state): State<AppState>, user: CurrentUser, Query(q): Query<JobsQuery>) -> ApiResult<Json<Vec<JobRow>>> {
     let rows = sqlx::query_as(
-        "SELECT id, space_id, kind, source, status, total, imported, skipped, failed, message, created_at, finished_at FROM import_jobs
+        "SELECT id, space_id, kind, source, status, total, imported, skipped, failed, message, summary, created_at, finished_at FROM import_jobs
          WHERE space_id IN (SELECT space_id FROM space_members WHERE user_id = ? AND role = 'owner') AND (? IS NULL OR space_id = ?)
          ORDER BY created_at DESC LIMIT 20",
     )

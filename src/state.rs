@@ -19,6 +19,8 @@ pub struct Config {
     pub ocr_languages: String,
     /// Nur für neue Installationen: verschlüsselt speichern? (Standard: ja)
     pub encryption: Option<bool>,
+    /// Lesbarer Ablage-Ordner (Speicherpfade); Standard: `<data>/ablage`
+    pub mirror_dir: PathBuf,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -29,8 +31,10 @@ impl Config {
     pub fn from_env() -> Self {
         let listen = env("NV_LISTEN").unwrap_or_else(|| "127.0.0.1:8090".into());
         let public_url = env("NV_PUBLIC_URL").unwrap_or_else(|| format!("http://{listen}")).trim_end_matches('/').to_string();
+        let data_dir: PathBuf = env("NV_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| "/var/lib/nexoravault".into());
         Self {
-            data_dir: env("NV_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| "/var/lib/nexoravault".into()),
+            mirror_dir: env("NV_ABLAGE_DIR").map(PathBuf::from).unwrap_or_else(|| data_dir.join("ablage")),
+            data_dir,
             key_file: env("NV_KEY_FILE").map(PathBuf::from).unwrap_or_else(|| "/etc/nexoravault/key".into()),
             secure_cookie: env("NV_SECURE_COOKIE").map(|v| v != "false" && v != "0").unwrap_or(public_url.starts_with("https://")),
             max_upload_bytes: env("NV_MAX_UPLOAD_MB").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100) * 1024 * 1024,
@@ -54,6 +58,10 @@ pub struct AppState {
     /// Größere Schreibvorgänge (neues Dokument, Verarbeitung) nacheinander statt gleichzeitig:
     /// SQLite kann ohnehin nur einen Schreiber – so wartet niemand in der Datenbank.
     pub write_lock: Arc<Mutex<()>>,
+    /// Weckt den Abgleich des Ablage-Ordners auf.
+    pub mirror: Arc<Notify>,
+    /// Weckt den E-Mail-Abruf auf ("Jetzt abrufen").
+    pub mail_wake: Arc<Notify>,
 }
 
 pub fn now() -> String {

@@ -18,7 +18,11 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - Volltextsuche, die auch **Wortteile** findet („versicherung“ → „Hausratversicherung“), mit „genauer Phrase“, `-ausschließen` und Treffer-Ausschnitten – durchsucht Text, Titel, Notizen, Schlagwörter, Absender und Art
 - **Automatische Zuordnung wie in Paperless:** Schlagwörter, Absender und Dokumentart per Regel (eines der Wörter, alle Wörter, exakt, regulärer Ausdruck, ungefähr) oder **selbstlernend** aus deinen bereits geprüften Dokumenten; Regeln lassen sich direkt an Beispieltext testen
 - Posteingang-Schlagwort für alles, was noch geprüft werden muss; Dokumentdatum wird automatisch erkannt
-- Filter nach Schlagwort, Absender, Dokumentart und Datum
+- Dokumentenliste wie in Paperless: Liste oder Kacheln, Spalten wählbar, Sortieren per Klick, Mehrfach-Filter (Schlagwörter mit „und/oder/ohne“, Absender, Art, Speicherpfad, Datum, hinzugefügt)
+- **Gespeicherte Ansichten** in der Seitenleiste und auf der Übersicht („Offene Rechnungen“, „Steuer 2026“ …)
+- **Massenbearbeitung:** mehrere Dokumente auswählen und Schlagwörter, Absender, Art oder Speicherpfad setzen, neu verarbeiten oder löschen
+- **Speicherpfade** (`{correspondent}/{created_year}/{title}`) und ein lesbarer **Ablage-Ordner**: bei unverschlüsselter Speicherung liegen die Dateien zusätzlich sortiert wie im Explorer – ideal für die NAS-Freigabe
+- **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Schlagwörter festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
 - Vorschau direkt im Browser, auch am Handy
 
 **Verträge & Kosten**
@@ -32,7 +36,7 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - Erinnerung per E-Mail und als **Kalender-Abo** (Handy, Google, Outlook, Apple)
 
 **Für Familie und Team**
-- Bereiche wie „Privat“, „Familie“ oder „Firma“ – jeder sieht nur, wozu er eingeladen ist
+- Bereiche wie „Privat“, „Familie“ oder „Firma“ – jeder sieht nur, wozu er eingeladen ist. Ein privater Bereich ist nur für dich, ein geteilter Bereich ist der gemeinsame Ordner für alle, die du einlädst
 - Rollen: Besitzer, Bearbeiten, Nur ansehen
 - Protokoll, wer wann welches Dokument geöffnet hat
 
@@ -141,8 +145,12 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_OCR_LANGUAGES` | `deu+eng` | Sprachen der Texterkennung |
 | `NV_TRUST_PROXY` | automatisch | Client-IP aus `X-Real-IP`/`X-Forwarded-For` übernehmen (automatisch: nur von Proxys auf demselben Server) |
 | `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off` |
+| `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
+| `NV_MAIL_CA_FILE` | – | Zusätzliche CA (PEM) für eigene Mailserver mit selbst signiertem Zertifikat |
 
-E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail*.
+E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail-Versand*, Postfächer für den Import unter *Einstellungen → E-Mail-Import*. Bei Gmail, GMX, iCloud & Co. brauchst du dafür ein **App-Passwort**.
+
+**Ablage-Ordner:** Bereich öffnen (*Einstellungen → Bereiche*) und „Ablage-Ordner“ einschalten. Die Dateien liegen dann unter `ablage/<Bereich>/…` im Datenverzeichnis (Docker: `/data/ablage`) als Hardlinks – sie belegen keinen zusätzlichen Platz. NexoraVault hält den Ordner aktuell; dort nichts selbst ablegen, Änderungen gehören in die Oberfläche.
 
 Passwort vergessen? Auf dem Server: `sudo -u nexoravault nexoravault reset-password <benutzername>` (Docker: `docker exec nexoravault nexoravault reset-password <benutzername>`)
 

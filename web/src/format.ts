@@ -4,6 +4,18 @@ export function fmtDate(d: string | null | undefined): string {
   return `${day}.${m}.${y}`
 }
 
+/** „gerade eben“, „vor 3 Std.“, „vor 2 Tagen“ – für Zeitstempel (ISO, UTC) */
+export function fmtAgo(d: string | null | undefined): string {
+  if (!d) return '–'
+  const s = (Date.now() - new Date(d).getTime()) / 1000
+  if (!isFinite(s)) return '–'
+  if (s < 90) return 'gerade eben'
+  if (s < 3600) return `vor ${Math.round(s / 60)} Min.`
+  if (s < 86400) return `vor ${Math.round(s / 3600)} Std.`
+  const days = Math.round(s / 86400)
+  return days === 1 ? 'gestern' : `vor ${days} Tagen`
+}
+
 export function fmtMoney(cents: number): string {
   return (cents / 100).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' })
 }

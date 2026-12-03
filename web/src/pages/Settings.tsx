@@ -2,19 +2,21 @@ import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { Calculator, Cpu, Lightbulb, Moon, CalendarPlus, Check, Download, FolderOpen, Inbox, Printer, Sheet, Wand2, Copy, Database, FolderLock, KeyRound, LogOut, Mail, Plus, ShieldCheck, Trash2, UserPlus, Users } from 'lucide-react'
 import { api, loadFeatures, type FeatureInfo, type Features, type MatchAlgo, type MetaItem, type Space } from '../api'
+import MailImportTab from './MailImport'
 import { useFeatures } from '../features'
 import { invalidateMeta, useApp, useMeta } from '../app'
-import { fmtDate } from '../format'
+import { fmtAgo, fmtDate } from '../format'
 import { Badge, Button, Card, CardHeader, confirmAction, cx, Field, Input, Modal, PageHeader, Select, TagChip, Textarea, useToast } from '../ui'
 
 const TABS = [
   { id: 'account', label: 'Mein Konto' },
   { id: 'spaces', label: 'Bereiche & Teilen' },
+  { id: 'mailimport', label: 'E-Mail-Import' },
   { id: 'import', label: 'Import & Export' },
   { id: 'features', label: 'Funktionen', admin: true },
   { id: 'security', label: 'Sicherheit', admin: true },
   { id: 'users', label: 'Nutzer', admin: true },
-  { id: 'mail', label: 'E-Mail', admin: true },
+  { id: 'mail', label: 'E-Mail-Versand', admin: true },
   { id: 'about', label: 'Über' },
 ]
 
@@ -38,6 +40,7 @@ export default function Settings() {
       </div>
       {tab === 'account' && <Account />}
       {tab === 'spaces' && <Spaces />}
+      {tab === 'mailimport' && <MailImportTab />}
       {tab === 'import' && (
         <div className="space-y-6">
           <Export />
@@ -146,12 +149,23 @@ function Account() {
                   Google übernimmt neue Fristen nach einigen Stunden (Google bestimmt, wie oft es nachschaut) und zeigt bei abonnierten Kalendern keine eigenen Erinnerungen an – dafür sorgen die E-Mail-Erinnerungen von NexoraVault. Auf dem Handy: einmal am Computer verbinden, dann erscheint der Kalender automatisch auch in der Google-Kalender-App.
                 </p>
               </>
+            ) : me.calendar ? (
+              <>
+                <div className={cx('flex items-start gap-3 rounded-lg border px-3.5 py-3', me.calendar.last_fetch ? 'border-ok/30 bg-ok/10' : 'border-warn/30 bg-warn/10')}>
+                  <span className={cx('mt-1.5 size-2.5 shrink-0 rounded-full', me.calendar.last_fetch ? 'bg-ok' : 'bg-warn')} />
+                  <div className="min-w-0">
+                    <div className="font-medium">{me.calendar.last_fetch ? `Verbunden mit ${me.calendar.client || 'einer Kalender-App'}` : 'Link erzeugt – noch nicht abgerufen'}</div>
+                    <div className="text-xs text-muted">
+                      {me.calendar.last_fetch
+                        ? `Zuletzt abgerufen ${fmtAgo(me.calendar.last_fetch)} · eingerichtet am ${fmtDate(me.calendar.created_at)}`
+                        : 'Noch keine Kalender-App hat den Link geholt. Wurde er nicht eingetragen? Dann einfach einen neuen erzeugen.'}
+                    </div>
+                  </div>
+                </div>
+                <p className="text-xs text-muted">Der Link wird aus Sicherheitsgründen nur einmal angezeigt. Für ein weiteres Gerät: neuen Link erzeugen und überall neu eintragen – der alte hört dann auf zu funktionieren.</p>
+              </>
             ) : (
-              <p className="text-muted">
-                {me.has_calendar
-                  ? 'Ein Kalender ist verbunden. Für ein weiteres Gerät oder Google: neuen Link erzeugen (der alte hört dann auf zu funktionieren).'
-                  : 'Erzeuge einen persönlichen Link – danach mit einem Klick zu Google Kalender hinzufügen.'}
-              </p>
+              <p className="text-muted">Erzeuge einen persönlichen Link – danach mit einem Klick zu Google Kalender hinzufügen.</p>
             )}
             <div className="flex flex-wrap gap-2">
               <Button variant="secondary" icon={<CalendarPlus className="size-4" />} onClick={newCal}>
@@ -375,12 +389,14 @@ function SpaceDetail({ space }: { space: Space }) {
         )}
       </Card>
       {meta && (
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
           <MetaList title="Schlagwörter" spaceId={space.id} kind="tags" items={meta.tags} onChange={reload} canEdit={space.role !== 'viewer'} />
           <MetaList title="Absender" spaceId={space.id} kind="correspondents" items={meta.correspondents} onChange={reload} canEdit={space.role !== 'viewer'} />
           <MetaList title="Dokumentarten" spaceId={space.id} kind="types" items={meta.types} onChange={reload} canEdit={space.role !== 'viewer'} />
+          <MetaList title="Speicherpfade" spaceId={space.id} kind="paths" items={meta.paths} onChange={reload} canEdit={space.role !== 'viewer'} />
         </div>
       )}
+      <MirrorCard space={space} />
       <Modal open={!!audit} onClose={() => setAudit(null)} title={`Protokoll: ${space.name}`} wide>
         <p className="mb-3 text-sm text-muted">Wer hat wann Dokumente angesehen, heruntergeladen, geändert oder gelöscht (letzte 500 Einträge, 2 Jahre aufbewahrt).</p>
         <table className="w-full text-sm">
@@ -428,6 +444,8 @@ const ALGOS: { id: MatchAlgo; label: string; hint: string }[] = [
 const COLORS = ['#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#84cc16', '#f59e0b', '#f97316', '#ef4444', '#ec4899', '#64748b']
 
 function algoLabel(i: MetaItem) {
+  if (i.path !== null && (i.match_algo === 'none' || i.match_algo === 'auto')) return `${i.path} · nur von Hand`
+  if (i.path !== null) return `${i.path} · ${ALGOS.find((a) => a.id === i.match_algo)?.label}: ${i.match_text || '–'}`
   if (i.match_algo === 'auto' || i.match_algo === 'none') return ALGOS.find((a) => a.id === i.match_algo)!.label
   return `${ALGOS.find((a) => a.id === i.match_algo)?.label}: ${i.match_text || '–'}`
 }
@@ -438,7 +456,9 @@ function MetaEditor({ spaceId, kind, item, onClose, onSaved }: { spaceId: string
   const init = item === 'new' ? null : item
   const [name, setName] = useState(init?.name ?? '')
   const [color, setColor] = useState(init?.color ?? COLORS[Math.floor(Math.random() * COLORS.length)])
-  const [algo, setAlgo] = useState<MatchAlgo>(init?.match_algo ?? 'auto')
+  const isPath = kind === 'paths'
+  const [algo, setAlgo] = useState<MatchAlgo>(init?.match_algo ?? (isPath ? 'none' : 'auto'))
+  const [path, setPath] = useState(init?.path ?? '{correspondent}/{created_year}/{title}')
   const [text, setText] = useState(init?.match_text ?? '')
   const [insensitive, setInsensitive] = useState(init?.match_insensitive ?? true)
   const [inbox, setInbox] = useState(init?.is_inbox ?? false)
@@ -452,7 +472,7 @@ function MetaEditor({ spaceId, kind, item, onClose, onSaved }: { spaceId: string
     e.preventDefault()
     setBusy(true)
     try {
-      const body = { name: name.trim(), color: kind === 'tags' ? color : null, ...rule }
+      const body = { name: name.trim(), color: kind === 'tags' ? color : null, ...(isPath ? { path: path.trim() } : {}), ...rule }
       if (init) await api(`/spaces/${spaceId}/${kind}/${init.id}`, { method: 'PUT', body })
       else await api(`/spaces/${spaceId}/${kind}`, { body })
       onSaved()
@@ -501,9 +521,10 @@ function MetaEditor({ spaceId, kind, item, onClose, onSaved }: { spaceId: string
             </div>
           </Field>
         )}
+        {isPath && <PathTemplate value={path} onChange={setPath} />}
         <Field label="Automatisch zuordnen" hint={ALGOS.find((a) => a.id === algo)?.hint}>
           <Select value={algo} onChange={(e) => { setAlgo(e.target.value as MatchAlgo); setResult(null) }}>
-            {ALGOS.map((a) => (
+            {ALGOS.filter((a) => !isPath || a.id !== 'auto').map((a) => (
               <option key={a.id} value={a.id}>
                 {a.label}
               </option>
@@ -597,6 +618,7 @@ interface Job {
   status: 'running' | 'done' | 'failed'
   total: number
   imported: number
+  summary: string
   skipped: number
   failed: number
   message: string
@@ -683,6 +705,7 @@ function Import() {
                 <div className="text-xs text-muted">
                   {j.imported} übernommen · {j.skipped} übersprungen · {j.failed} Fehler · von {j.total} · {fmtDate(j.created_at)}
                 </div>
+                {j.summary && <div className="text-xs text-muted">{j.summary}</div>}
                 {j.message && <pre className="whitespace-pre-wrap text-xs text-bad">{j.message}</pre>}
               </div>
             )
@@ -1170,6 +1193,7 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
   { key: 'tax', title: 'Steuer-Export', text: 'Alle Dokumente eines Jahres mit einem Schlagwort als ZIP – mit Summen je Absender.' },
   { key: 'digest', title: 'Wochenüberblick per E-Mail', text: 'Montags: was diese Woche fällig wird, was fehlt, was neu ist. Braucht den E-Mail-Versand.' },
   { key: 'letter_pdf', title: 'Kündigungsschreiben als PDF', text: 'Fertiges PDF zum Ausdrucken oder Versenden, direkt aus dem Vertrag.' },
+  { key: 'mail_import', title: 'E-Mail-Import', text: 'Nutzer können Postfächer verbinden; Rechnungen und Anhänge landen nach Regeln automatisch im richtigen Bereich. Abruf alle paar Minuten, ohne Dauerverbindung.' },
 ]
 
 function FeaturesTab() {
@@ -1283,6 +1307,108 @@ function TaxExport() {
           <Download className="size-4" /> Steuer-ZIP {year} herunterladen
         </a>
         <p className="text-xs text-muted">Enthält die Dokumente, eine Übersicht mit den erkannten Beträgen und Summen je Absender. Tipp: Gib steuerrelevanten Belegen das Schlagwort „Steuer“ – oder lege eine Regel an, die das automatisch tut.</p>
+      </div>
+    </Card>
+  )
+}
+
+const PLACEHOLDERS: [string, string][] = [
+  ['{title}', 'Titel'],
+  ['{correspondent}', 'Absender'],
+  ['{document_type}', 'Art'],
+  ['{created_year}', 'Jahr'],
+  ['{created_month}', 'Monat'],
+  ['{created}', 'Datum'],
+  ['{tag_list}', 'Schlagwörter'],
+  ['{original_name}', 'Dateiname'],
+]
+
+/** Vorlage für Speicherpfade mit Live-Vorschau */
+function PathTemplate({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [preview, setPreview] = useState<{ ok: boolean; example?: string; error?: string } | null>(null)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      api<{ ok: boolean; example?: string; error?: string }>('/path-preview', { body: { template: value } })
+        .then(setPreview)
+        .catch(() => {})
+    }, 250)
+    return () => clearTimeout(t)
+  }, [value])
+  return (
+    <Field label="Vorlage" hint="Ordner mit / trennen. Die Dateiendung (.pdf) kommt automatisch dazu.">
+      <Input value={value} onChange={(e) => onChange(e.target.value)} required maxLength={300} className="font-mono text-sm" />
+      <div className="mt-2 flex flex-wrap gap-1">
+        {PLACEHOLDERS.map(([p, l]) => (
+          <button key={p} type="button" onClick={() => onChange(value + p)} className="rounded-md border border-line px-1.5 py-0.5 text-xs text-muted hover:border-accent hover:text-fg" title={p}>
+            + {l}
+          </button>
+        ))}
+      </div>
+      {preview && (
+        <p className={cx('mt-2 break-all rounded-lg px-3 py-2 text-xs', preview.ok ? 'bg-surface-2 text-muted' : 'bg-bad/10 text-bad')}>
+          {preview.ok ? (
+            <>
+              Beispiel: <span className="font-mono text-fg">{preview.example}</span>
+            </>
+          ) : (
+            preview.error
+          )}
+        </p>
+      )}
+    </Field>
+  )
+}
+
+/** Ablage-Ordner: lesbare Kopie mit sprechenden Namen (nur ohne Verschlüsselung) */
+function MirrorCard({ space }: { space: Space }) {
+  const { status, reloadSpaces } = useApp()
+  const toast = useToast()
+  const [template, setTemplate] = useState(space.mirror_template)
+  const [busy, setBusy] = useState(false)
+  const available = !!status.ablage?.available
+  const owner = space.role === 'owner'
+  const save = async (enabled: boolean) => {
+    setBusy(true)
+    try {
+      await api(`/spaces/${space.id}/mirror`, { method: 'PUT', body: { enabled, template } })
+      await reloadSpaces()
+      toast.ok(enabled ? 'Ablage-Ordner wird gefüllt' : 'Ablage-Ordner für diesen Bereich aus')
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Card>
+      <CardHeader
+        title={<span className="flex items-center gap-2"><FolderOpen className="size-4 text-accent" /> Ablage-Ordner</span>}
+        subtitle="Alle Dokumente zusätzlich mit sprechenden Namen in Ordnern – zum Durchklicken am PC oder als Netzlaufwerk. Braucht keinen zusätzlichen Speicherplatz."
+        actions={owner && available && <Switch on={space.mirror} onChange={save} disabled={busy} />}
+      />
+      <div className="space-y-4 px-5 py-4 text-sm">
+        {!available ? (
+          <p className="text-muted">
+            Nicht verfügbar, weil die Dokumente <strong>verschlüsselt</strong> gespeichert werden – im Ablage-Ordner lägen sie sonst doch lesbar auf der Festplatte. Wer den Ablage-Ordner braucht, kann die Verschlüsselung ausschalten (Einstellungen → Sicherheit) und z. B. die Festplatte selbst verschlüsseln.
+          </p>
+        ) : !owner ? (
+          <p className="text-muted">{space.mirror ? 'Eingeschaltet. ' : ''}Nur der Besitzer des Bereichs kann den Ablage-Ordner ein- oder ausschalten.</p>
+        ) : (
+          <>
+            <PathTemplate value={template} onChange={setTemplate} />
+            <div className="flex flex-wrap items-center gap-3">
+              <Button variant="secondary" onClick={() => save(space.mirror)} loading={busy} disabled={template === space.mirror_template}>
+                Vorlage speichern
+              </Button>
+              <p className="text-xs text-muted">Gilt für Dokumente ohne eigenen Speicherpfad. Speicherpfade (oben) legen für einzelne Absender oder Arten etwas anderes fest.</p>
+            </div>
+            {status.ablage?.dir && (
+              <p className="rounded-lg bg-surface-2 px-3 py-2 text-xs text-muted">
+                Ort auf dem Server: <span className="font-mono text-fg">{status.ablage.dir}/{space.name}</span> – nur zum Lesen gedacht; Änderungen dort nimmt NexoraVault nicht zurück. Freigabe im Netzwerk z. B. per Samba oder als Docker-Volume.
+              </p>
+            )}
+          </>
+        )}
       </div>
     </Card>
   )

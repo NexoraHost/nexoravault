@@ -8,7 +8,7 @@ const NEW = '__new__'
 /** Auswahl eines Absenders oder einer Dokumentart, mit „Neu anlegen“. */
 export function MetaSelect({ spaceId, kind, items, value, onChange, onCreated, placeholder, disabled }: {
   spaceId: string
-  kind: 'correspondents' | 'types'
+  kind: 'correspondents' | 'types' | 'paths'
   items: MetaItem[]
   value: string | null
   onChange: (id: string | null) => void
@@ -19,10 +19,12 @@ export function MetaSelect({ spaceId, kind, items, value, onChange, onCreated, p
   const toast = useToast()
   const pick = async (v: string) => {
     if (v !== NEW) return onChange(v || null)
-    const name = window.prompt(kind === 'correspondents' ? 'Name des Absenders (z. B. „Stadtwerke München“)' : 'Name der Dokumentart (z. B. „Rechnung“)')?.trim()
+    const name = window
+      .prompt(kind === 'correspondents' ? 'Name des Absenders (z. B. „Stadtwerke München“)' : kind === 'paths' ? 'Name des Speicherpfads (z. B. „Nach Absender und Jahr“) – die Vorlage änderst du unter Einstellungen → Bereiche' : 'Name der Dokumentart (z. B. „Rechnung“)')
+      ?.trim()
     if (!name) return
     try {
-      const { id } = await api<{ id: string }>(`/spaces/${spaceId}/${kind}`, { body: { name } })
+      const { id } = await api<{ id: string }>(`/spaces/${spaceId}/${kind}`, { body: kind === 'paths' ? { name, path: '{correspondent}/{created_year}/{title}', match_algo: 'none' } : { name } })
       onCreated()
       onChange(id)
     } catch (e) {

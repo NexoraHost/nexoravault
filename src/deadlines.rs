@@ -285,11 +285,38 @@ fn ics_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n").replace('\r', "")
 }
 
+/// Welche Kalender-App holt das Abo ab? (nur zur Anzeige)
+pub fn calendar_client(agent: &str) -> &'static str {
+    let a = agent.to_ascii_lowercase();
+    [
+        ("google", "Google Kalender"),
+        ("outlook", "Outlook"),
+        ("microsoft", "Outlook"),
+        ("thunderbird", "Thunderbird"),
+        ("davx5", "DAVx⁵ (Android)"),
+        ("icsx5", "ICSx⁵ (Android)"),
+        ("dataaccessd", "iPhone/iPad"),
+        ("ios/", "iPhone/iPad"),
+        ("iphone", "iPhone/iPad"),
+        ("calendaragent", "Apple Kalender (Mac)"),
+        ("macos", "Apple Kalender (Mac)"),
+        ("mac os x", "Apple Kalender (Mac)"),
+        ("android", "Android"),
+        ("mozilla", "Browser"),
+    ]
+    .iter()
+    .find(|(k, _)| a.contains(k))
+    .map_or("Kalender-App", |(_, v)| v)
+}
+
 /// Kalender-Abo: `/calendar/<token>.ics` – für Handy, Outlook, Thunderbird.
-pub async fn ics(State(state): State<AppState>, Path(file): Path<String>) -> ApiResult<Response> {
+pub async fn ics(State(state): State<AppState>, Path(file): Path<String>, headers: header::HeaderMap) -> ApiResult<Response> {
     let token = file.strip_suffix(".ics").ok_or(ApiError::NotFound)?;
     let user: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE ics_token_hash = ? AND disabled = 0").bind(sha256_hex(token.as_bytes())).fetch_optional(&state.db).await?;
     let user = user.ok_or(ApiError::NotFound)?;
+    // Für die Anzeige „verbunden · zuletzt abgerufen von Google Kalender“
+    let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let _ = sqlx::query("UPDATE users SET ics_last_fetch = ?, ics_client = ? WHERE id = ?").bind(now()).bind(calendar_client(agent)).bind(&user).execute(&state.db).await;
     let today = today();
     let contracts = contracts::load_for_user(&state, &user, None).await?;
     let deadlines = self::load_for_user(&state, &user, None, false).await?;
@@ -319,6 +346,16 @@ pub async fn ics(State(state): State<AppState>, Path(file): Path<String>) -> Api
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calendar_apps() {
+        use super::calendar_client as c;
+        assert_eq!(c("Google-Calendar-Importer"), "Google Kalender");
+        assert_eq!(c("iOS/17.4 (21E219) dataaccessd/1.0"), "iPhone/iPad");
+        assert_eq!(c("macOS/14.4 (23E214) CalendarAgent/1000"), "Apple Kalender (Mac)");
+        assert_eq!(c("Microsoft Office/16.0 (Windows NT 10.0; Microsoft Outlook 16.0.17328)"), "Outlook");
+        assert_eq!(c(""), "Kalender-App");
+    }
+
     #[test]
     fn ics_lines_are_folded() {
         let long = format!("SUMMARY:{}\r\nEND:VEVENT\r\n", "Kündigungsfrist ".repeat(10));

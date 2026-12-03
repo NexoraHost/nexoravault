@@ -20,13 +20,15 @@ pub struct SpaceRow {
     role: String,
     members: i64,
     documents: i64,
+    mirror: bool,
+    mirror_template: String,
 }
 
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Vec<SpaceRow>>> {
     let rows = sqlx::query_as(
         "SELECT s.id, s.name, m.role,
             (SELECT COUNT(*) FROM space_members x WHERE x.space_id = s.id) AS members,
-            (SELECT COUNT(*) FROM documents d WHERE d.space_id = s.id) AS documents
+            (SELECT COUNT(*) FROM documents d WHERE d.space_id = s.id) AS documents, s.mirror, s.mirror_template
          FROM spaces s JOIN space_members m ON m.space_id = s.id AND m.user_id = ?
          ORDER BY s.created_at",
     )
@@ -62,7 +64,42 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(b): J
 pub async fn rename(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<NameBody>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &id, Role::Owner).await?;
     sqlx::query("UPDATE spaces SET name = ? WHERE id = ?").bind(clean_name(&b.name)?).bind(&id).execute(&state.db).await?;
+    crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct MirrorBody {
+    enabled: bool,
+    template: String,
+}
+
+/// Ablage-Ordner für diesen Bereich ein-/ausschalten (nur Besitzer: Es geht um die Frage,
+/// ob Dokumente des Bereichs lesbar auf der Festplatte des Servers liegen dürfen).
+pub async fn set_mirror(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<MirrorBody>) -> ApiResult<Json<Value>> {
+    require_space(&state, &user, &id, Role::Owner).await?;
+    let template = b.template.trim();
+    crate::mirror::validate(template).map_err(bad)?;
+    if b.enabled && !crate::mirror::available(&state) {
+        return Err(bad("Der Ablage-Ordner geht nur ohne Verschlüsselung – sonst lägen die Dokumente dort lesbar auf der Festplatte."));
+    }
+    sqlx::query("UPDATE spaces SET mirror = ?, mirror_template = ? WHERE id = ?").bind(b.enabled).bind(template).bind(&id).execute(&state.db).await?;
+    crate::audit::log(&state.db, Some(&user.id), Some(&id), "space.mirror", &id, if b.enabled { "an" } else { "aus" }).await;
+    crate::mirror::touch(&state);
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct TemplateBody {
+    template: String,
+}
+
+/// Vorschau einer Speicherpfad-Vorlage
+pub async fn path_preview(_user: CurrentUser, Json(b): Json<TemplateBody>) -> ApiResult<Json<Value>> {
+    match crate::mirror::example(b.template.trim()) {
+        Ok(p) => Ok(Json(json!({"ok": true, "example": p}))),
+        Err(e) => Ok(Json(json!({"ok": false, "error": e}))),
+    }
 }
 
 pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -154,6 +191,7 @@ pub enum Meta {
     Tags,
     Correspondents,
     Types,
+    Paths,
 }
 
 impl Meta {
@@ -162,6 +200,7 @@ impl Meta {
             "tags" => Ok(Meta::Tags),
             "correspondents" => Ok(Meta::Correspondents),
             "types" => Ok(Meta::Types),
+            "paths" => Ok(Meta::Paths),
             _ => Err(ApiError::NotFound),
         }
     }
@@ -170,6 +209,7 @@ impl Meta {
             Meta::Tags => "tags",
             Meta::Correspondents => "correspondents",
             Meta::Types => "doc_types",
+            Meta::Paths => "storage_paths",
         }
     }
 }
@@ -184,32 +224,41 @@ pub struct MetaRow {
     pub match_text: String,
     pub match_insensitive: bool,
     pub is_inbox: bool,
+    /// nur Speicherpfade: Vorlage
+    pub path: Option<String>,
 }
 
 pub async fn meta_all(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &id, Role::Viewer).await?;
     let tags: Vec<MetaRow> = sqlx::query_as(
-        "SELECT t.id, t.name, t.color, (SELECT COUNT(*) FROM document_tags x WHERE x.tag_id = t.id) AS documents, t.match_algo, t.match_text, t.match_insensitive, t.is_inbox
+        "SELECT t.id, t.name, t.color, (SELECT COUNT(*) FROM document_tags x WHERE x.tag_id = t.id) AS documents, t.match_algo, t.match_text, t.match_insensitive, t.is_inbox, NULL AS path
          FROM tags t WHERE t.space_id = ? ORDER BY t.name COLLATE NOCASE",
     )
     .bind(&id)
     .fetch_all(&state.db)
     .await?;
     let correspondents: Vec<MetaRow> = sqlx::query_as(
-        "SELECT c.id, c.name, NULL AS color, (SELECT COUNT(*) FROM documents d WHERE d.correspondent_id = c.id) AS documents, c.match_algo, c.match_text, c.match_insensitive, 0 AS is_inbox
+        "SELECT c.id, c.name, NULL AS color, (SELECT COUNT(*) FROM documents d WHERE d.correspondent_id = c.id) AS documents, c.match_algo, c.match_text, c.match_insensitive, 0 AS is_inbox, NULL AS path
          FROM correspondents c WHERE c.space_id = ? ORDER BY c.name COLLATE NOCASE",
     )
     .bind(&id)
     .fetch_all(&state.db)
     .await?;
     let types: Vec<MetaRow> = sqlx::query_as(
-        "SELECT t.id, t.name, NULL AS color, (SELECT COUNT(*) FROM documents d WHERE d.doc_type_id = t.id) AS documents, t.match_algo, t.match_text, t.match_insensitive, 0 AS is_inbox
+        "SELECT t.id, t.name, NULL AS color, (SELECT COUNT(*) FROM documents d WHERE d.doc_type_id = t.id) AS documents, t.match_algo, t.match_text, t.match_insensitive, 0 AS is_inbox, NULL AS path
          FROM doc_types t WHERE t.space_id = ? ORDER BY t.name COLLATE NOCASE",
     )
     .bind(&id)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(json!({"tags": tags, "correspondents": correspondents, "types": types})))
+    let paths: Vec<MetaRow> = sqlx::query_as(
+        "SELECT p.id, p.name, NULL AS color, (SELECT COUNT(*) FROM documents d WHERE d.storage_path_id = p.id) AS documents, p.match_algo, p.match_text, p.match_insensitive, 0 AS is_inbox, p.path
+         FROM storage_paths p WHERE p.space_id = ? ORDER BY p.name COLLATE NOCASE",
+    )
+    .bind(&id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(json!({"tags": tags, "correspondents": correspondents, "types": types, "paths": paths})))
 }
 
 /// Zuordnungsregel eines Eintrags.
@@ -232,8 +281,22 @@ fn yes() -> bool {
 pub struct MetaBody {
     name: String,
     color: Option<String>,
+    /// nur Speicherpfade
+    path: Option<String>,
     #[serde(flatten)]
     rule: Option<MatchRule>,
+}
+
+/// Speicherpfad-Vorlage prüfen (Pflicht bei Speicherpfaden)
+fn check_path(meta: Meta, path: Option<&str>) -> ApiResult<Option<String>> {
+    match (meta, path.map(str::trim)) {
+        (Meta::Paths, Some(p)) => {
+            crate::mirror::validate(p).map_err(bad)?;
+            Ok(Some(p.to_string()))
+        }
+        (Meta::Paths, None) => Err(bad("Bitte eine Vorlage angeben, z. B. {correspondent}/{created_year}/{title}")),
+        _ => Ok(None),
+    }
 }
 
 fn valid_color(c: &str) -> bool {
@@ -246,9 +309,13 @@ pub async fn meta_create(State(state): State<AppState>, user: CurrentUser, Path(
     if let Some(rule) = &b.rule {
         crate::matching::validate(&rule.match_algo, &rule.match_text).map_err(bad)?;
     }
+    let path = check_path(meta, b.path.as_deref())?;
     let (new, created) = insert_meta_new(&state.db, &id, meta, &clean_name(&b.name)?, b.color.as_deref()).await?;
     if let (Some(rule), true) = (&b.rule, created) {
         set_rule(&state.db, meta, &new, rule).await?;
+    }
+    if let (Some(p), true) = (path, created) {
+        sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&new).execute(&state.db).await?;
     }
     Ok(Json(json!({"id": new})))
 }
@@ -260,8 +327,10 @@ pub async fn insert_meta(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &
 
 /// Wie [`insert_meta`], sagt zusätzlich, ob der Eintrag neu ist.
 pub async fn insert_meta_new(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &str, color: Option<&str>) -> ApiResult<(String, bool)> {
-    if let Some(existing) = sqlx::query_scalar::<_, String>(&format!("SELECT id FROM {} WHERE space_id = ? AND name = ?", meta.table()))
+    // Groß-/Kleinschreibung egal („Rechnung“ = „rechnung“), exakter Treffer bevorzugt
+    if let Some(existing) = sqlx::query_scalar::<_, String>(&format!("SELECT id FROM {} WHERE space_id = ? AND name = ? COLLATE NOCASE ORDER BY name = ? DESC LIMIT 1", meta.table()))
         .bind(space)
+        .bind(name)
         .bind(name)
         .fetch_optional(db)
         .await?
@@ -309,6 +378,7 @@ pub async fn meta_update(
     if let Some(rule) = &b.rule {
         crate::matching::validate(&rule.match_algo, &rule.match_text).map_err(bad)?;
     }
+    let path = check_path(meta, b.path.as_deref())?;
     let n = match (meta, b.color.as_deref().filter(|c| valid_color(c))) {
         (Meta::Tags, Some(color)) => sqlx::query("UPDATE tags SET name = ?, color = ? WHERE id = ? AND space_id = ?").bind(&name).bind(color).bind(&item).bind(&id).execute(&state.db).await?,
         _ => sqlx::query(&format!("UPDATE {} SET name = ? WHERE id = ? AND space_id = ?", meta.table())).bind(&name).bind(&item).bind(&id).execute(&state.db).await?,
@@ -320,8 +390,12 @@ pub async fn meta_update(
     if let Some(rule) = &b.rule {
         set_rule(&state.db, meta, &item, rule).await?;
     }
+    if let Some(p) = path {
+        sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&item).execute(&state.db).await?;
+    }
     crate::matching::forget(&id);
     crate::documents::reindex_space(&state.db, Some(&id)).await?;
+    crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -331,6 +405,7 @@ pub async fn meta_delete(State(state): State<AppState>, user: CurrentUser, Path(
     sqlx::query(&format!("DELETE FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).execute(&state.db).await?;
     crate::matching::forget(&id);
     crate::documents::reindex_space(&state.db, Some(&id)).await?;
+    crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
 }
 

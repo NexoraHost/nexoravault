@@ -18,11 +18,24 @@ pub struct Me {
     #[serde(flatten)]
     user: CurrentUser,
     has_calendar: bool,
+    /// Kalender-Abo: seit wann, wann zuletzt abgerufen, von welcher App
+    calendar: Option<CalendarStatus>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct CalendarStatus {
+    created_at: Option<String>,
+    last_fetch: Option<String>,
+    client: String,
 }
 
 pub async fn me(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Me>> {
-    let has_calendar: bool = sqlx::query_scalar("SELECT ics_token_hash IS NOT NULL FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
-    Ok(Json(Me { user, has_calendar }))
+    let calendar: Option<CalendarStatus> =
+        sqlx::query_as("SELECT ics_created_at AS created_at, ics_last_fetch AS last_fetch, ics_client AS client FROM users WHERE id = ? AND ics_token_hash IS NOT NULL")
+            .bind(&user.id)
+            .fetch_optional(&state.db)
+            .await?;
+    Ok(Json(Me { user, has_calendar: calendar.is_some(), calendar }))
 }
 
 #[derive(Deserialize)]
@@ -76,7 +89,7 @@ pub async fn change_password(State(state): State<AppState>, user: CurrentUser, h
 /// Neuer geheimer Kalender-Link (der alte wird ungültig).
 pub async fn new_calendar_link(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
     let token = random_token(24);
-    sqlx::query("UPDATE users SET ics_token_hash = ? WHERE id = ?").bind(sha256_hex(token.as_bytes())).bind(&user.id).execute(&state.db).await?;
+    sqlx::query("UPDATE users SET ics_token_hash = ?, ics_created_at = ?, ics_last_fetch = NULL, ics_client = '' WHERE id = ?").bind(sha256_hex(token.as_bytes())).bind(crate::state::now()).bind(&user.id).execute(&state.db).await?;
     let (reachable, hint) = match internet_reachable(&state.cfg.public_url) {
         Ok(()) => (true, String::new()),
         Err(h) => (false, h.to_string()),
@@ -123,7 +136,7 @@ mod tests {
 }
 
 pub async fn remove_calendar_link(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
-    sqlx::query("UPDATE users SET ics_token_hash = NULL WHERE id = ?").bind(&user.id).execute(&state.db).await?;
+    sqlx::query("UPDATE users SET ics_token_hash = NULL, ics_created_at = NULL, ics_last_fetch = NULL, ics_client = '' WHERE id = ?").bind(&user.id).execute(&state.db).await?;
     Ok(Json(json!({"ok": true})))
 }
 

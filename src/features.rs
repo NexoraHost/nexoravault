@@ -40,6 +40,9 @@ pub struct Features {
     /// Kündigungsschreiben als fertiges PDF
     #[serde(default = "yes")]
     pub letter_pdf: bool,
+    /// Dokumente aus E-Mail-Postfächern abholen (IMAP, mit Regeln)
+    #[serde(default = "yes")]
+    pub mail_import: bool,
     /// Leistung: auto | eco | normal
     #[serde(default = "auto")]
     pub power: String,

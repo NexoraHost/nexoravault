@@ -18,7 +18,7 @@ export default function DocumentView() {
   const { spaces, bump } = useApp()
   const toast = useToast()
   const [data, setData] = useState<DocDetail | null>(null)
-  const [form, setForm] = useState({ title: '', doc_date: '', correspondent_id: null as string | null, doc_type_id: null as string | null, tag_ids: [] as string[], notes: '', space_id: '' })
+  const [form, setForm] = useState({ title: '', doc_date: '', correspondent_id: null as string | null, doc_type_id: null as string | null, storage_path_id: null as string | null, tag_ids: [] as string[], notes: '', space_id: '' })
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [showText, setShowText] = useState(false)
@@ -29,7 +29,7 @@ export default function DocumentView() {
     try {
       const d = await api<DocDetail>(`/documents/${id}`)
       setData(d)
-      setForm({ title: d.document.title, doc_date: d.document.doc_date ?? '', correspondent_id: d.document.correspondent_id, doc_type_id: d.document.doc_type_id, tag_ids: d.tag_ids, notes: d.document.notes, space_id: d.document.space_id })
+      setForm({ title: d.document.title, doc_date: d.document.doc_date ?? '', correspondent_id: d.document.correspondent_id, doc_type_id: d.document.doc_type_id, storage_path_id: d.document.storage_path_id, tag_ids: d.tag_ids, notes: d.document.notes, space_id: d.document.space_id })
       setDirty(false)
     } catch (e) {
       toast.error(e)
@@ -220,6 +220,11 @@ export default function DocumentView() {
               <Field label="Schlagwörter">
                 <TagPicker spaceId={doc.space_id} tags={meta?.tags ?? []} value={form.tag_ids} onChange={(v) => set('tag_ids', v)} onCreated={reloadMeta} disabled={!canEdit} />
               </Field>
+              {((meta?.paths.length ?? 0) > 0 || data.mirror_path) && (
+                <Field label="Speicherpfad" hint={data.mirror_path ? <span className="break-all">Im Ablage-Ordner: {data.mirror_path}</span> : 'Legt fest, wo die Datei im Ablage-Ordner liegt'}>
+                  <MetaSelect spaceId={doc.space_id} kind="paths" items={meta?.paths ?? []} value={form.storage_path_id} onChange={(v) => set('storage_path_id', v)} onCreated={reloadMeta} placeholder="Standard des Bereichs" disabled={!canEdit} />
+                </Field>
+              )}
               <Field label="Notiz">
                 <Textarea rows={3} value={form.notes} onChange={(e) => set('notes', e.target.value)} disabled={!canEdit} placeholder="z. B. „Original liegt im Ordner Versicherungen“" />
               </Field>

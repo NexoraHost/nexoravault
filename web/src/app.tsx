@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
-import { CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake } from 'lucide-react'
-import { api, setUnauthorizedHandler, upload, type Me, type Space, type SpaceMeta, type Status } from './api'
+import { CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake } from 'lucide-react'
+import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
 import Overview from './pages/Overview'
@@ -60,6 +60,48 @@ export function useMeta(spaceId: string | null | undefined) {
   }, [spaceId])
   return { meta, reload }
 }
+/** Stammdaten aller Bereiche (für Filter über alle Bereiche hinweg). */
+export function useAllMeta() {
+  const { spaces } = useApp()
+  const [metas, setMetas] = useState<Map<string, SpaceMeta>>(new Map())
+  const [tick, setTick] = useState(0)
+  const ids = spaces.map((s) => s.id).join(',')
+  useEffect(() => {
+    let live = true
+    Promise.all(
+      spaces.map((s) => {
+        let p = metaCache.get(s.id)
+        if (!p) {
+          p = api<SpaceMeta>(`/spaces/${s.id}/meta`)
+          metaCache.set(s.id, p)
+          p.catch(() => metaCache.delete(s.id))
+        }
+        return p.then((m) => [s.id, m] as const).catch(() => null)
+      }),
+    ).then((list) => live && setMetas(new Map(list.filter(Boolean) as [string, SpaceMeta][])))
+    return () => {
+      live = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ids, tick])
+  const reload = useCallback(() => {
+    spaces.forEach((s) => metaCache.delete(s.id))
+    setTick((t) => t + 1)
+  }, [spaces])
+  return { metas, reload }
+}
+
+/** Gespeicherte Ansichten (Seitenleiste, Übersicht) */
+export function useViews() {
+  const [views, setViews] = useState<SavedView[]>([])
+  useEffect(() => {
+    const load = () => loadViews().then(setViews).catch(() => {})
+    load()
+    return onViewsChanged(load)
+  }, [])
+  return views
+}
+
 export function invalidateMeta(spaceId?: string) {
   if (spaceId) metaCache.delete(spaceId)
   else metaCache.clear()
@@ -293,15 +335,72 @@ function UploadButtons({ compact }: { compact?: boolean }) {
   )
 }
 
+function SpaceList() {
+  const { spaces, space, setSpace } = useApp()
+  const nav = useNavigate()
+  const { pathname } = useLocation()
+  const pick = (id: string | null) => {
+    setSpace(id)
+    // Bereich wählen zeigt dessen Dokumente (außer man ist gerade bei Verträgen/Fristen)
+    if (!['/contracts', '/deadlines'].some((p) => pathname.startsWith(p))) nav('/documents')
+  }
+  const item = (active: boolean) => cx('flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-sm transition-colors', active ? 'bg-surface-2 text-fg' : 'text-muted hover:bg-surface-2/60 hover:text-fg')
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between px-3 text-[11px] font-semibold uppercase tracking-wide text-muted">
+        Bereiche
+        <NavLink to="/settings?tab=spaces" className="normal-case tracking-normal hover:text-fg" title="Bereiche verwalten und teilen">
+          verwalten
+        </NavLink>
+      </div>
+      {spaces.length > 1 && (
+        <button onClick={() => pick(null)} className={item(space === null)}>
+          <Layers className="size-4 shrink-0" />
+          <span className="flex-1 truncate">Alle Bereiche</span>
+        </button>
+      )}
+      {spaces.map((s) => (
+        <button key={s.id} onClick={() => pick(s.id)} className={item(space === s.id || spaces.length === 1)} title={s.role === 'viewer' ? 'Nur ansehen' : undefined}>
+          <FolderLock className="size-4 shrink-0" />
+          <span className="flex-1 truncate">{s.name}</span>
+          {s.members > 1 && <span className="text-[10px] text-muted" title={`${s.members} Personen`}>geteilt</span>}
+          <span className="text-xs tabular-nums text-muted">{s.documents}</span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function ViewList() {
+  const views = useViews().filter((v) => v.in_sidebar)
+  const { pathname, search } = useLocation()
+  if (!views.length) return null
+  return (
+    <div>
+      <div className="mb-1 px-3 text-[11px] font-semibold uppercase tracking-wide text-muted">Ansichten</div>
+      {views.map((v) => {
+        const active = pathname === '/documents' && new URLSearchParams(search).get('view') === v.id
+        return (
+          <NavLink
+            key={v.id}
+            to={`/documents?${v.query}${v.query ? '&' : ''}view=${v.id}`}
+            className={cx('flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm transition-colors', active ? 'bg-surface-2 text-fg' : 'text-muted hover:bg-surface-2/60 hover:text-fg')}
+          >
+            <ListFilter className="size-4 shrink-0" />
+            <span className="truncate">{v.name}</span>
+          </NavLink>
+        )
+      })}
+    </div>
+  )
+}
+
 function Sidebar({ onLogout }: { onLogout: () => void }) {
   const { me } = useApp()
   return (
     <aside className="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col border-r border-line bg-surface/60 px-4 py-5 md:flex">
       <Logo />
-      <div className="mt-6">
-        <SpacePicker />
-      </div>
-      <nav className="mt-4 flex flex-col gap-0.5">
+      <nav className="mt-6 flex flex-col gap-0.5">
         {NAV.map((n) => (
           <NavLink
             key={n.to}
@@ -314,10 +413,14 @@ function Sidebar({ onLogout }: { onLogout: () => void }) {
           </NavLink>
         ))}
       </nav>
-      <div className="mt-6">
+      <div className="mt-4">
         <UploadButtons />
       </div>
-      <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-4 text-sm">
+      <div className="-mx-1 mt-6 min-h-0 flex-1 space-y-5 overflow-y-auto px-1 pb-4">
+        <SpaceList />
+        <ViewList />
+      </div>
+      <div className="flex items-center justify-between gap-2 border-t border-line pt-4 text-sm">
         <div className="min-w-0">
           <div className="truncate font-medium">{me.display_name || me.username}</div>
           <div className="truncate text-xs text-muted">{me.is_admin ? 'Administrator' : me.username}</div>

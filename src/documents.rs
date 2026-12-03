@@ -26,6 +26,7 @@ pub struct NewDoc {
     pub doc_date: Option<String>,
     pub correspondent_id: Option<String>,
     pub doc_type_id: Option<String>,
+    pub storage_path_id: Option<String>,
     pub tag_ids: Vec<String>,
     pub notes: String,
     pub source: &'static str,
@@ -100,14 +101,15 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
     let _write = state.write_lock.lock().await;
     let mut tx = state.db.begin().await?;
     let res = sqlx::query(
-        "INSERT INTO documents (id, space_id, title, correspondent_id, doc_type_id, doc_date, added_at, updated_at, original_name, mime, size, sha256, content, status, notes, source, paperless_id, created_by, has_archive, matched, seq)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM documents))",
+        "INSERT INTO documents (id, space_id, title, correspondent_id, doc_type_id, storage_path_id, doc_date, added_at, updated_at, original_name, mime, size, sha256, content, status, notes, source, paperless_id, created_by, has_archive, matched, seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM documents))",
     )
     .bind(&id)
     .bind(space)
     .bind(&title)
     .bind(&meta.correspondent_id)
     .bind(&meta.doc_type_id)
+    .bind(&meta.storage_path_id)
     .bind(&meta.doc_date)
     .bind(&added)
     .bind(now())
@@ -270,15 +272,68 @@ pub fn parse_search(q: &str) -> Search {
 pub struct ListQuery {
     space: Option<String>,
     q: Option<String>,
+    /// Schlagwörter: `a,b;c` = (a oder b) und c – so lassen sich gleichnamige Schlagwörter
+    /// mehrerer Bereiche zusammen filtern. `none` = ohne Schlagwort.
     tag: Option<String>,
+    /// Ohne diese Schlagwörter (Komma-Liste)
+    not_tag: Option<String>,
+    /// Komma-Listen; `none` = nicht zugeordnet
     correspondent: Option<String>,
     doc_type: Option<String>,
+    storage_path: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    added_from: Option<String>,
+    added_to: Option<String>,
     status: Option<String>,
     sort: Option<String>,
+    /// asc | desc
+    dir: Option<String>,
     page: Option<i64>,
     per_page: Option<i64>,
+}
+
+/// Komma-Liste in IDs zerlegen (höchstens 100); `none` getrennt melden.
+fn id_list(v: &str) -> (Vec<String>, bool) {
+    let mut none = false;
+    let ids = v
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .filter(|x| {
+            if *x == "none" {
+                none = true;
+                false
+            } else {
+                true
+            }
+        })
+        .take(100)
+        .map(str::to_string)
+        .collect();
+    (ids, none)
+}
+
+/// `AND (spalte IN (…) OR spalte IS NULL)`
+fn push_in(b: &mut QueryBuilder<Sqlite>, column: &str, v: &str) {
+    let (ids, none) = id_list(v);
+    if ids.is_empty() && !none {
+        return;
+    }
+    b.push(" AND (");
+    if !ids.is_empty() {
+        b.push(format!("{column} IN ("));
+        let mut sep = b.separated(", ");
+        for id in ids {
+            sep.push_bind(id);
+        }
+        b.push(")");
+    }
+    if none {
+        b.push(if b.sql().ends_with(" AND (") { "" } else { " OR " });
+        b.push(format!("{column} IS NULL"));
+    }
+    b.push(")");
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -300,6 +355,9 @@ pub struct DocRow {
     status: String,
     tag_ids: Option<String>,
     snippet: Option<String>,
+    storage_path_id: Option<String>,
+    storage_path: Option<String>,
+    notes: String,
 }
 
 pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
@@ -314,7 +372,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
             "SELECT COUNT(*) FROM documents d"
         } else {
             "SELECT d.id, d.space_id, s.name AS space_name, d.title, d.correspondent_id, c.name AS correspondent, d.doc_type_id, t.name AS doc_type,
-                    d.doc_date, d.added_at, d.original_name, d.mime, d.size, d.has_thumb, d.status,
+                    d.doc_date, d.added_at, d.original_name, d.mime, d.size, d.has_thumb, d.status, d.storage_path_id, p.name AS storage_path, substr(d.notes, 1, 300) AS notes,
                     (SELECT group_concat(tag_id) FROM document_tags x WHERE x.document_id = d.id) AS tag_ids, "
         });
         if !count {
@@ -325,7 +383,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
             } else {
                 b.push("NULL AS snippet FROM documents d");
             }
-            b.push(" JOIN spaces s ON s.id = d.space_id LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN doc_types t ON t.id = d.doc_type_id");
+            b.push(" JOIN spaces s ON s.id = d.space_id LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN doc_types t ON t.id = d.doc_type_id LEFT JOIN storage_paths p ON p.id = d.storage_path_id");
         }
         if let Some(t) = main {
             b.push(format!(" JOIN {t} ON {t}.rowid = d.seq"));
@@ -345,30 +403,74 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
                 b.push(" AND documents_fts MATCH ").push_bind(f.clone());
             }
         }
-        if let Some(tag) = &q.tag {
-            b.push(" AND d.id IN (SELECT document_id FROM document_tags WHERE tag_id = ").push_bind(tag.clone()).push(")");
+        if let Some(tag) = q.tag.as_deref().filter(|t| !t.is_empty()) {
+            if tag == "none" {
+                b.push(" AND NOT EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id)");
+            } else {
+                for group in tag.split(';').take(20) {
+                    let (ids, _) = id_list(group);
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    b.push(" AND d.id IN (SELECT document_id FROM document_tags WHERE tag_id IN (");
+                    let mut sep = b.separated(", ");
+                    for id in ids {
+                        sep.push_bind(id);
+                    }
+                    b.push("))");
+                }
+            }
+        }
+        if let Some(not) = q.not_tag.as_deref() {
+            let (ids, _) = id_list(not);
+            if !ids.is_empty() {
+                b.push(" AND d.id NOT IN (SELECT document_id FROM document_tags WHERE tag_id IN (");
+                let mut sep = b.separated(", ");
+                for id in ids {
+                    sep.push_bind(id);
+                }
+                b.push("))");
+            }
         }
         if let Some(c) = &q.correspondent {
-            b.push(" AND d.correspondent_id = ").push_bind(c.clone());
+            push_in(&mut b, "d.correspondent_id", c);
         }
         if let Some(t) = &q.doc_type {
-            b.push(" AND d.doc_type_id = ").push_bind(t.clone());
+            push_in(&mut b, "d.doc_type_id", t);
         }
-        if let Some(from) = &q.from {
-            b.push(" AND COALESCE(d.doc_date, substr(d.added_at, 1, 10)) >= ").push_bind(from.clone());
+        if let Some(t) = &q.storage_path {
+            push_in(&mut b, "d.storage_path_id", t);
         }
-        if let Some(to) = &q.to {
-            b.push(" AND COALESCE(d.doc_date, substr(d.added_at, 1, 10)) <= ").push_bind(to.clone());
+        if let Some(v) = q.added_from.as_deref().filter(|v| !v.is_empty()) {
+            b.push(" AND substr(d.added_at, 1, 10) >= ").push_bind(v.to_string());
         }
-        if let Some(st) = &q.status {
-            b.push(" AND d.status = ").push_bind(st.clone());
+        if let Some(v) = q.added_to.as_deref().filter(|v| !v.is_empty()) {
+            b.push(" AND substr(d.added_at, 1, 10) <= ").push_bind(v.to_string());
+        }
+        if let Some(from) = q.from.as_deref().filter(|v| !v.is_empty()) {
+            b.push(" AND COALESCE(d.doc_date, substr(d.added_at, 1, 10)) >= ").push_bind(from.to_string());
+        }
+        if let Some(to) = q.to.as_deref().filter(|v| !v.is_empty()) {
+            b.push(" AND COALESCE(d.doc_date, substr(d.added_at, 1, 10)) <= ").push_bind(to.to_string());
+        }
+        if let Some(st) = q.status.as_deref().filter(|v| !v.is_empty()) {
+            b.push(" AND d.status = ").push_bind(st.to_string());
         }
         if !count {
+            // Richtung: Standard je Spalte sinnvoll (Text A–Z, Datum neueste zuerst)
+            let dir = |default_desc: bool| match (q.dir.as_deref(), default_desc) {
+                (Some("asc"), _) | (None | Some(""), false) => "ASC",
+                _ => "DESC",
+            };
             b.push(match (q.sort.as_deref(), main) {
-                (Some("title"), _) => " ORDER BY d.title COLLATE NOCASE".to_string(),
-                (Some("date"), _) => " ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) DESC, d.added_at DESC".to_string(),
+                (Some("title"), _) => format!(" ORDER BY d.title COLLATE NOCASE {}", dir(false)),
+                (Some("correspondent"), _) => format!(" ORDER BY c.name IS NULL, c.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
+                (Some("doc_type"), _) => format!(" ORDER BY t.name IS NULL, t.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
+                (Some("storage_path"), _) => format!(" ORDER BY p.name IS NULL, p.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
+                (Some("size"), _) => format!(" ORDER BY d.size {}", dir(true)),
+                (Some("date"), _) => format!(" ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) {0}, d.added_at {0}", dir(true)),
                 (None | Some(""), Some(t)) => format!(" ORDER BY bm25({t}, 0, 10.0, 1.0, 3.0, 5.0)"),
-                _ => " ORDER BY d.added_at DESC".to_string(),
+                _ => format!(" ORDER BY d.added_at {}", dir(true)),
             });
             b.push(" LIMIT ").push_bind(per_page).push(" OFFSET ").push_bind((page - 1) * per_page);
         }
@@ -477,6 +579,7 @@ pub struct DocDetail {
     title: String,
     correspondent_id: Option<String>,
     doc_type_id: Option<String>,
+    storage_path_id: Option<String>,
     doc_date: Option<String>,
     added_at: String,
     updated_at: String,
@@ -498,7 +601,7 @@ pub struct DocDetail {
 pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (_, role) = access(&state, &user, &id, Role::Viewer).await?;
     let doc: DocDetail = sqlx::query_as(
-        "SELECT id, space_id, title, correspondent_id, doc_type_id, doc_date, added_at, updated_at, original_name, mime, size, has_archive, has_thumb, content, status, error, notes, source, extracted, needs_ocr, similar_to FROM documents WHERE id = ?",
+        "SELECT id, space_id, title, correspondent_id, doc_type_id, storage_path_id, doc_date, added_at, updated_at, original_name, mime, size, has_archive, has_thumb, content, status, error, notes, source, extracted, needs_ocr, similar_to FROM documents WHERE id = ?",
     )
     .bind(&id)
     .fetch_one(&state.db)
@@ -515,7 +618,9 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
         _ => None,
     };
     let dismissed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(format!("similar:{id}")).fetch_one(&state.db).await?;
+    let mirror_path: Option<String> = sqlx::query_scalar("SELECT path FROM mirror_files WHERE document_id = ?").bind(&id).fetch_optional(&state.db).await?;
     Ok(Json(json!({
+        "mirror_path": mirror_path,
         "extracted": extracted,
         "similar": similar.filter(|_| !dismissed).map(|(id, title, date)| json!({"id": id, "title": title, "doc_date": date})),
         "document": doc,
@@ -535,6 +640,8 @@ pub struct UpdateBody {
     tag_ids: Vec<String>,
     notes: String,
     space_id: Option<String>,
+    #[serde(default)]
+    storage_path_id: Option<String>,
 }
 
 pub fn valid_date(d: &str) -> bool {
@@ -568,6 +675,7 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     };
     let mut correspondent = b.correspondent_id.filter(|c| !c.is_empty());
     let mut doc_type = b.doc_type_id.filter(|c| !c.is_empty());
+    let mut storage_path = b.storage_path_id.filter(|c| !c.is_empty());
     let mut tags = b.tag_ids;
     // Stammdaten müssen zum Bereich gehören. Beim Verschieben namensgleich im Ziel anlegen.
     if let Some(c) = correspondent.clone() {
@@ -588,6 +696,19 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
             doc_type = Some(insert_meta(&state.db, &target, Meta::Types, &name, None).await?);
         }
     }
+    if let Some(p) = storage_path.clone() {
+        if !belongs(&state.db, "storage_paths", &p, &space).await? {
+            return Err(bad("Speicherpfad gehört nicht zu diesem Bereich"));
+        }
+        if target != space {
+            let (name, path): (String, String) = sqlx::query_as("SELECT name, path FROM storage_paths WHERE id = ?").bind(&p).fetch_one(&state.db).await?;
+            let (new, created) = crate::spaces::insert_meta_new(&state.db, &target, Meta::Paths, &name, None).await?;
+            if created {
+                sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(path).bind(&new).execute(&state.db).await?;
+            }
+            storage_path = Some(new);
+        }
+    }
     let mut mapped = Vec::new();
     for t in &tags {
         if !belongs(&state.db, "tags", t, &space).await? {
@@ -602,11 +723,12 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
         tags = mapped;
     }
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE documents SET title = ?, doc_date = ?, correspondent_id = ?, doc_type_id = ?, notes = ?, space_id = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE documents SET title = ?, doc_date = ?, correspondent_id = ?, doc_type_id = ?, storage_path_id = ?, notes = ?, space_id = ?, updated_at = ? WHERE id = ?")
         .bind(title)
         .bind(&doc_date)
         .bind(&correspondent)
         .bind(&doc_type)
+        .bind(&storage_path)
         .bind(&b.notes)
         .bind(&target)
         .bind(now())
@@ -629,6 +751,7 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     tx.commit().await?;
     reindex(&state.db, &id).await?;
     crate::audit::log(&state.db, Some(&user.id), Some(&target), "document.update", &id, "").await;
+    crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -639,6 +762,7 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
     sqlx::query("DELETE FROM documents WHERE id = ?").bind(&id).execute(&state.db).await?;
     storage::remove_all(&state, &id).await;
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.delete", &id, &title).await;
+    crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -743,4 +867,104 @@ mod tests {
         assert!(!safe_inline("text/html"));
         assert!(!safe_inline("image/svg+xml"));
     }
+}
+
+#[derive(Deserialize)]
+pub struct BulkBody {
+    ids: Vec<String>,
+    /// add_tag | remove_tag | set_correspondent | set_doc_type | set_storage_path | reprocess | delete
+    action: String,
+    /// ID des Schlagworts/Absenders/…; leer = Zuordnung entfernen
+    #[serde(default)]
+    value: Option<String>,
+}
+
+/// Mehrere Dokumente auf einmal bearbeiten (wie in Paperless).
+pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Json<BulkBody>) -> ApiResult<Json<Value>> {
+    if b.ids.is_empty() || b.ids.len() > 1000 {
+        return Err(bad("1 bis 1000 Dokumente auswählen"));
+    }
+    let mut ids = b.ids.clone();
+    ids.sort();
+    ids.dedup();
+    // Zugriff: Bearbeitungsrecht auf jedes einzelne Dokument
+    let mut spaces = std::collections::HashSet::new();
+    for id in &ids {
+        let (space, _) = access(&state, &user, id, Role::Editor).await?;
+        spaces.insert(space);
+    }
+    let value = b.value.clone().filter(|v| !v.is_empty());
+    // Zuordnungen gehören zu einem Bereich → nur für Dokumente aus genau diesem Bereich
+    let table = match b.action.as_str() {
+        "add_tag" | "remove_tag" => Some("tags"),
+        "set_correspondent" => Some("correspondents"),
+        "set_doc_type" => Some("doc_types"),
+        "set_storage_path" => Some("storage_paths"),
+        "reprocess" | "delete" => None,
+        _ => return Err(bad("Unbekannte Aktion")),
+    };
+    if let Some(table) = table {
+        let needs_value = matches!(b.action.as_str(), "add_tag" | "remove_tag");
+        if needs_value && value.is_none() {
+            return Err(bad("Bitte ein Schlagwort wählen"));
+        }
+        if let Some(v) = &value {
+            let item_space: Option<String> = sqlx::query_scalar(&format!("SELECT space_id FROM {table} WHERE id = ?")).bind(v).fetch_optional(&state.db).await?;
+            let item_space = item_space.ok_or(ApiError::NotFound)?;
+            if spaces.len() != 1 || !spaces.contains(&item_space) {
+                return Err(bad("Die ausgewählten Dokumente müssen im selben Bereich liegen wie der gewählte Eintrag"));
+            }
+        }
+    }
+    let _write = state.write_lock.lock().await;
+    let mut tx = state.db.begin().await?;
+    let mut deleted = Vec::new();
+    for id in &ids {
+        match b.action.as_str() {
+            "add_tag" => {
+                sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(id).bind(&value).execute(&mut *tx).await?;
+            }
+            "remove_tag" => {
+                sqlx::query("DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?").bind(id).bind(&value).execute(&mut *tx).await?;
+            }
+            "set_correspondent" | "set_doc_type" | "set_storage_path" => {
+                let col = match b.action.as_str() {
+                    "set_correspondent" => "correspondent_id",
+                    "set_doc_type" => "doc_type_id",
+                    _ => "storage_path_id",
+                };
+                sqlx::query(&format!("UPDATE documents SET {col} = ?, updated_at = ? WHERE id = ?")).bind(&value).bind(now()).bind(id).execute(&mut *tx).await?;
+            }
+            "reprocess" => {
+                sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0 WHERE id = ?").bind(id).execute(&mut *tx).await?;
+            }
+            "delete" => {
+                let (space, title): (String, String) = sqlx::query_as("SELECT space_id, title FROM documents WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
+                for table in ["documents_fts", "documents_tri"] {
+                    sqlx::query(&format!("DELETE FROM {table} WHERE rowid = (SELECT seq FROM documents WHERE id = ?)")).bind(id).execute(&mut *tx).await?;
+                }
+                sqlx::query("DELETE FROM documents WHERE id = ?").bind(id).execute(&mut *tx).await?;
+                deleted.push((id.clone(), space, title));
+                continue;
+            }
+            _ => {}
+        }
+        if b.action != "reprocess" {
+            reindex_conn(&mut tx, id).await?;
+        }
+    }
+    tx.commit().await?;
+    drop(_write);
+    for (id, space, title) in &deleted {
+        storage::remove_all(&state, id).await;
+        crate::audit::log(&state.db, Some(&user.id), Some(space), "document.delete", id, title).await;
+    }
+    if b.action == "reprocess" {
+        state.worker.notify_one();
+    }
+    for s in &spaces {
+        crate::matching::forget(s);
+    }
+    crate::mirror::touch(&state);
+    Ok(Json(json!({"ok": true, "count": ids.len()})))
 }

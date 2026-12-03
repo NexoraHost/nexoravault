@@ -66,6 +66,7 @@ export interface Me {
   is_admin: boolean
   notify_email: boolean
   has_calendar: boolean
+  calendar: { created_at: string | null; last_fetch: string | null; client: string } | null
 }
 
 export interface Space {
@@ -74,6 +75,9 @@ export interface Space {
   role: Role
   members: number
   documents: number
+  /** Ablage-Ordner mit sprechenden Dateinamen */
+  mirror: boolean
+  mirror_template: string
 }
 
 export type MatchAlgo = 'none' | 'any' | 'all' | 'literal' | 'regex' | 'fuzzy' | 'auto'
@@ -87,13 +91,18 @@ export interface MetaItem {
   match_text: string
   match_insensitive: boolean
   is_inbox: boolean
+  /** nur Speicherpfade: Vorlage */
+  path: string | null
 }
 
 export interface SpaceMeta {
   tags: MetaItem[]
   correspondents: MetaItem[]
   types: MetaItem[]
+  paths: MetaItem[]
 }
+
+export type MetaKind = 'tags' | 'correspondents' | 'types' | 'paths'
 
 export interface DocRow {
   id: string
@@ -113,6 +122,9 @@ export interface DocRow {
   status: 'pending' | 'processing' | 'done' | 'failed'
   tag_ids: string | null
   snippet: string | null
+  storage_path_id: string | null
+  storage_path: string | null
+  notes: string
 }
 
 export interface DocDetail {
@@ -122,6 +134,7 @@ export interface DocDetail {
     title: string
     correspondent_id: string | null
     doc_type_id: string | null
+    storage_path_id: string | null
     doc_date: string | null
     added_at: string
     updated_at: string
@@ -142,6 +155,8 @@ export interface DocDetail {
   extracted: Extracted | null
   /** Fast gleiches, älteres Dokument (derselbe Brief zweimal gescannt?) */
   similar: { id: string; title: string; doc_date: string | null } | null
+  /** Pfad im Ablage-Ordner (wenn eingeschaltet) */
+  mirror_path: string | null
   tag_ids: string[]
   role: Role
   contracts: { id: string; title: string }[]
@@ -221,7 +236,9 @@ export interface Status {
   version?: string
   setup_needed: boolean
   /** nur für Angemeldete */
-  tools?: { ocrmypdf: boolean; tesseract: boolean; pdftoppm: boolean }
+  tools?: { ocrmypdf: boolean; tesseract: boolean; pdftoppm: boolean; pdftotext?: boolean }
+  /** Ablage-Ordner möglich (nur ohne Verschlüsselung); Ort nur für Admins */
+  ablage?: { available: boolean; dir: string | null }
   /** Dateien und Datenbank verschlüsselt gespeichert */
   encrypted?: boolean
   /** Admin hat den Notfall-Schlüssel noch nicht gesichert */
@@ -263,6 +280,7 @@ export interface Features {
   tax: boolean
   digest: boolean
   letter_pdf: boolean
+  mail_import: boolean
   power: 'auto' | 'eco' | 'normal'
   ocr_night: boolean
 }
@@ -298,4 +316,84 @@ export async function downloadPost(path: string, body: unknown, fallbackName: st
   a.download = name
   a.click()
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
+}
+
+export interface SavedView {
+  id: string
+  name: string
+  /** Filter als URL-Parameter der Dokumentenliste */
+  query: string
+  on_overview: boolean
+  in_sidebar: boolean
+  position: number
+}
+
+let viewCache: Promise<SavedView[]> | null = null
+const viewListeners = new Set<() => void>()
+export function loadViews(force = false): Promise<SavedView[]> {
+  if (!viewCache || force)
+    viewCache = api<SavedView[]>('/views').catch((e) => {
+      viewCache = null
+      throw e
+    })
+  return viewCache
+}
+/** Nach Änderungen: alle Anzeigen (Seitenleiste, Übersicht) neu laden */
+export function viewsChanged() {
+  viewCache = null
+  viewListeners.forEach((f) => f())
+}
+export function onViewsChanged(f: () => void) {
+  viewListeners.add(f)
+  return () => {
+    viewListeners.delete(f)
+  }
+}
+
+export interface MailRule {
+  id: string
+  account_id: string
+  name: string
+  position: number
+  enabled: boolean
+  folder: string
+  max_age_days: number
+  only_unseen: boolean
+  filter_from: string
+  filter_to: string
+  filter_subject: string
+  filter_body: string
+  filter_filename: string
+  consume: 'attachments' | 'mail' | 'both'
+  space_id: string
+  title_from: 'subject' | 'filename'
+  correspondent_mode: 'none' | 'sender' | 'fixed'
+  correspondent_id: string | null
+  doc_type_id: string | null
+  storage_path_id: string | null
+  /** Komma-Liste */
+  tag_ids: string
+  action: 'none' | 'seen' | 'flag' | 'move' | 'delete'
+  action_folder: string
+}
+
+export interface MailAccount {
+  id: string
+  name: string
+  host: string
+  port: number
+  security: 'tls' | 'starttls'
+  username: string
+  has_password: boolean
+  enabled: boolean
+  interval_min: number
+  last_check: string | null
+  last_error: string
+  rules: MailRule[]
+}
+
+export interface MailImport {
+  enabled: boolean
+  accounts: MailAccount[]
+  recent: { account_id: string; subject: string; sender: string; status: 'done' | 'failed'; documents: number; error: string; processed_at: string; rule: string | null }[]
 }
