@@ -1,0 +1,222 @@
+//! Eigenes Konto und Nutzerverwaltung (Admin).
+
+use crate::{
+    auth::{create_user, hash_password, validate_password, verify_password, AdminUser, CurrentUser},
+    crypto::{random_token, sha256_hex},
+    error::{bad, ApiError, ApiResult},
+    state::AppState,
+};
+use axum::{
+    extract::{Path, State},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Serialize)]
+pub struct Me {
+    #[serde(flatten)]
+    user: CurrentUser,
+    has_calendar: bool,
+}
+
+pub async fn me(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Me>> {
+    let has_calendar: bool = sqlx::query_scalar("SELECT ics_token_hash IS NOT NULL FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
+    Ok(Json(Me { user, has_calendar }))
+}
+
+#[derive(Deserialize)]
+pub struct MeBody {
+    display_name: String,
+    email: String,
+    full_name: String,
+    address: String,
+    notify_email: bool,
+}
+
+pub async fn update_me(State(state): State<AppState>, user: CurrentUser, Json(b): Json<MeBody>) -> ApiResult<Json<Value>> {
+    if b.display_name.len() > 64 || b.email.len() > 200 || b.full_name.len() > 120 || b.address.len() > 500 {
+        return Err(bad("Eingabe zu lang"));
+    }
+    if !b.email.is_empty() && !b.email.contains('@') {
+        return Err(bad("Ungültige E-Mail-Adresse"));
+    }
+    sqlx::query("UPDATE users SET display_name = ?, email = ?, full_name = ?, address = ?, notify_email = ? WHERE id = ?")
+        .bind(b.display_name.trim())
+        .bind(b.email.trim())
+        .bind(b.full_name.trim())
+        .bind(b.address.trim())
+        .bind(b.notify_email)
+        .bind(&user.id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordBody {
+    current: String,
+    new: String,
+}
+
+pub async fn change_password(State(state): State<AppState>, user: CurrentUser, headers: axum::http::HeaderMap, Json(b): Json<PasswordBody>) -> ApiResult<Json<Value>> {
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
+    if !verify_password(&b.current, &hash) {
+        return Err(bad("Das aktuelle Passwort stimmt nicht"));
+    }
+    validate_password(&b.new)?;
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&b.new)?).bind(&user.id).execute(&state.db).await?;
+    // Alle anderen Anmeldungen beenden (falls das alte Passwort oder ein Gerät in falsche Hände kam)
+    let current = crate::auth::session_cookie(&headers).map(|t| crate::crypto::sha256_hex(t.as_bytes())).unwrap_or_default();
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id <> ?").bind(&user.id).bind(current).execute(&state.db).await?;
+    crate::audit::log(&state.db, Some(&user.id), None, "user.password", &user.id, "").await;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Neuer geheimer Kalender-Link (der alte wird ungültig).
+pub async fn new_calendar_link(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
+    let token = random_token(24);
+    sqlx::query("UPDATE users SET ics_token_hash = ? WHERE id = ?").bind(sha256_hex(token.as_bytes())).bind(&user.id).execute(&state.db).await?;
+    let (reachable, hint) = match internet_reachable(&state.cfg.public_url) {
+        Ok(()) => (true, String::new()),
+        Err(h) => (false, h.to_string()),
+    };
+    Ok(Json(json!({"url": format!("{}/calendar/{token}.ics", state.cfg.public_url), "reachable": reachable, "hint": hint})))
+}
+
+/// Kann ein Dienst im Internet (z. B. Google Kalender) diese Adresse abrufen? Google holt
+/// abonnierte Kalender von seinen eigenen Servern – eine Adresse nur im Heimnetz geht dafür nicht.
+pub fn internet_reachable(public_url: &str) -> Result<(), &'static str> {
+    let Some(rest) = public_url.strip_prefix("https://") else {
+        return Err("Die Adresse von NexoraVault beginnt nicht mit https:// – Google Kalender ruft Kalender nur über eine sichere, öffentlich erreichbare Adresse ab. Der Administrator kann sie bei der Installation (Domain) oder mit NV_PUBLIC_URL einstellen.");
+    };
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.rsplit_once(':').map_or(host, |(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host }) };
+    let host = host.to_lowercase();
+    let local = match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80,
+        Err(_) => !host.contains('.') || [".local", ".lan", ".home", ".internal", ".intranet", ".fritz.box", ".localdomain", ".home.arpa"].iter().any(|s| host.ends_with(s)),
+    };
+    if local {
+        return Err("NexoraVault ist nur im Heimnetz erreichbar – Google Kalender kann den Kalender dann nicht abrufen. Kalender auf Handy, iPhone, Mac oder Outlook im selben Netz funktionieren trotzdem.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::internet_reachable as r;
+
+    #[test]
+    fn reachable() {
+        assert!(r("https://vault.example.com").is_ok());
+        assert!(r("https://vault.example.com:8443/").is_ok());
+        assert!(r("http://vault.example.com").is_err());
+        assert!(r("https://192.168.178.20").is_err());
+        assert!(r("https://nas.fritz.box").is_err());
+        assert!(r("https://nas").is_err());
+        assert!(r("https://localhost:8090").is_err());
+        assert!(r("https://[fd00::1]:8090").is_err());
+        assert!(r("https://203.0.113.5").is_ok());
+    }
+}
+
+pub async fn remove_calendar_link(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
+    sqlx::query("UPDATE users SET ics_token_hash = NULL WHERE id = ?").bind(&user.id).execute(&state.db).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct UserRow {
+    id: String,
+    username: String,
+    email: String,
+    display_name: String,
+    is_admin: bool,
+    disabled: bool,
+    created_at: String,
+}
+
+pub async fn list(State(state): State<AppState>, _a: AdminUser) -> ApiResult<Json<Vec<UserRow>>> {
+    let rows = sqlx::query_as("SELECT id, username, email, display_name, is_admin, disabled, created_at FROM users ORDER BY username").fetch_all(&state.db).await?;
+    Ok(Json(rows))
+}
+
+/// Für das Hinzufügen zu Bereichen: nur Name und ID, für alle angemeldeten Nutzer.
+pub async fn directory(State(state): State<AppState>, _u: CurrentUser) -> ApiResult<Json<Vec<Value>>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT id, username, display_name FROM users WHERE disabled = 0 ORDER BY username").fetch_all(&state.db).await?;
+    Ok(Json(rows.into_iter().map(|(id, u, d)| json!({"id": id, "username": u, "display_name": d})).collect()))
+}
+
+#[derive(Deserialize)]
+pub struct CreateBody {
+    username: String,
+    email: String,
+    password: String,
+    is_admin: bool,
+}
+
+pub async fn create(State(state): State<AppState>, _a: AdminUser, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
+    let id = create_user(&state, b.username.trim(), &b.email, &b.password, b.is_admin).await?;
+    Ok(Json(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateBody {
+    is_admin: bool,
+    disabled: bool,
+    password: Option<String>,
+}
+
+pub async fn update(State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>, Json(b): Json<UpdateBody>) -> ApiResult<Json<Value>> {
+    if id == admin.id && (!b.is_admin || b.disabled) {
+        return Err(bad("Du kannst dir die eigenen Adminrechte nicht entziehen"));
+    }
+    let n = sqlx::query("UPDATE users SET is_admin = ?, disabled = ? WHERE id = ?").bind(b.is_admin).bind(b.disabled).bind(&id).execute(&state.db).await?.rows_affected();
+    if n == 0 {
+        return Err(ApiError::NotFound);
+    }
+    if let Some(pw) = b.password.filter(|p| !p.is_empty()) {
+        validate_password(&pw)?;
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&pw)?).bind(&id).execute(&state.db).await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
+    }
+    if b.disabled {
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Löscht den Nutzer. Bereiche, in denen er alleiniger Besitzer war, gehen an einen anderen
+/// Bearbeiter über; ohne weitere Mitglieder werden sie mit allen Daten gelöscht.
+pub async fn delete(State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    if id == admin.id {
+        return Err(bad("Du kannst dich nicht selbst löschen"));
+    }
+    let mut tx = state.db.begin().await?;
+    let owned: Vec<String> = sqlx::query_scalar("SELECT space_id FROM space_members WHERE user_id = ? AND role = 'owner'").bind(&id).fetch_all(&mut *tx).await?;
+    let mut orphaned = Vec::new();
+    for space in owned {
+        let other_owner: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner' AND user_id <> ?").bind(&space).bind(&id).fetch_one(&mut *tx).await?;
+        if other_owner > 0 {
+            continue;
+        }
+        let heir: Option<String> = sqlx::query_scalar("SELECT user_id FROM space_members WHERE space_id = ? AND user_id <> ? ORDER BY role = 'editor' DESC LIMIT 1").bind(&space).bind(&id).fetch_optional(&mut *tx).await?;
+        match heir {
+            Some(h) => {
+                sqlx::query("UPDATE space_members SET role = 'owner' WHERE space_id = ? AND user_id = ?").bind(&space).bind(h).execute(&mut *tx).await?;
+            }
+            None => orphaned.push(space),
+        }
+    }
+    for space in &orphaned {
+        sqlx::query("DELETE FROM spaces WHERE id = ?").bind(space).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    // Suchindex der mitgelöschten Dokumente entfernen (DSGVO: wirklich weg)
+    crate::documents::unindex_orphans(&state.db).await?;
+    crate::storage::collect_garbage(&state).await;
+    Ok(Json(json!({"ok": true, "deleted_spaces": orphaned.len()})))
+}

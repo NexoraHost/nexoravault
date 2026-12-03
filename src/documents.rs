@@ -1,0 +1,746 @@
+//! Dokumente: hochladen, suchen, ansehen, bearbeiten, löschen.
+
+use crate::{
+    auth::{require_space, CurrentUser, Role},
+    crypto::sha256_hex,
+    error::{bad, ApiError, ApiResult},
+    spaces::{insert_meta, Meta},
+    state::{new_id, now, AppState},
+    storage::{self, Variant},
+};
+use axum::{
+    body::Body,
+    extract::{Multipart, Path, Query, State},
+    http::{header, HeaderValue},
+    response::Response,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{QueryBuilder, Sqlite};
+
+/// Was beim Anlegen eines Dokuments schon bekannt ist (Upload oder Import).
+#[derive(Default)]
+pub struct NewDoc {
+    pub title: Option<String>,
+    pub doc_date: Option<String>,
+    pub correspondent_id: Option<String>,
+    pub doc_type_id: Option<String>,
+    pub tag_ids: Vec<String>,
+    pub notes: String,
+    pub source: &'static str,
+    pub paperless_id: Option<i64>,
+    /// Text liegt schon vor (Paperless) – keine erneute Texterkennung nötig.
+    pub content: Option<String>,
+    pub added_at: Option<String>,
+    /// Durchsuchbares PDF liegt schon vor (Paperless-Archivversion).
+    pub archive: Option<Vec<u8>>,
+}
+
+pub enum Ingested {
+    Created(String),
+    Duplicate(String),
+}
+
+pub fn guess_mime(name: &str, data: &[u8]) -> String {
+    if data.starts_with(b"%PDF") {
+        return "application/pdf".into();
+    }
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg".into();
+    }
+    if data.starts_with(b"\x89PNG") {
+        return "image/png".into();
+    }
+    mime_guess::from_path(name).first_or_octet_stream().essence_str().to_string()
+}
+
+fn title_from_name(name: &str) -> String {
+    let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let t: String = stem.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.is_empty() { "Dokument".into() } else { t.chars().take(200).collect() }
+}
+
+pub fn clean_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let s: String = base.chars().filter(|c| !c.is_control() && *c != '"').take(200).collect();
+    if s.trim().is_empty() { "dokument".into() } else { s }
+}
+
+/// Speichert eine Datei als neues Dokument und stößt die Verarbeitung an.
+pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &str, data: Vec<u8>, meta: NewDoc) -> ApiResult<Ingested> {
+    if data.is_empty() {
+        return Err(bad(format!("{name}: Datei ist leer")));
+    }
+    let name = clean_filename(name);
+    let sha = {
+        let d = data.clone();
+        tokio::task::spawn_blocking(move || sha256_hex(&d)).await.map_err(anyhow::Error::from)?
+    };
+    if let Some(existing) = sqlx::query_scalar::<_, String>("SELECT id FROM documents WHERE space_id = ? AND sha256 = ?").bind(space).bind(&sha).fetch_optional(&state.db).await? {
+        return Ok(Ingested::Duplicate(existing));
+    }
+    let id = new_id();
+    let mime = guess_mime(&name, &data);
+    storage::write(state, &id, Variant::Original, &data).await?;
+    let has_archive = match &meta.archive {
+        Some(a) if a.starts_with(b"%PDF") => {
+            storage::write(state, &id, Variant::Archive, a).await?;
+            true
+        }
+        _ => false,
+    };
+    let title = meta.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_from_name(&name));
+    // Immer „pending“: Auch importierte Dokumente mit fertigem Text brauchen ein Vorschaubild.
+    let status = "pending";
+    let added = meta.added_at.unwrap_or_else(now);
+    // Importierte Dokumente sind schon zugeordnet; neue werden nach der Texterkennung zugeordnet.
+    let imported = meta.paperless_id.is_some();
+    // Alle Schreibvorgänge in einem Rutsch (eine Transaktion, kein Warten auf andere Schreiber)
+    let _write = state.write_lock.lock().await;
+    let mut tx = state.db.begin().await?;
+    let res = sqlx::query(
+        "INSERT INTO documents (id, space_id, title, correspondent_id, doc_type_id, doc_date, added_at, updated_at, original_name, mime, size, sha256, content, status, notes, source, paperless_id, created_by, has_archive, matched, seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM documents))",
+    )
+    .bind(&id)
+    .bind(space)
+    .bind(&title)
+    .bind(&meta.correspondent_id)
+    .bind(&meta.doc_type_id)
+    .bind(&meta.doc_date)
+    .bind(&added)
+    .bind(now())
+    .bind(&name)
+    .bind(&mime)
+    .bind(data.len() as i64)
+    .bind(&sha)
+    .bind(meta.content.as_deref().unwrap_or(""))
+    .bind(status)
+    .bind(&meta.notes)
+    .bind(meta.source)
+    .bind(meta.paperless_id)
+    .bind(user)
+    .bind(has_archive)
+    .bind(imported)
+    .execute(&mut *tx)
+    .await;
+    if let Err(e) = res {
+        drop(tx);
+        storage::remove_all(state, &id).await;
+        return Err(e.into());
+    }
+    for tag in &meta.tag_ids {
+        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(&id).bind(tag).execute(&mut *tx).await?;
+    }
+    if !imported {
+        // Posteingang-Schlagwörter: neue Dokumente sind „noch zu prüfen“
+        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) SELECT ?, id FROM tags WHERE space_id = ? AND is_inbox = 1").bind(&id).bind(space).execute(&mut *tx).await?;
+    }
+    reindex_conn(&mut tx, &id).await?;
+    tx.commit().await?;
+    drop(_write);
+    // Auch bei vorhandenem Text (Import) ein Vorschaubild erzeugen lassen.
+    state.worker.notify_one();
+    Ok(Ingested::Created(id))
+}
+
+/// SQL-Ausdruck für die Stammdaten eines Dokuments (Schlagwörter, Absender, Art) als Suchtext.
+const META_SQL: &str = "COALESCE((SELECT group_concat(t.name, ' ') FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id), '') || ' ' ||
+     COALESCE((SELECT name FROM correspondents WHERE id = d.correspondent_id), '') || ' ' || COALESCE((SELECT name FROM doc_types WHERE id = d.doc_type_id), '')";
+
+/// Volltextindex (Wörter + Wortteile) eines Dokuments neu schreiben – innerhalb einer
+/// laufenden Transaktion. Der Index-Eintrag hat dieselbe Nummer wie das Dokument (`seq`),
+/// so findet SQLite den alten Eintrag sofort, statt den ganzen Index zu durchsuchen.
+pub async fn reindex_conn(c: &mut sqlx::SqliteConnection, id: &str) -> Result<(), sqlx::Error> {
+    for table in ["documents_fts", "documents_tri"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE rowid = (SELECT seq FROM documents WHERE id = ?)")).bind(id).execute(&mut *c).await?;
+        sqlx::query(&format!("INSERT INTO {table} (rowid, doc_id, title, content, notes, meta) SELECT d.seq, d.id, d.title, d.content, d.notes, {META_SQL} FROM documents d WHERE d.id = ?"))
+            .bind(id)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Wie [`reindex_conn`], als eigene Transaktion.
+pub async fn reindex(db: &sqlx::SqlitePool, id: &str) -> ApiResult<()> {
+    let mut tx = db.begin().await?;
+    reindex_conn(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Ganzen Bereich neu indizieren (nach Umbenennen eines Schlagworts o. Ä.); `None` = alles.
+pub async fn reindex_space(db: &sqlx::SqlitePool, space: Option<&str>) -> ApiResult<()> {
+    let mut tx = db.begin().await?;
+    for table in ["documents_fts", "documents_tri"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE ? IS NULL OR rowid IN (SELECT seq FROM documents WHERE space_id = ?)")).bind(space).bind(space).execute(&mut *tx).await?;
+        sqlx::query(&format!("INSERT INTO {table} (rowid, doc_id, title, content, notes, meta) SELECT d.seq, d.id, d.title, d.content, d.notes, {META_SQL} FROM documents d WHERE ? IS NULL OR d.space_id = ?"))
+            .bind(space)
+            .bind(space)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Aus dem Suchindex entfernen – vor dem Löschen des Dokuments aufrufen (braucht dessen Nummer).
+pub async fn unindex(db: &sqlx::SqlitePool, id: &str) {
+    for table in ["documents_fts", "documents_tri"] {
+        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE rowid = (SELECT seq FROM documents WHERE id = ?)")).bind(id).execute(db).await;
+    }
+}
+
+/// Index-Einträge ohne Dokument entfernen (nach Löschen eines Bereichs oder Nutzers)
+pub async fn unindex_orphans(db: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
+    for table in ["documents_fts", "documents_tri"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE rowid NOT IN (SELECT seq FROM documents WHERE seq IS NOT NULL)")).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Aufbereitete Suchanfrage.
+///
+/// Syntax wie gewohnt: Wörter (alle müssen vorkommen, auch als Wortteil), „genaue Phrase“ in
+/// Anführungszeichen, `-wort` schließt aus. Ab 3 Zeichen wird mit Trigrammen gesucht, d. h.
+/// „versicherung“ findet auch „Hausratversicherung“; kürzere Begriffe als Wortanfang.
+#[derive(Debug, Default, PartialEq)]
+pub struct Search {
+    /// Ausdruck für `documents_tri MATCH`
+    pub tri: Option<String>,
+    /// Ausdruck für `documents_fts MATCH` (kurze Begriffe)
+    pub word: Option<String>,
+    /// Gesuchte Begriffe (ohne ausgeschlossene) – für Textausschnitt und Hervorhebung
+    pub terms: Vec<String>,
+}
+
+fn quote(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', ""))
+}
+
+pub fn parse_search(q: &str) -> Search {
+    let mut terms: Vec<(bool, String)> = Vec::new(); // (ausschließen, Begriff)
+    let mut rest = q.trim();
+    while !rest.is_empty() && terms.len() < 16 {
+        let neg = rest.starts_with('-') && rest.len() > 1;
+        if neg {
+            rest = &rest[1..];
+        }
+        let (term, next) = if let Some(r) = rest.strip_prefix('"') {
+            match r.find('"') {
+                Some(end) => (&r[..end], &r[end + 1..]),
+                None => (r, ""),
+            }
+        } else {
+            match rest.find(char::is_whitespace) {
+                Some(end) => (&rest[..end], &rest[end..]),
+                None => (rest, ""),
+            }
+        };
+        let term: String = term.chars().filter(|c| !c.is_control() && *c != '"').collect::<String>().trim().to_string();
+        if !term.is_empty() {
+            terms.push((neg, term));
+        }
+        rest = next.trim_start();
+    }
+    let long: Vec<&(bool, String)> = terms.iter().filter(|(_, t)| t.chars().count() >= 3).collect();
+    let short: Vec<&(bool, String)> = terms.iter().filter(|(neg, t)| !neg && t.chars().count() < 3).collect();
+    let mut s = Search { terms: terms.iter().filter(|(neg, _)| !neg).map(|(_, t)| t.clone()).collect(), ..Default::default() };
+    let pos: Vec<String> = long.iter().filter(|(neg, _)| !neg).map(|(_, t)| quote(t)).collect();
+    if !pos.is_empty() {
+        let mut expr = pos.join(" AND ");
+        for (_, t) in long.iter().filter(|(neg, _)| *neg) {
+            expr = format!("({expr}) NOT {}", quote(t));
+        }
+        s.tri = Some(expr);
+    }
+    let short: Vec<String> = short.iter().filter_map(|(_, t)| {
+        let w: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+        (!w.is_empty()).then(|| format!("{}*", quote(&w)))
+    }).collect();
+    if !short.is_empty() {
+        s.word = Some(short.join(" "));
+    }
+    s
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    space: Option<String>,
+    q: Option<String>,
+    tag: Option<String>,
+    correspondent: Option<String>,
+    doc_type: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    status: Option<String>,
+    sort: Option<String>,
+    page: Option<i64>,
+    per_page: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct DocRow {
+    id: String,
+    space_id: String,
+    space_name: String,
+    title: String,
+    correspondent_id: Option<String>,
+    correspondent: Option<String>,
+    doc_type_id: Option<String>,
+    doc_type: Option<String>,
+    doc_date: Option<String>,
+    added_at: String,
+    original_name: String,
+    mime: String,
+    size: i64,
+    has_thumb: bool,
+    status: String,
+    tag_ids: Option<String>,
+    snippet: Option<String>,
+}
+
+pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let per_page = q.per_page.unwrap_or(50).clamp(1, 200);
+    let page = q.page.unwrap_or(1).max(1);
+    let search = q.q.as_deref().map(parse_search).unwrap_or_default();
+    // Haupttabelle für Treffer-Ausschnitt und Rangfolge
+    let main = if search.tri.is_some() { Some("documents_tri") } else if search.word.is_some() { Some("documents_fts") } else { None };
+
+    let build = |count: bool| {
+        let mut b: QueryBuilder<Sqlite> = QueryBuilder::new(if count {
+            "SELECT COUNT(*) FROM documents d"
+        } else {
+            "SELECT d.id, d.space_id, s.name AS space_name, d.title, d.correspondent_id, c.name AS correspondent, d.doc_type_id, t.name AS doc_type,
+                    d.doc_date, d.added_at, d.original_name, d.mime, d.size, d.has_thumb, d.status,
+                    (SELECT group_concat(tag_id) FROM document_tags x WHERE x.document_id = d.id) AS tag_ids, "
+        });
+        if !count {
+            if let (Some(_), Some(term)) = (main, search.terms.first()) {
+                // Ausschnitt rund um die erste Fundstelle. Viel billiger als snippet() von FTS5,
+                // das jedes Treffer-Dokument komplett neu zerlegen müsste.
+                b.push("substr(d.content, max(1, instr(lower(d.content), lower(").push_bind(term.clone()).push(")) - 70), 220) AS snippet FROM documents d");
+            } else {
+                b.push("NULL AS snippet FROM documents d");
+            }
+            b.push(" JOIN spaces s ON s.id = d.space_id LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN doc_types t ON t.id = d.doc_type_id");
+        }
+        if let Some(t) = main {
+            b.push(format!(" JOIN {t} ON {t}.rowid = d.seq"));
+        }
+        // Zugriff: nur Bereiche, in denen der Nutzer Mitglied ist.
+        b.push(" WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ").push_bind(user.id.clone()).push(")");
+        if let Some(space) = &q.space {
+            b.push(" AND d.space_id = ").push_bind(space.clone());
+        }
+        if let Some(f) = &search.tri {
+            b.push(" AND documents_tri MATCH ").push_bind(f.clone());
+        }
+        if let Some(f) = &search.word {
+            if search.tri.is_some() {
+                b.push(" AND d.seq IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ").push_bind(f.clone()).push(")");
+            } else {
+                b.push(" AND documents_fts MATCH ").push_bind(f.clone());
+            }
+        }
+        if let Some(tag) = &q.tag {
+            b.push(" AND d.id IN (SELECT document_id FROM document_tags WHERE tag_id = ").push_bind(tag.clone()).push(")");
+        }
+        if let Some(c) = &q.correspondent {
+            b.push(" AND d.correspondent_id = ").push_bind(c.clone());
+        }
+        if let Some(t) = &q.doc_type {
+            b.push(" AND d.doc_type_id = ").push_bind(t.clone());
+        }
+        if let Some(from) = &q.from {
+            b.push(" AND COALESCE(d.doc_date, substr(d.added_at, 1, 10)) >= ").push_bind(from.clone());
+        }
+        if let Some(to) = &q.to {
+            b.push(" AND COALESCE(d.doc_date, substr(d.added_at, 1, 10)) <= ").push_bind(to.clone());
+        }
+        if let Some(st) = &q.status {
+            b.push(" AND d.status = ").push_bind(st.clone());
+        }
+        if !count {
+            b.push(match (q.sort.as_deref(), main) {
+                (Some("title"), _) => " ORDER BY d.title COLLATE NOCASE".to_string(),
+                (Some("date"), _) => " ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) DESC, d.added_at DESC".to_string(),
+                (None | Some(""), Some(t)) => format!(" ORDER BY bm25({t}, 0, 10.0, 1.0, 3.0, 5.0)"),
+                _ => " ORDER BY d.added_at DESC".to_string(),
+            });
+            b.push(" LIMIT ").push_bind(per_page).push(" OFFSET ").push_bind((page - 1) * per_page);
+        }
+        b
+    };
+
+    let total: i64 = build(true).build_query_scalar().fetch_one(&state.db).await?;
+    let mut rows: Vec<DocRow> = build(false).build_query_as().fetch_all(&state.db).await?;
+    for r in &mut rows {
+        r.snippet = r.snippet.take().map(|s| snippet(&s, &search.terms)).filter(|s| !s.is_empty());
+    }
+    Ok(Json(json!({"total": total, "page": page, "per_page": per_page, "items": rows})))
+}
+
+/// Ausschnitt aufbereiten: Zeilenumbrüche glätten, an Wortgrenzen kürzen, Suchbegriffe
+/// mit [[…]] markieren (wie bisher von FTS5 geliefert).
+pub fn snippet(raw: &str, terms: &[String]) -> String {
+    let flat: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words: Vec<&str> = flat.split(' ').collect();
+    let (mut pre, mut post) = (false, false);
+    if words.len() > 4 {
+        // Angeschnittene Wörter am Rand weglassen
+        words.remove(0);
+        words.pop();
+        pre = true;
+        post = true;
+    }
+    let text = words.join(" ");
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let mut marks = vec![false; chars.len()];
+    for t in terms {
+        let t: Vec<char> = t.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+        if t.is_empty() || t.len() > lower.len() {
+            continue;
+        }
+        for i in 0..=lower.len() - t.len() {
+            if lower[i..i + t.len()] == t[..] {
+                marks[i..i + t.len()].iter_mut().for_each(|m| *m = true);
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    if pre {
+        out.push_str("… ");
+    }
+    for (i, c) in chars.iter().enumerate() {
+        if marks[i] && (i == 0 || !marks[i - 1]) {
+            out.push_str("[[");
+        }
+        out.push(*c);
+        if marks[i] && (i + 1 == chars.len() || !marks[i + 1]) {
+            out.push_str("]]");
+        }
+    }
+    if post {
+        out.push_str(" …");
+    }
+    out
+}
+
+/// Dokument laden und Zugriff prüfen; liefert (space_id, Rolle).
+pub async fn access(state: &AppState, user: &CurrentUser, id: &str, min: Role) -> ApiResult<(String, Role)> {
+    let space: Option<String> = sqlx::query_scalar("SELECT space_id FROM documents WHERE id = ?").bind(id).fetch_optional(&state.db).await?;
+    let space = space.ok_or(ApiError::NotFound)?;
+    let role = require_space(state, user, &space, min).await?;
+    Ok((space, role))
+}
+
+pub async fn upload(State(state): State<AppState>, user: CurrentUser, mut mp: Multipart) -> ApiResult<Json<Value>> {
+    let mut space: Option<String> = None;
+    let mut results = Vec::new();
+    while let Some(field) = mp.next_field().await.map_err(|e| bad(format!("Upload fehlgeschlagen: {e}")))? {
+        match field.name() {
+            Some("space_id") => {
+                let s = field.text().await.map_err(|e| bad(e.to_string()))?;
+                require_space(&state, &user, &s, Role::Editor).await?;
+                space = Some(s);
+            }
+            Some("file") => {
+                let space = space.clone().ok_or_else(|| bad("space_id muss vor den Dateien kommen"))?;
+                let name = field.file_name().unwrap_or("dokument").to_string();
+                let data = field.bytes().await.map_err(|e| bad(format!("{name}: {e}")))?;
+                let source = if name.starts_with("scan-") { "mobile" } else { "upload" };
+                match ingest(&state, &space, Some(&user.id), &name, data.to_vec(), NewDoc { source, ..Default::default() }).await? {
+                    Ingested::Created(id) => {
+                        crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.upload", &id, &name).await;
+                        results.push(json!({"name": name, "id": id, "duplicate": false}));
+                    }
+                    Ingested::Duplicate(id) => results.push(json!({"name": name, "id": id, "duplicate": true})),
+                }
+            }
+            _ => {}
+        }
+    }
+    if results.is_empty() {
+        return Err(bad("Keine Datei erhalten"));
+    }
+    Ok(Json(json!({"files": results})))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct DocDetail {
+    id: String,
+    space_id: String,
+    title: String,
+    correspondent_id: Option<String>,
+    doc_type_id: Option<String>,
+    doc_date: Option<String>,
+    added_at: String,
+    updated_at: String,
+    original_name: String,
+    mime: String,
+    size: i64,
+    has_archive: bool,
+    has_thumb: bool,
+    content: String,
+    status: String,
+    error: String,
+    notes: String,
+    source: String,
+    extracted: String,
+    needs_ocr: bool,
+    similar_to: Option<String>,
+}
+
+pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (_, role) = access(&state, &user, &id, Role::Viewer).await?;
+    let doc: DocDetail = sqlx::query_as(
+        "SELECT id, space_id, title, correspondent_id, doc_type_id, doc_date, added_at, updated_at, original_name, mime, size, has_archive, has_thumb, content, status, error, notes, source, extracted, needs_ocr, similar_to FROM documents WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await?;
+    let tag_ids: Vec<String> = sqlx::query_scalar("SELECT tag_id FROM document_tags WHERE document_id = ?").bind(&id).fetch_all(&state.db).await?;
+    let contracts: Vec<(String, String)> = sqlx::query_as("SELECT c.id, c.title FROM contracts c JOIN contract_documents x ON x.contract_id = c.id WHERE x.document_id = ?").bind(&id).fetch_all(&state.db).await?;
+    let deadlines: Vec<(String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, title, due_date, done_at FROM deadlines WHERE document_id = ? ORDER BY due_date").bind(&id).fetch_all(&state.db).await?;
+    // Erkannte Angaben als Objekt; Duplikat-Hinweis mit Titel (nur wenn abgeschaltet nicht)
+    let f = crate::features::load(&state).await;
+    let extracted: Value = if f.extract { serde_json::from_str(&doc.extracted).unwrap_or(Value::Null) } else { Value::Null };
+    let similar: Option<(String, String, Option<String>)> = match (&doc.similar_to, f.similar) {
+        (Some(other), true) => sqlx::query_as("SELECT id, title, doc_date FROM documents WHERE id = ? AND space_id = ?").bind(other).bind(&doc.space_id).fetch_optional(&state.db).await?,
+        _ => None,
+    };
+    let dismissed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(format!("similar:{id}")).fetch_one(&state.db).await?;
+    Ok(Json(json!({
+        "extracted": extracted,
+        "similar": similar.filter(|_| !dismissed).map(|(id, title, date)| json!({"id": id, "title": title, "doc_date": date})),
+        "document": doc,
+        "tag_ids": tag_ids,
+        "role": role,
+        "contracts": contracts.into_iter().map(|(id, title)| json!({"id": id, "title": title})).collect::<Vec<_>>(),
+        "deadlines": deadlines.into_iter().map(|(id, title, due, done)| json!({"id": id, "title": title, "due_date": due, "done_at": done})).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateBody {
+    title: String,
+    doc_date: Option<String>,
+    correspondent_id: Option<String>,
+    doc_type_id: Option<String>,
+    tag_ids: Vec<String>,
+    notes: String,
+    space_id: Option<String>,
+}
+
+pub fn valid_date(d: &str) -> bool {
+    chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
+}
+
+async fn belongs(db: &sqlx::SqlitePool, table: &str, id: &str, space: &str) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ? AND space_id = ?)")).bind(id).bind(space).fetch_one(db).await?)
+}
+
+pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<UpdateBody>) -> ApiResult<Json<Value>> {
+    let (space, _) = access(&state, &user, &id, Role::Editor).await?;
+    let title = b.title.trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err(bad("Titel: 1–200 Zeichen"));
+    }
+    if b.notes.len() > 20_000 {
+        return Err(bad("Notiz zu lang"));
+    }
+    let doc_date = b.doc_date.filter(|d| !d.is_empty());
+    if doc_date.as_deref().is_some_and(|d| !valid_date(d)) {
+        return Err(bad("Ungültiges Datum"));
+    }
+    // Zielbereich (Verschieben) – auch dort braucht es Bearbeitungsrechte.
+    let target = match b.space_id.filter(|s| *s != space) {
+        Some(t) => {
+            require_space(&state, &user, &t, Role::Editor).await?;
+            t
+        }
+        None => space.clone(),
+    };
+    let mut correspondent = b.correspondent_id.filter(|c| !c.is_empty());
+    let mut doc_type = b.doc_type_id.filter(|c| !c.is_empty());
+    let mut tags = b.tag_ids;
+    // Stammdaten müssen zum Bereich gehören. Beim Verschieben namensgleich im Ziel anlegen.
+    if let Some(c) = correspondent.clone() {
+        if !belongs(&state.db, "correspondents", &c, &space).await? {
+            return Err(bad("Absender gehört nicht zu diesem Bereich"));
+        }
+        if target != space {
+            let name: String = sqlx::query_scalar("SELECT name FROM correspondents WHERE id = ?").bind(&c).fetch_one(&state.db).await?;
+            correspondent = Some(insert_meta(&state.db, &target, Meta::Correspondents, &name, None).await?);
+        }
+    }
+    if let Some(t) = doc_type.clone() {
+        if !belongs(&state.db, "doc_types", &t, &space).await? {
+            return Err(bad("Dokumentart gehört nicht zu diesem Bereich"));
+        }
+        if target != space {
+            let name: String = sqlx::query_scalar("SELECT name FROM doc_types WHERE id = ?").bind(&t).fetch_one(&state.db).await?;
+            doc_type = Some(insert_meta(&state.db, &target, Meta::Types, &name, None).await?);
+        }
+    }
+    let mut mapped = Vec::new();
+    for t in &tags {
+        if !belongs(&state.db, "tags", t, &space).await? {
+            return Err(bad("Schlagwort gehört nicht zu diesem Bereich"));
+        }
+        if target != space {
+            let (name, color): (String, String) = sqlx::query_as("SELECT name, color FROM tags WHERE id = ?").bind(t).fetch_one(&state.db).await?;
+            mapped.push(insert_meta(&state.db, &target, Meta::Tags, &name, Some(&color)).await?);
+        }
+    }
+    if target != space {
+        tags = mapped;
+    }
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE documents SET title = ?, doc_date = ?, correspondent_id = ?, doc_type_id = ?, notes = ?, space_id = ?, updated_at = ? WHERE id = ?")
+        .bind(title)
+        .bind(&doc_date)
+        .bind(&correspondent)
+        .bind(&doc_type)
+        .bind(&b.notes)
+        .bind(&target)
+        .bind(now())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match ApiError::from(e) {
+            ApiError::Conflict(_) => ApiError::Conflict("Diese Datei liegt im Zielbereich schon".into()),
+            other => other,
+        })?;
+    sqlx::query("DELETE FROM document_tags WHERE document_id = ?").bind(&id).execute(&mut *tx).await?;
+    for t in &tags {
+        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
+    }
+    if target != space {
+        // Verknüpfungen in den alten Bereich lösen
+        sqlx::query("DELETE FROM contract_documents WHERE document_id = ?").bind(&id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE deadlines SET document_id = NULL WHERE document_id = ? AND space_id <> ?").bind(&id).bind(&target).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    reindex(&state.db, &id).await?;
+    crate::audit::log(&state.db, Some(&user.id), Some(&target), "document.update", &id, "").await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (space, _) = access(&state, &user, &id, Role::Editor).await?;
+    let title: String = sqlx::query_scalar("SELECT title FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
+    unindex(&state.db, &id).await;
+    sqlx::query("DELETE FROM documents WHERE id = ?").bind(&id).execute(&state.db).await?;
+    storage::remove_all(&state, &id).await;
+    crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.delete", &id, &title).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn reprocess(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    access(&state, &user, &id, Role::Editor).await?;
+    sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0 WHERE id = ?").bind(&id).execute(&state.db).await?;
+    state.worker.notify_one();
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct FileQuery {
+    variant: Option<String>,
+    /// „1“/„true“ = herunterladen statt anzeigen
+    download: Option<String>,
+}
+
+/// Inline nur für harmlose Formate; alles andere (HTML, SVG …) immer als Download.
+fn safe_inline(mime: &str) -> bool {
+    mime == "application/pdf" || matches!(mime, "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "text/plain")
+}
+
+fn disposition(kind: &str, name: &str) -> String {
+    let ascii: String = name.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' }).filter(|c| *c != '"' && *c != '\\').collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+pub async fn file(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Query(q): Query<FileQuery>) -> ApiResult<Response> {
+    let (space, _) = access(&state, &user, &id, Role::Viewer).await?;
+    let (name, mime, has_archive): (String, String, bool) = sqlx::query_as("SELECT original_name, mime, has_archive FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
+    let archive = q.variant.as_deref() == Some("archive") && has_archive;
+    let (data, mime, name) = if archive {
+        let stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("dokument").to_string();
+        (storage::read(&state, &id, Variant::Archive).await?, "application/pdf".to_string(), format!("{stem}.pdf"))
+    } else {
+        (storage::read(&state, &id, Variant::Original).await?, mime, name)
+    };
+    let download = matches!(q.download.as_deref(), Some("1" | "true")) || !safe_inline(&mime);
+    crate::audit::log(&state.db, Some(&user.id), Some(&space), if download { "document.download" } else { "document.view" }, &id, "").await;
+    let mut res = Response::new(Body::from(data));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&disposition(if download { "attachment" } else { "inline" }, &name)).unwrap_or(HeaderValue::from_static("attachment")));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    // Kein Skript aus hochgeladenen Dateien. PDFs ohne `sandbox`, sonst zeigt Chrome sie nicht an.
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static(if mime == "application/pdf" { "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; object-src 'self'" } else { "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'" }),
+    );
+    Ok(res)
+}
+
+pub async fn thumb(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Response> {
+    access(&state, &user, &id, Role::Viewer).await?;
+    let has: bool = sqlx::query_scalar("SELECT has_thumb FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
+    if !has {
+        return Err(ApiError::NotFound);
+    }
+    let data = storage::read(&state, &id, Variant::Thumb).await?;
+    let mut res = Response::new(Body::from(data));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    res.headers_mut().insert(header::CACHE_CONTROL, // Nicht im Browser-Cache aufheben (gemeinsam genutzte Rechner, nach dem Abmelden)
+    HeaderValue::from_static("private, no-store"));
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_syntax() {
+        let s = parse_search("versicherung Stadtwerke");
+        assert_eq!(s.tri.as_deref(), Some("\"versicherung\" AND \"Stadtwerke\""));
+        assert_eq!(s.word, None);
+        let s = parse_search("\"Kündigung zum\" -mahnung Vodafone");
+        assert_eq!(s.tri.as_deref(), Some("(\"Kündigung zum\" AND \"Vodafone\") NOT \"mahnung\""));
+        let s = parse_search("Kfz 24");
+        assert_eq!(s.tri.as_deref(), Some("\"Kfz\""));
+        assert_eq!(s.word.as_deref(), Some("\"24\"*"));
+        // Sonderzeichen können den Ausdruck nicht aufbrechen
+        let s = parse_search("\" OR 1=1 -- NEAR(");
+        assert!(s.tri.unwrap().split('"').count() % 2 == 1);
+        assert_eq!(parse_search("   "), Search::default());
+        assert_eq!(snippet("ngs-\nnummer 4711 der Hausratversicherung für Sie. Bitte bea", &["versicherung".into()]), "… nummer 4711 der Hausrat[[versicherung]] für Sie. Bitte …");
+    }
+
+    #[test]
+    fn titles_and_names() {
+        assert_eq!(title_from_name("2024_Rechnung-Strom.pdf"), "2024 Rechnung Strom");
+        assert_eq!(clean_filename("../../etc/passwd"), "passwd");
+        assert_eq!(clean_filename("C:\\Users\\a\\b\"c.pdf"), "bc.pdf");
+    }
+
+    #[test]
+    fn dangerous_types_are_downloaded() {
+        assert!(safe_inline("application/pdf"));
+        assert!(!safe_inline("text/html"));
+        assert!(!safe_inline("image/svg+xml"));
+    }
+}

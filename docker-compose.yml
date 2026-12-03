@@ -1,0 +1,32 @@
+# NexoraVault mit Docker Compose: `docker compose up -d`, dann http://localhost:8090 öffnen.
+# Einrichtungscode für das erste Konto: docker compose logs nexoravault | grep Einrichtungscode
+# Für den Betrieb im Internet einen Reverse-Proxy mit HTTPS davor setzen und NV_PUBLIC_URL anpassen.
+services:
+  nexoravault:
+    image: ghcr.io/nexorahost/nexoravault:latest
+    container_name: nexoravault
+    restart: unless-stopped
+    ports:
+      # Nur lokal erreichbar – nach außen über einen Reverse-Proxy mit HTTPS.
+      # (Docker umgeht sonst die Firewall und stellt den Port direkt ins Internet.)
+      - "127.0.0.1:8090:8090"
+    environment:
+      NV_PUBLIC_URL: "http://localhost:8090"
+      # Dokumente verschlüsselt speichern (Standard). "false" = unverschlüsselt wie Paperless.
+      # Gilt nur beim ersten Start. Später umstellen: docker compose stop, dann
+      #   docker compose run --rm nexoravault nexoravault encryption on   (bzw. off), dann docker compose up -d
+      NV_ENCRYPTION: "true"
+      # Hinter einem Reverse-Proxy (Caddy, nginx, Traefik): echte Client-IP übernehmen.
+      # Nur aktivieren, wenn der Port wirklich nur für den Proxy erreichbar ist (wie oben).
+      NV_TRUST_PROXY: "true"
+    # Entschlüsselte Zwischenkopien nur im Arbeitsspeicher
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ./data:/data
+      - ./key:/key

@@ -1,0 +1,8 @@
+/target
+/web/node_modules
+/web/dist
+/data
+/key
+*.db
+*.db-wal
+*.db-shm

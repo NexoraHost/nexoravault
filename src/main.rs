@@ -1,0 +1,308 @@
+//! NexoraVault – Dokumente, Verträge und Fristen an einem Ort. Ein Projekt von NexoraHost.
+
+mod audit;
+mod auth;
+mod contracts;
+mod crypto;
+mod db;
+mod encmode;
+mod deadlines;
+mod documents;
+mod error;
+mod export;
+mod extract;
+mod features;
+mod keybackup;
+mod mail;
+mod matching;
+mod net;
+mod paperless;
+mod pdf;
+mod process;
+mod smart;
+mod spaces;
+mod state;
+mod storage;
+mod users;
+mod web;
+
+use anyhow::Context;
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    middleware,
+    routing::{get, post, put},
+    Json, Router,
+};
+use state::{AppState, Config};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn main() -> anyhow::Result<()> {
+    // Vor dem Start der Laufzeit-Threads: Umgebungsvariablen aus der Konfigurationsdatei setzen.
+    load_env_file();
+    // Freigewordenen Speicher sofort ans System zurückgeben statt ihn „auf Vorrat“ zu halten.
+    // Kostet messbar keine Rechenzeit, senkt aber Spitze und Dauerverbrauch deutlich (wichtig für NAS/Pi).
+    // 15 = mi_option_purge_delay (gleicher Index in mimalloc v2 und v3).
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        unsafe { libmimalloc_sys::mi_option_set(15, 0) };
+    }
+    // Wenige Threads: Der Webserver braucht kaum Rechenleistung, die Verarbeitung läuft in
+    // eigenen Hintergrund-Threads. Spart Speicher (jeder Thread hat eigenen Stack und Cache).
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus.clamp(1, 4))
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(10))
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
+    let cfg = Config::from_env();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("version") {
+        println!("nexoravault {VERSION}");
+        return Ok(());
+    }
+
+    // Alles, was wir anlegen, ist nur für den Dienst selbst lesbar.
+    unsafe { libc::umask(0o077) };
+    // Darf auch root (legt nur kurz eine Füll-Datei an und löscht sie sofort wieder)
+    if args.first().map(String::as_str) == Some("wipe-free-space") {
+        return encmode::wipe_free_space(&cfg.data_dir);
+    }
+    std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("Datenverzeichnis {} nicht anlegbar", cfg.data_dir.display()))?;
+    {
+        // Als root gestartet, aber die Daten gehören dem Dienst-Nutzer? Dann würden neue Dateien
+        // root gehören und der Dienst danach nicht mehr starten.
+        use std::os::unix::fs::MetadataExt;
+        let owner = std::fs::metadata(&cfg.data_dir).map(|m| m.uid()).unwrap_or(0);
+        if unsafe { libc::geteuid() } == 0 && owner != 0 {
+            anyhow::bail!("Bitte als Dienst-Nutzer starten, z. B.: sudo -u nexoravault nexoravault {}", args.join(" "));
+        }
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let vault = crypto::Vault::load_or_create(&cfg.key_file)?;
+    let db_path = cfg.data_dir.join("nexoravault.db");
+
+    // Verschlüsselung nachträglich umstellen (Dienst muss gestoppt sein)
+    if args.first().map(String::as_str) == Some("encryption") {
+        return encmode::command(&cfg.data_dir, &vault, args.get(1).map(String::as_str)).await;
+    }
+    encmode::check_not_converting(&cfg.data_dir)?;
+
+    // Speicherart: Bestehende Daten bestimmen sie selbst; NV_ENCRYPTION gilt nur für neue Installationen.
+    let encrypted = match db::is_encrypted(&db_path) {
+        Some(actual) => {
+            if cfg.encryption.is_some_and(|wanted| wanted != actual) {
+                tracing::warn!(
+                    "NV_ENCRYPTION={} passt nicht zu den vorhandenen Daten ({}). Umstellen mit: nexoravault encryption {}",
+                    cfg.encryption.unwrap_or(true),
+                    if actual { "verschlüsselt" } else { "unverschlüsselt" },
+                    if actual { "off" } else { "on" }
+                );
+            }
+            actual
+        }
+        None => cfg.encryption.unwrap_or(true),
+    };
+    let vault = vault.with_mode(if encrypted { crypto::FileMode::Encrypted } else { crypto::FileMode::Plain });
+    let db = db::open(&db_path, &vault, encrypted).await?;
+    sqlx::migrate!("./migrations").run(&db).await?;
+    if !encrypted {
+        tracing::warn!("Verschlüsselung ist AUS – Dokumente liegen unverschlüsselt in {}", cfg.data_dir.display());
+    }
+
+    let state = AppState { db, cfg: Arc::new(cfg), vault, worker: Default::default(), login_attempts: Default::default(), write_lock: Default::default() };
+
+    // Kommandozeile: Passwort zurücksetzen, falls man sich ausgesperrt hat.
+    if args.first().map(String::as_str) == Some("reset-password") {
+        let user = args.get(1).context("Aufruf: nexoravault reset-password <benutzername>")?;
+        let pw = crypto::random_token(12);
+        let was_disabled: Option<bool> = sqlx::query_scalar("SELECT disabled FROM users WHERE username = ?").bind(user).fetch_optional(&state.db).await?;
+        let was_disabled = was_disabled.with_context(|| format!("Benutzer {user} nicht gefunden"))?;
+        sqlx::query("UPDATE users SET password_hash = ?, disabled = 0 WHERE username = ?").bind(auth::hash_password(&pw)?).bind(user).execute(&state.db).await?;
+        if was_disabled {
+            println!("Hinweis: Das Konto {user} war gesperrt und ist jetzt wieder aktiv.");
+        }
+        crate::audit::log(&state.db, None, None, "user.reset_password_cli", user, "").await;
+        sqlx::query("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)").bind(user).execute(&state.db).await?;
+        println!("Neues Passwort für {user}: {pw}");
+        return Ok(());
+    }
+
+    let _ = sqlx::query("UPDATE import_jobs SET status = 'failed', message = 'Abgebrochen durch Neustart – einfach erneut starten, bereits übernommene Dokumente werden übersprungen', finished_at = ? WHERE status = 'running'")
+        .bind(state::now())
+        .execute(&state.db)
+        .await;
+
+    // Suchindex nach Update (neue Indexstruktur) einmalig neu aufbauen
+    let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents_tri").fetch_one(&state.db).await?;
+    let docs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents").fetch_one(&state.db).await?;
+    if indexed < docs {
+        tracing::info!("Baue Suchindex für {docs} Dokumente neu auf …");
+        documents::reindex_space(&state.db, None).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
+    // Ab hier läuft der Dienst: Datenverzeichnis sperren (verhindert Umstellung im laufenden Betrieb)
+    let _lock = db::lock(&state.cfg.data_dir)?;
+    auth::prepare_setup_code(&state).await?;
+    storage::upgrade_legacy(&state).await?;
+
+    tokio::spawn(process::run(state.clone()));
+    tokio::spawn(mail::reminder_loop(state.clone()));
+    tokio::spawn(housekeeping(state.clone()));
+
+    let listen: SocketAddr = state.cfg.listen.parse().with_context(|| format!("NV_LISTEN ungültig: {}", state.cfg.listen))?;
+    let app = router(state.clone());
+    tracing::info!("NexoraVault {VERSION} hört auf {listen} ({})", state.cfg.public_url);
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await?;
+    Ok(())
+}
+
+/// Liest /etc/nexoravault/nexoravault.env, damit Befehle wie `reset-password` ohne
+/// zusätzliche Angaben dieselben Einstellungen wie der Dienst nutzen. Gesetzte Variablen gewinnen.
+fn load_env_file() {
+    let path = std::env::var("NV_ENV_FILE").unwrap_or_else(|_| "/etc/nexoravault/nexoravault.env".into());
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+            if k.starts_with("NV_") && std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+    }
+}
+
+async fn shutdown() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Täglich: abgelaufene Sitzungen, alte Erinnerungs-Einträge und Protokolle (> 2 Jahre) entfernen.
+async fn housekeeping(state: AppState) {
+    loop {
+        let now = state::now();
+        let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(&now).execute(&state.db).await;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(730)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let _ = sqlx::query("DELETE FROM reminders_sent WHERE sent_at < ?").bind(&cutoff).execute(&state.db).await;
+        let _ = sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(&cutoff).execute(&state.db).await;
+        // Alter Arbeitsordner früherer Versionen (lag im Datenverzeichnis)
+        let _ = tokio::fs::remove_dir_all(state.cfg.data_dir.join("tmp")).await;
+        // Suchindex schrittweise zusammenfassen (schneller, kleiner) und Statistik auffrischen
+        for table in ["documents_fts", "documents_tri"] {
+            let _ = sqlx::query(&format!("INSERT INTO {table} ({table}, rank) VALUES ('merge', 2000)")).execute(&state.db).await;
+        }
+        let _ = sqlx::query("PRAGMA optimize").execute(&state.db).await;
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&state.db).await;
+        tokio::time::sleep(Duration::from_secs(86400)).await;
+    }
+}
+
+async fn status(State(state): State<AppState>, mut parts: axum::http::request::Parts) -> Json<serde_json::Value> {
+    use axum::extract::FromRequestParts;
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await.unwrap_or(1);
+    // Version und installierte Werkzeuge nur für Angemeldete (nichts verraten, was Angreifern hilft)
+    let user = auth::CurrentUser::from_request_parts(&mut parts, &state).await.ok();
+    let Some(user) = user else {
+        return Json(serde_json::json!({"name": "NexoraVault", "setup_needed": users == 0}));
+    };
+    let encrypted = state.vault.mode == crypto::FileMode::Encrypted;
+    Json(serde_json::json!({
+        "name": "NexoraVault",
+        "version": VERSION,
+        "setup_needed": false,
+        "tools": process::tools(),
+        "encrypted": encrypted,
+        // Erinnerung „Notfall-Schlüssel sichern“ nur für Admins, nur bei Verschlüsselung
+        "key_backup_needed": user.is_admin && encrypted && !keybackup::is_confirmed(&state).await,
+    }))
+}
+
+fn router(state: AppState) -> Router {
+    let max = state.cfg.max_upload_bytes;
+    let api = Router::new()
+        .route("/status", get(status))
+        .route("/setup", post(auth::setup))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/logout-others", post(auth::logout_others))
+        .route("/me", get(users::me).put(users::update_me))
+        .route("/me/password", put(users::change_password))
+        .route("/me/calendar", post(users::new_calendar_link).delete(users::remove_calendar_link))
+        .route("/users", get(users::list).post(users::create))
+        .route("/users/directory", get(users::directory))
+        .route("/users/{id}", put(users::update).delete(users::delete))
+        .route("/spaces", get(spaces::list).post(spaces::create))
+        .route("/spaces/{id}", put(spaces::rename).delete(spaces::delete))
+        .route("/spaces/{id}/members", get(spaces::members))
+        .route("/spaces/{id}/members/{user}", put(spaces::set_member).delete(spaces::remove_member))
+        .route("/spaces/{id}/meta", get(spaces::meta_all))
+        .route("/spaces/{id}/audit", get(audit::list))
+        .route("/spaces/{id}/match-test", post(spaces::meta_test))
+        .route("/spaces/{id}/{kind}", post(spaces::meta_create))
+        .route("/spaces/{id}/{kind}/{item}", put(spaces::meta_update).delete(spaces::meta_delete))
+        .route("/documents", get(documents::list).post(documents::upload).layer(DefaultBodyLimit::max(max)))
+        .route("/documents/{id}", get(documents::get).put(documents::update).delete(documents::delete))
+        .route("/documents/{id}/file", get(documents::file))
+        .route("/documents/{id}/thumb", get(documents::thumb))
+        .route("/documents/{id}/reprocess", post(documents::reprocess))
+        .route("/contracts", get(contracts::list).post(contracts::create))
+        .route("/contracts/{id}", get(contracts::get).put(contracts::update).delete(contracts::delete))
+        .route("/contracts/{id}/letter", get(contracts::letter))
+        .route("/contracts/{id}/letter.pdf", post(contracts::letter_pdf))
+        .route("/deadlines", get(deadlines::list).post(deadlines::create))
+        .route("/deadlines/{id}", put(deadlines::update).delete(deadlines::delete))
+        .route("/overview", get(deadlines::overview))
+        .route("/settings/mail", get(mail::get_settings).put(mail::put_settings))
+        .route("/settings/mail/test", post(mail::test))
+        .route("/settings/features", get(features::get).put(features::put))
+        .route("/notices", get(smart::list))
+        .route("/notices/dismiss", post(smart::dismiss))
+        .route("/import/paperless", post(paperless::start))
+        .route("/import/jobs", get(paperless::jobs))
+        .route("/export", get(export::export))
+        .route("/admin/key", post(keybackup::reveal))
+        .route("/admin/key/confirm", post(keybackup::confirm));
+    Router::new()
+        .nest("/api", api)
+        .route("/calendar/{file}", get(deadlines::ics))
+        .route("/healthz", get(|| async { "ok" }))
+        .fallback(web::static_handler)
+        .layer(middleware::from_fn(auth::csrf_guard))
+        .layer(middleware::from_fn_with_state(state.clone(), web::security_headers))
+        // Komprimieren nur, was sich lohnt: PDFs, ZIPs und Bilder sind schon komprimiert –
+        // sie bei jedem Download erneut zu packen, kostet nur Rechenzeit.
+        .layer(tower_http::compression::CompressionLayer::new().compress_when({
+            use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+            DefaultPredicate::new()
+                .and(NotForContentType::const_new("application/pdf"))
+                .and(NotForContentType::const_new("application/zip"))
+                .and(NotForContentType::const_new("application/octet-stream"))
+        }))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(state)
+}

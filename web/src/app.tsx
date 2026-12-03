@@ -1,0 +1,437 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
+import { CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake } from 'lucide-react'
+import { api, setUnauthorizedHandler, upload, type Me, type Space, type SpaceMeta, type Status } from './api'
+import { Button, cx, Loading, Select, ToastProvider, useToast } from './ui'
+import Login from './pages/Login'
+import Overview from './pages/Overview'
+import Documents from './pages/Documents'
+import DocumentView from './pages/DocumentView'
+import Contracts from './pages/Contracts'
+import ContractEdit from './pages/ContractEdit'
+import Deadlines from './pages/Deadlines'
+import Settings from './pages/Settings'
+
+interface Ctx {
+  me: Me
+  status: Status
+  spaces: Space[]
+  /** null = alle Bereiche */
+  space: string | null
+  setSpace: (id: string | null) => void
+  reloadSpaces: () => Promise<void>
+  reloadMe: () => Promise<void>
+  /** Bereich für neue Einträge: der gewählte oder der erste bearbeitbare */
+  targetSpace: Space | undefined
+  uploadFiles: (files: File[], spaceId?: string) => Promise<string[]>
+  uploading: number | null
+  /** Erhöht sich nach jedem Upload – Listen laden dann neu. */
+  revision: number
+  bump: () => void
+  /** Notfall-Schlüssel wurde gesichert → Erinnerung ausblenden */
+  keyBackedUp: () => void
+}
+
+const AppCtx = createContext<Ctx>(null as never)
+export const useApp = () => useContext(AppCtx)
+
+/** Stammdaten (Schlagwörter, Absender, Arten) eines Bereichs, mit Zwischenspeicher. */
+const metaCache = new Map<string, Promise<SpaceMeta>>()
+export function useMeta(spaceId: string | null | undefined) {
+  const [meta, setMeta] = useState<SpaceMeta | null>(null)
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    if (!spaceId) return setMeta(null)
+    let p = metaCache.get(spaceId)
+    if (!p) {
+      p = api<SpaceMeta>(`/spaces/${spaceId}/meta`)
+      metaCache.set(spaceId, p)
+      p.catch(() => metaCache.delete(spaceId))
+    }
+    let live = true
+    p.then((m) => live && setMeta(m)).catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [spaceId, tick])
+  const reload = useCallback(() => {
+    if (spaceId) metaCache.delete(spaceId)
+    setTick((t) => t + 1)
+  }, [spaceId])
+  return { meta, reload }
+}
+export function invalidateMeta(spaceId?: string) {
+  if (spaceId) metaCache.delete(spaceId)
+  else metaCache.clear()
+}
+
+/** Erinnerung für Admins, bis der Notfall-Schlüssel gesichert ist. */
+function KeyReminder() {
+  const navigate = useNavigate()
+  const { pathname, search } = useLocation()
+  if (pathname === '/settings' && search.includes('tab=security')) return null
+  return (
+    <div className="mb-4 flex flex-col gap-3 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-sm sm:flex-row sm:items-center">
+      <KeyRound className="size-5 shrink-0 text-warn" />
+      <p className="flex-1">
+        <strong>Notfall-Schlüssel noch nicht gesichert.</strong> Ohne ihn lassen sich deine verschlüsselten Dokumente aus einer Sicherung nicht wiederherstellen.
+      </p>
+      <Button variant="secondary" onClick={() => navigate('/settings?tab=security')} className="shrink-0">
+        Jetzt sichern
+      </Button>
+    </div>
+  )
+}
+
+function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onLogout: () => void; reloadMe: () => Promise<void> }) {
+  const [spaces, setSpaces] = useState<Space[]>([])
+  const [space, setSpaceState] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('nv-space') || null
+    } catch {
+      return null
+    }
+  })
+  const [uploading, setUploading] = useState<number | null>(null)
+  const [revision, setRevision] = useState(0)
+  const [keyReminder, setKeyReminder] = useState(!!status.key_backup_needed)
+  const [dragging, setDragging] = useState(false)
+  const toast = useToast()
+  const loaded = useRef(false)
+
+  const reloadSpaces = useCallback(async () => {
+    const s = await api<Space[]>('/spaces')
+    setSpaces(s)
+    loaded.current = true
+  }, [])
+  useEffect(() => {
+    reloadSpaces().catch(() => {})
+  }, [reloadSpaces])
+
+  const setSpace = useCallback((id: string | null) => {
+    setSpaceState(id)
+    try {
+      if (id) localStorage.setItem('nv-space', id)
+      else localStorage.removeItem('nv-space')
+    } catch {
+      /* egal */
+    }
+  }, [])
+  // Gewählter Bereich existiert nicht mehr → alle
+  useEffect(() => {
+    if (loaded.current && space && !spaces.some((s) => s.id === space)) setSpace(null)
+  }, [spaces, space, setSpace])
+
+  const targetSpace = useMemo(() => spaces.find((s) => s.id === space && s.role !== 'viewer') ?? spaces.find((s) => s.role !== 'viewer'), [spaces, space])
+
+  const uploadFiles = useCallback(
+    async (files: File[], spaceId?: string) => {
+      const sid = spaceId ?? targetSpace?.id
+      if (!sid || files.length === 0) {
+        toast.error('Kein Bereich mit Schreibrechten vorhanden')
+        return []
+      }
+      setUploading(0)
+      try {
+        const res = await upload(sid, files, setUploading)
+        const dups = res.files.filter((f) => f.duplicate).length
+        const created = res.files.length - dups
+        toast.ok(created === 1 ? 'Dokument hochgeladen – Text wird erkannt' : `${created} Dokumente hochgeladen${dups ? `, ${dups} waren schon vorhanden` : ''}`)
+        if (created === 0 && dups) toast.ok('Diese Datei ist schon vorhanden')
+        setRevision((r) => r + 1)
+        return res.files.map((f) => f.id)
+      } catch (e) {
+        toast.error(e)
+        return []
+      } finally {
+        setUploading(null)
+      }
+    },
+    [targetSpace, toast],
+  )
+
+  // Datei irgendwo ins Fenster ziehen
+  useEffect(() => {
+    let depth = 0
+    const hasFiles = (e: DragEvent) => e.dataTransfer?.types.includes('Files')
+    const enter = (e: DragEvent) => {
+      if (!hasFiles(e)) return
+      depth++
+      setDragging(true)
+    }
+    const leave = () => {
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) setDragging(false)
+    }
+    const over = (e: DragEvent) => hasFiles(e) && e.preventDefault()
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e)) return
+      e.preventDefault()
+      depth = 0
+      setDragging(false)
+      const files = Array.from(e.dataTransfer?.files ?? [])
+      if (files.length) uploadFiles(files)
+    }
+    window.addEventListener('dragenter', enter)
+    window.addEventListener('dragleave', leave)
+    window.addEventListener('dragover', over)
+    window.addEventListener('drop', drop)
+    return () => {
+      window.removeEventListener('dragenter', enter)
+      window.removeEventListener('dragleave', leave)
+      window.removeEventListener('dragover', over)
+      window.removeEventListener('drop', drop)
+    }
+  }, [uploadFiles])
+
+  const ctx: Ctx = { me, status, spaces, space, setSpace, reloadSpaces, reloadMe, targetSpace, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
+
+  return (
+    <AppCtx.Provider value={ctx}>
+      <SharedFiles />
+      <div className="min-h-dvh md:flex">
+        <Sidebar onLogout={onLogout} />
+        <main className="min-w-0 flex-1 pb-24 md:pb-10">
+          <TopBar />
+          <div className="mx-auto max-w-6xl px-4 pt-4 md:px-8 md:pt-6">
+            {keyReminder && <KeyReminder />}
+            <div className="md:hidden">
+              <SpacePicker className="mb-4" />
+            </div>
+            <Routes>
+              <Route path="/" element={<Overview />} />
+              <Route path="/documents" element={<Documents />} />
+              <Route path="/documents/:id" element={<DocumentView />} />
+              <Route path="/contracts" element={<Contracts />} />
+              <Route path="/contracts/new" element={<ContractEdit />} />
+              <Route path="/contracts/:id" element={<ContractEdit />} />
+              <Route path="/deadlines" element={<Deadlines />} />
+              <Route path="/deadlines/:id" element={<Deadlines />} />
+              <Route path="/settings/*" element={<Settings />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </div>
+        </main>
+        <BottomNav />
+      </div>
+      {dragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 grid place-items-center bg-accent/10 backdrop-blur-[2px]">
+          <div className="rounded-2xl border-2 border-dashed border-accent bg-surface px-10 py-8 text-center shadow-2xl">
+            <UploadIcon className="mx-auto mb-3 size-8 text-accent" />
+            <p className="font-semibold">Loslassen zum Hochladen</p>
+            <p className="mt-1 text-sm text-muted">in „{targetSpace?.name ?? '–'}“</p>
+          </div>
+        </div>
+      )}
+      {uploading !== null && (
+        <div className="fixed inset-x-0 top-0 z-[60] h-1 bg-surface-2">
+          <div className="h-full bg-accent transition-all" style={{ width: `${Math.max(uploading, 5)}%` }} />
+        </div>
+      )}
+    </AppCtx.Provider>
+  )
+}
+
+const NAV = [
+  { to: '/', label: 'Übersicht', icon: LayoutDashboard, end: true },
+  { to: '/documents', label: 'Dokumente', icon: FileText },
+  { to: '/contracts', label: 'Verträge', icon: Handshake },
+  { to: '/deadlines', label: 'Fristen', icon: CalendarClock },
+  { to: '/settings', label: 'Einstellungen', icon: SettingsIcon },
+]
+
+function Logo({ compact }: { compact?: boolean }) {
+  return (
+    <div className="flex min-w-0 items-center gap-2.5">
+      <img src="/icon.svg" alt="" className="size-8 shrink-0" />
+      <div className="min-w-0 leading-tight">
+        <div className="truncate font-semibold">NexoraVault</div>
+        {!compact && <div className="text-[11px] text-muted">Dokumente · Verträge · Fristen</div>}
+      </div>
+    </div>
+  )
+}
+
+function SpacePicker({ className }: { className?: string }) {
+  const { spaces, space, setSpace } = useApp()
+  if (spaces.length < 2) return null
+  return (
+    <Select value={space ?? ''} onChange={(e) => setSpace(e.target.value || null)} className={className} aria-label="Bereich">
+      <option value="">Alle Bereiche</option>
+      {spaces.map((s) => (
+        <option key={s.id} value={s.id}>
+          {s.name}
+        </option>
+      ))}
+    </Select>
+  )
+}
+
+function UploadButtons({ compact }: { compact?: boolean }) {
+  const { uploadFiles, uploading } = useApp()
+  const fileRef = useRef<HTMLInputElement>(null)
+  const camRef = useRef<HTMLInputElement>(null)
+  const pick = (e: React.ChangeEvent<HTMLInputElement>, scan: boolean) => {
+    const files = Array.from(e.target.files ?? []).map((f) =>
+      // Handyfotos heißen oft nur „image.jpg“ – als Scan mit Zeitstempel benennen
+      scan ? new File([f], `scan-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.${f.name.split('.').pop() || 'jpg'}`, { type: f.type }) : f,
+    )
+    e.target.value = ''
+    if (files.length) uploadFiles(files)
+  }
+  return (
+    <div className={cx('flex gap-2', compact ? '' : 'flex-col')}>
+      <input ref={fileRef} type="file" multiple hidden accept="application/pdf,image/*,.txt,.doc,.docx,.odt,.xls,.xlsx,.eml" onChange={(e) => pick(e, false)} />
+      <input ref={camRef} type="file" hidden accept="image/*" capture="environment" onChange={(e) => pick(e, true)} />
+      <Button icon={<UploadIcon className="size-4" />} onClick={() => fileRef.current?.click()} loading={uploading !== null} className={compact ? 'px-3' : 'w-full'} aria-label="Hochladen">
+        {compact ? <span className="hidden min-[400px]:inline">Hochladen</span> : 'Hochladen'}
+      </Button>
+      <Button variant="secondary" icon={<Camera className="size-4" />} onClick={() => camRef.current?.click()} className={cx(compact ? 'px-3' : 'w-full', 'md:hidden')} aria-label="Scannen">
+        {compact ? <span className="hidden min-[400px]:inline">Scannen</span> : 'Scannen'}
+      </Button>
+    </div>
+  )
+}
+
+function Sidebar({ onLogout }: { onLogout: () => void }) {
+  const { me } = useApp()
+  return (
+    <aside className="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col border-r border-line bg-surface/60 px-4 py-5 md:flex">
+      <Logo />
+      <div className="mt-6">
+        <SpacePicker />
+      </div>
+      <nav className="mt-4 flex flex-col gap-0.5">
+        {NAV.map((n) => (
+          <NavLink
+            key={n.to}
+            to={n.to}
+            end={n.end}
+            className={({ isActive }) => cx('flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors', isActive ? 'bg-surface-2 text-fg' : 'text-muted hover:bg-surface-2/60 hover:text-fg')}
+          >
+            <n.icon className="size-4" />
+            {n.label}
+          </NavLink>
+        ))}
+      </nav>
+      <div className="mt-6">
+        <UploadButtons />
+      </div>
+      <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-4 text-sm">
+        <div className="min-w-0">
+          <div className="truncate font-medium">{me.display_name || me.username}</div>
+          <div className="truncate text-xs text-muted">{me.is_admin ? 'Administrator' : me.username}</div>
+        </div>
+        <button onClick={onLogout} className="rounded-md p-2 text-muted hover:bg-surface-2 hover:text-fg" title="Abmelden" aria-label="Abmelden">
+          <LogOut className="size-4" />
+        </button>
+      </div>
+    </aside>
+  )
+}
+
+function TopBar() {
+  return (
+    <div className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-line bg-bg/85 px-4 py-2.5 backdrop-blur md:hidden">
+      <Logo compact />
+      <UploadButtons compact />
+    </div>
+  )
+}
+
+function BottomNav() {
+  return (
+    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-line bg-surface/95 backdrop-blur md:hidden">
+      {NAV.map((n) => (
+        <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => cx('flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium', isActive ? 'text-accent' : 'text-muted')}>
+          <n.icon className="size-5" />
+          {n.label === 'Einstellungen' ? 'Mehr' : n.label}
+        </NavLink>
+      ))}
+    </nav>
+  )
+}
+
+/** Über „Teilen → NexoraVault“ (Android) empfangene Dateien hochladen. */
+function SharedFiles() {
+  const { uploadFiles, targetSpace } = useApp()
+  const loc = useLocation()
+  const nav = useNavigate()
+  useEffect(() => {
+    const n = Number(new URLSearchParams(loc.search).get('shared') || 0)
+    if (!n || !targetSpace || !('caches' in window)) return
+    ;(async () => {
+      const cache = await caches.open('nv-share')
+      const files: File[] = []
+      for (let i = 0; i < n; i++) {
+        const r = await cache.match(`/shared/${i}`)
+        if (!r) continue
+        const blob = await r.blob()
+        files.push(new File([blob], decodeURIComponent(r.headers.get('x-name') || `geteilt-${i}`), { type: blob.type }))
+        await cache.delete(`/shared/${i}`)
+      }
+      nav('/documents', { replace: true })
+      if (files.length) uploadFiles(files)
+    })()
+  }, [loc.search, targetSpace, uploadFiles, nav])
+  return null
+}
+
+function Gate() {
+  const [status, setStatus] = useState<Status | null>(null)
+  const [me, setMe] = useState<Me | null | undefined>(undefined)
+  const loadMe = useCallback(async () => {
+    try {
+      setMe(await api<Me>('/me'))
+    } catch {
+      setMe(null)
+    }
+  }, [])
+  useEffect(() => {
+    api<Status>('/status').then(setStatus).catch(() => {})
+    loadMe()
+    setUnauthorizedHandler(() => setMe(null))
+  }, [loadMe])
+  const logout = async () => {
+    await api('/auth/logout', { method: 'POST' }).catch(() => {})
+    invalidateMeta()
+    setMe(null)
+  }
+  if (!status || me === undefined) return <Loading />
+  if (!me)
+    return (
+      <Login
+        setup={status.setup_needed}
+        onDone={async () => {
+          // Nach der Anmeldung liefert der Server auch Version und Werkzeuge
+          setStatus(await api<Status>('/status').catch(() => ({ ...status, setup_needed: false })))
+          await loadMe()
+        }}
+      />
+    )
+  return <Shell me={me} status={status} onLogout={logout} reloadMe={loadMe} />
+}
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <ToastProvider>
+        <Gate />
+      </ToastProvider>
+    </BrowserRouter>
+  )
+}
+
+export function Section({ title, children, actions }: { title: string; children: ReactNode; actions?: ReactNode }) {
+  return (
+    <section className="mb-8">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold text-muted">{title}</h2>
+        {actions}
+      </div>
+      {children}
+    </section>
+  )
+}
+
+export { FolderLock }

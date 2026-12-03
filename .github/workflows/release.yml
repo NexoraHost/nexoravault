@@ -1,0 +1,107 @@
+# Tag „v<Version>“ (z. B. v0.1.0) → statische Binärdateien für amd64 und arm64,
+# Prüfsummen, GitHub-Release und Docker-Image (ghcr.io/nexorahost/nexoravault).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag passt zur Version in Cargo.toml
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME passt nicht zu Cargo.toml ($v)"; exit 1; }
+      - name: Werkzeuge
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.target }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Weboberfläche
+        working-directory: web
+        run: pnpm install --frozen-lockfile && pnpm build
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Bauen
+        run: |
+          cargo test --locked
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p out dist/${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/nexoravault dist/${{ matrix.arch }}/
+          tar -czf out/nexoravault-linux-${{ matrix.arch }}.tar.gz -C dist/${{ matrix.arch }} nexoravault
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.arch }}
+          path: |
+            out/
+            dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+      - name: Prüfsummen und Installer
+        run: |
+          cp scripts/install.sh out/
+          (cd out && sha256sum *.tar.gz install.sh > SHA256SUMS && cat SHA256SUMS)
+          chmod +x dist/*/nexoravault
+      - name: Release-Notizen aus den Commits
+        run: |
+          prev="$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+          {
+            echo "## Änderungen / Changes"
+            echo
+            git log --no-merges --format='- %s' ${prev:+$prev..}"$GITHUB_REF_NAME" | grep -v -i -E '^- (release|version) ' || true
+            echo
+            echo "**Installieren / Update:** \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sudo bash\`"
+            echo
+            echo "**Docker:** \`ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}\`"
+          } > notes.md
+          cat notes.md
+      - name: GitHub-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --title "NexoraVault ${GITHUB_REF_NAME#v}" --notes-file notes.md --latest
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Docker-Image
+        run: |
+          img="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx build --platform linux/amd64,linux/arm64 -f Dockerfile.release \
+            -t "$img:${GITHUB_REF_NAME#v}" -t "$img:latest" --push .

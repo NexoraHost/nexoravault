@@ -1,0 +1,241 @@
+//! E-Mail-Versand (SMTP) und tägliche Erinnerungen an Fristen.
+
+use crate::{
+    auth::AdminUser,
+    contracts::{load_for_user as contracts_for, today},
+    deadlines::{contract_events, deadline_events, load_for_user as deadlines_for},
+    error::{bad, ApiResult},
+    state::{now, AppState},
+};
+use axum::{extract::State, Json};
+use lettre::{
+    message::{header::ContentType, Mailbox},
+    transport::smtp::authentication::Credentials,
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    /// starttls | tls | none
+    pub security: String,
+    pub username: String,
+    /// verschlüsselt gespeichert
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    pub from: String,
+}
+
+async fn load(state: &AppState) -> Option<Smtp> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'smtp'").fetch_optional(&state.db).await.ok()?;
+    let mut s: Smtp = serde_json::from_str(&raw?).ok()?;
+    if !s.password.is_empty() {
+        s.password = state.vault.decrypt_str(&s.password).ok()?;
+    }
+    (!s.host.is_empty()).then_some(s)
+}
+
+pub async fn send(state: &AppState, to: &str, subject: &str, body: String) -> anyhow::Result<()> {
+    let smtp = load(state).await.ok_or_else(|| anyhow::anyhow!("Kein Mailserver eingerichtet"))?;
+    let from: Mailbox = smtp.from.parse().map_err(|_| anyhow::anyhow!("Absenderadresse ungültig"))?;
+    let msg = Message::builder().from(from).to(to.parse().map_err(|_| anyhow::anyhow!("Empfängeradresse ungültig"))?).subject(subject).header(ContentType::TEXT_PLAIN).body(body)?;
+    let builder = match smtp.security.as_str() {
+        "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)?,
+        "none" => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host),
+        _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)?,
+    };
+    let mut builder = builder.port(smtp.port).timeout(Some(Duration::from_secs(20)));
+    if !smtp.username.is_empty() {
+        builder = builder.credentials(Credentials::new(smtp.username.clone(), smtp.password.clone()));
+    }
+    builder.build().send(msg).await?;
+    Ok(())
+}
+
+pub async fn get_settings(State(state): State<AppState>, _a: AdminUser) -> ApiResult<Json<Value>> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'smtp'").fetch_optional(&state.db).await?;
+    let s: Smtp = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Smtp { port: 587, security: "starttls".into(), ..Default::default() });
+    Ok(Json(json!({"host": s.host, "port": s.port, "security": s.security, "username": s.username, "from": s.from, "has_password": !s.password.is_empty()})))
+}
+
+#[derive(Deserialize)]
+pub struct SmtpBody {
+    host: String,
+    port: u16,
+    security: String,
+    username: String,
+    /// leer = unverändert lassen
+    password: Option<String>,
+    from: String,
+}
+
+pub async fn put_settings(State(state): State<AppState>, _a: AdminUser, Json(b): Json<SmtpBody>) -> ApiResult<Json<Value>> {
+    if !["starttls", "tls", "none"].contains(&b.security.as_str()) {
+        return Err(bad("Unbekannte Verschlüsselung"));
+    }
+    if !b.host.is_empty() && b.from.parse::<Mailbox>().is_err() {
+        return Err(bad("Absenderadresse ungültig, z. B. NexoraVault <fristen@example.com>"));
+    }
+    let old: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'smtp'").fetch_optional(&state.db).await?;
+    let old_pw = old.and_then(|r| serde_json::from_str::<Smtp>(&r).ok()).map(|s| s.password).unwrap_or_default();
+    let password = match b.password.filter(|p| !p.is_empty()) {
+        Some(p) => state.vault.encrypt_str(&p)?,
+        None => old_pw,
+    };
+    let s = Smtp { host: b.host.trim().into(), port: b.port, security: b.security, username: b.username.trim().into(), password, from: b.from.trim().into() };
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('smtp', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+        .bind(serde_json::to_string(&s).map_err(anyhow::Error::from)?)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn test(State(state): State<AppState>, AdminUser(admin): AdminUser) -> ApiResult<Json<Value>> {
+    if admin.email.is_empty() {
+        return Err(bad("Trage zuerst unter „Mein Konto“ deine E-Mail-Adresse ein"));
+    }
+    send(&state, &admin.email, "NexoraVault: Test-E-Mail", "Der Mailversand funktioniert. Ab jetzt bekommst du Erinnerungen an Fristen.".into())
+        .await
+        .map_err(|e| bad(format!("Senden fehlgeschlagen: {e}")))?;
+    Ok(Json(json!({"ok": true, "to": admin.email})))
+}
+
+/// Läuft stündlich: verschickt pro Nutzer eine Sammel-Mail mit allen Fristen, deren
+/// Erinnerungszeitraum begonnen hat und an die noch nicht erinnert wurde.
+pub async fn reminder_loop(state: AppState) {
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    loop {
+        if let Err(e) = send_reminders(&state).await {
+            tracing::warn!("Erinnerungen: {e:#}");
+        }
+        if let Err(e) = send_digests(&state).await {
+            tracing::warn!("Wochenüberblick: {e:#}");
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+async fn send_reminders(state: &AppState) -> anyhow::Result<()> {
+    if load(state).await.is_none() {
+        return Ok(());
+    }
+    let users: Vec<(String, String)> = sqlx::query_as("SELECT id, email FROM users WHERE disabled = 0 AND notify_email = 1 AND email <> ''").fetch_all(&state.db).await?;
+    let today = today();
+    for (user, email) in users {
+        let contracts = contracts_for(state, &user, None).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let deadlines = deadlines_for(state, &user, None, false).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut events = contract_events(&contracts, today);
+        events.extend(deadline_events(&deadlines));
+        let mut due = Vec::new();
+        for e in events {
+            let days = (e.date - today).num_days();
+            if days < 0 || days > e.remind_days {
+                continue;
+            }
+            let key = format!("{}:{}:{}:{}", e.kind, e.id, e.date, user);
+            let sent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reminders_sent WHERE key = ?)").bind(&key).fetch_one(&state.db).await?;
+            if !sent {
+                due.push((key, e, days));
+            }
+        }
+        if due.is_empty() {
+            continue;
+        }
+        due.sort_by_key(|(_, e, _)| e.date);
+        let mut body = String::from("Hallo,\n\ndiese Fristen stehen an:\n\n");
+        for (_, e, days) in &due {
+            let when = match days {
+                0 => "heute".to_string(),
+                1 => "morgen".to_string(),
+                d => format!("in {d} Tagen"),
+            };
+            body.push_str(&format!("• {} – {} ({})\n", e.date.format("%d.%m.%Y"), e.title, when));
+            if !e.detail.is_empty() {
+                body.push_str(&format!("  {}\n", e.detail.lines().next().unwrap_or("")));
+            }
+            body.push_str(&format!("  {}/{}/{}\n\n", state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id));
+        }
+        body.push_str("Diese Erinnerung kannst du unter „Mein Konto“ abschalten.\n\n– NexoraVault");
+        let subject = if due.len() == 1 { format!("Frist: {}", due[0].1.title) } else { format!("{} Fristen stehen an", due.len()) };
+        match send(state, &email, &subject, body).await {
+            Ok(()) => {
+                for (key, ..) in due {
+                    sqlx::query("INSERT OR IGNORE INTO reminders_sent (key, sent_at) VALUES (?, ?)").bind(key).bind(now()).execute(&state.db).await?;
+                }
+            }
+            Err(e) => tracing::warn!("Erinnerung an Nutzer {user} nicht verschickt: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
+/// Montags ab 7 Uhr: Wochenüberblick pro Nutzer – was in den nächsten 7 Tagen fällig wird,
+/// was fehlt oder teurer geworden ist, was neu dazukam. Nur, wenn es etwas zu berichten gibt.
+async fn send_digests(state: &AppState) -> anyhow::Result<()> {
+    use chrono::{Datelike, Timelike};
+    let local = chrono::Local::now();
+    if local.weekday() != chrono::Weekday::Mon || local.hour() < 7 || !crate::features::load(state).await.digest || load(state).await.is_none() {
+        return Ok(());
+    }
+    let week = local.iso_week();
+    let users: Vec<(String, String)> = sqlx::query_as("SELECT id, email FROM users WHERE disabled = 0 AND notify_email = 1 AND email <> ''").fetch_all(&state.db).await?;
+    let today = today();
+    let since = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for (user, email) in users {
+        let key = format!("digest:{user}:{}-{}", week.year(), week.week());
+        let sent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reminders_sent WHERE key = ?)").bind(&key).fetch_one(&state.db).await?;
+        if sent {
+            continue;
+        }
+        let contracts = contracts_for(state, &user, None).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let deadlines = deadlines_for(state, &user, None, false).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut events = contract_events(&contracts, today);
+        events.extend(deadline_events(&deadlines));
+        events.retain(|e| (0..=7).contains(&(e.date - today).num_days()));
+        events.sort_by_key(|e| e.date);
+        let notices = crate::smart::for_user(state, &user, None).await?;
+        let (new_docs, waiting): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(added_at >= ?), 0), COALESCE(SUM(status IN ('pending', 'processing', 'failed')), 0) FROM documents WHERE space_id IN (SELECT space_id FROM space_members WHERE user_id = ?)",
+        )
+        .bind(&since)
+        .bind(&user)
+        .fetch_one(&state.db)
+        .await?;
+        if events.is_empty() && notices.is_empty() && new_docs == 0 {
+            // Nichts zu berichten – trotzdem merken, damit nicht stündlich neu geprüft wird
+            sqlx::query("INSERT OR IGNORE INTO reminders_sent (key, sent_at) VALUES (?, ?)").bind(&key).bind(now()).execute(&state.db).await?;
+            continue;
+        }
+        let mut body = String::from("Hallo,\n\nhier dein Wochenüberblick:\n\n");
+        if !events.is_empty() {
+            body.push_str("DIESE WOCHE FÄLLIG\n");
+            for e in &events {
+                body.push_str(&format!("• {} – {}\n  {}/{}/{}\n", e.date.format("%d.%m.%Y"), e.title, state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id));
+            }
+            body.push('\n');
+        }
+        if !notices.is_empty() {
+            body.push_str("HINWEISE\n");
+            for n in notices.iter().take(10) {
+                body.push_str(&format!("• {}\n  {}\n  {}/documents/{}\n", n.title, n.detail, state.cfg.public_url, n.document_id));
+            }
+            body.push('\n');
+        }
+        body.push_str(&format!("NEU: {new_docs} Dokument{} in den letzten 7 Tagen", if new_docs == 1 { "" } else { "e" }));
+        if waiting > 0 {
+            body.push_str(&format!(", {waiting} noch in Bearbeitung oder mit Fehler"));
+        }
+        body.push_str(&format!("\n{}\n\nDen Wochenüberblick kann der Administrator unter Einstellungen → Funktionen abschalten, Mails insgesamt unter „Mein Konto“.\n\n– NexoraVault", state.cfg.public_url));
+        match send(state, &email, "Dein Wochenüberblick", body).await {
+            Ok(()) => {
+                sqlx::query("INSERT OR IGNORE INTO reminders_sent (key, sent_at) VALUES (?, ?)").bind(&key).bind(now()).execute(&state.db).await?;
+            }
+            Err(e) => tracing::warn!("Wochenüberblick an Nutzer {user} nicht verschickt: {e:#}"),
+        }
+    }
+    Ok(())
+}

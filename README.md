@@ -1,0 +1,170 @@
+# NexoraVault
+
+**Dokumente, Verträge und Fristen an einem Ort – auf deinem eigenen Server.**
+
+NexoraVault macht aus Papierstapeln und PDF-Ordnern ein durchsuchbares Archiv und behält dabei im Blick, was wann fällig ist: Kündigungsfristen, Vertragsenden, Garantien, Rechnungen. Kostenlos, quelloffen (AGPL-3.0) und am PC wie am Handy nutzbar.
+
+Ein Projekt von [NexoraHost](https://nexorahost.com).
+
+> **English:** NexoraVault is a self-hosted document archive (like Paperless-ngx) combined with contract and deadline tracking. It OCRs scans and phone photos, calculates notice periods, shows your fixed costs, reminds you by e-mail and calendar feed, and imports everything from Paperless-ngx. Single binary (Rust + React), encrypted storage, PWA for phones. The interface is German for now – English is planned.
+
+---
+
+## Was es kann
+
+**Dokumente**
+- Hochladen per Drag & drop, Handy-Kamera („Scannen“) oder „Teilen → NexoraVault“ auf Android
+- Texterkennung (OCR) für Scans und Fotos – jedes Dokument wird durchsuchbar, auf Wunsch als durchsuchbares PDF
+- Volltextsuche, die auch **Wortteile** findet („versicherung“ → „Hausratversicherung“), mit „genauer Phrase“, `-ausschließen` und Treffer-Ausschnitten – durchsucht Text, Titel, Notizen, Schlagwörter, Absender und Art
+- **Automatische Zuordnung wie in Paperless:** Schlagwörter, Absender und Dokumentart per Regel (eines der Wörter, alle Wörter, exakt, regulärer Ausdruck, ungefähr) oder **selbstlernend** aus deinen bereits geprüften Dokumenten; Regeln lassen sich direkt an Beispieltext testen
+- Posteingang-Schlagwort für alles, was noch geprüft werden muss; Dokumentdatum wird automatisch erkannt
+- Filter nach Schlagwort, Absender, Dokumentart und Datum
+- Vorschau direkt im Browser, auch am Handy
+
+**Verträge & Kosten**
+- Laufzeit, Verlängerung und Kündigungsfrist eintragen – NexoraVault rechnet aus, **bis wann du kündigen musst**
+- Fixkosten pro Monat und Jahr, aufgeteilt nach Kategorie
+- **Kündigungsschreiben** auf Knopfdruck, fertig zum Drucken oder Mailen
+- Vertrag, AGB und Rechnungen mit dem Vertrag verknüpfen
+
+**Fristen & Erinnerungen**
+- Eigene Fristen: Garantie, TÜV, Ausweis, Rechnungen, Steuer …
+- Erinnerung per E-Mail und als **Kalender-Abo** (Handy, Google, Outlook, Apple)
+
+**Für Familie und Team**
+- Bereiche wie „Privat“, „Familie“ oder „Firma“ – jeder sieht nur, wozu er eingeladen ist
+- Rollen: Besitzer, Bearbeiten, Nur ansehen
+- Protokoll, wer wann welches Dokument geöffnet hat
+
+**Umzug aus Paperless-ngx**
+- Adresse und API-Token eingeben – Dokumente, erkannter Text, Schlagwörter (mit Farben), Absender, Dokumentarten, **Zuordnungsregeln**, Posteingang und Notizen werden übernommen
+- Wiederholbar: schon übernommene Dokumente werden übersprungen, Paperless wird nicht verändert
+
+**Sicherheit & Datenschutz**
+- **Du entscheidest:** standardmäßig alles verschlüsselt – Dateien (XChaCha20-Poly1305) und die komplette Datenbank mit erkanntem Text, Suchindex, Notizen und Verträgen (SQLCipher, AES-256), Schlüssel getrennt von den Daten. Auf Wunsch unverschlüsselt wie Paperless. Jederzeit umstellbar.
+- **Denkt mit – ohne KI, ohne Cloud** (jede Funktion einzeln abschaltbar unter *Einstellungen → Funktionen*):
+  - erkennt Betrag, Fälligkeit, IBAN, Rechnungs-, Kunden- und Vertragsnummer, Laufzeit und Kündigungsfrist – Frist oder Vertrag per Klick
+  - meldet fehlende Dokumente („Die Abschlagsrechnung für Oktober fehlt“) und Preiserhöhungen („Abschlag um 15 % gestiegen“)
+  - erkennt doppelt eingescannte Briefe
+  - Steuer-Export: alle Belege eines Jahres als ZIP mit Summen je Absender
+  - Wochenüberblick per E-Mail, Kündigungsschreiben als fertiges PDF
+- **Sparsam:** eine einzige Programmdatei, rund 25 MB Arbeitsspeicher im Leerlauf, kein Redis, kein Postgres, kein Python. Verarbeitung im Hintergrund mit niedriger Priorität; Sparmodus für NAS und Raspberry Pi (stellt sich automatisch ein), Texterkennung auf Wunsch nur nachts. PDFs mit Text brauchen gar keine Texterkennung.
+- **Kein Einsperren:** Export aller Dokumente als ganz normaler Ordner (ZIP) – sortiert nach Bereich und Absender, mit Excel-Tabellen und allen Angaben. Funktioniert auch ohne NexoraVault.
+- Notfall-Schlüssel zum Herunterladen oder Ausdrucken (QR-Code), mit Erinnerung, bis er gesichert ist
+- Gehärtet: Einrichtungscode für das erste Konto, Login-Bremse je IP und je Konto, Schutz vor Zugriffen ins interne Netz beim Import, strenge systemd-Sandbox
+- Keine Verbindung zu fremden Diensten, keine Telemetrie, keine Cloud-KI
+- Widerrufbare Sitzungen, Schutz gegen Passwort-Raten und CSRF, gehärteter Systemdienst
+
+## Installation
+
+Du brauchst einen Server mit Debian 12+ oder Ubuntu 22.04+ (amd64 oder arm64, auch Raspberry Pi) und eine Domain, die auf den Server zeigt.
+
+```bash
+curl -fsSL https://github.com/nexorahost/nexoravault/releases/latest/download/install.sh | sudo bash -s -- --domain vault.example.com
+```
+
+Der Installer richtet NexoraVault, die Texterkennung und HTTPS (Caddy + Let's Encrypt) ein. Danach die Adresse öffnen und das erste Konto anlegen – es wird Administrator.
+
+**Update:** denselben Befehl erneut ausführen. Daten und Einstellungen bleiben erhalten.
+
+### Mit Docker
+
+```bash
+docker run -d --name nexoravault -p 8090:8090 \
+  -v nexoravault-data:/data -v nexoravault-key:/key \
+  ghcr.io/nexorahost/nexoravault:latest
+```
+
+Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem Internet einen Reverse-Proxy mit HTTPS davorsetzen und `NV_PUBLIC_URL` setzen.
+
+## Verschlüsselung
+
+Bei der Installation fragt der Installer, wie gespeichert werden soll – **verschlüsselt (empfohlen)** oder unverschlüsselt. Ohne Rückfrage: `--encrypt` bzw. `--no-encrypt`; Docker: `NV_ENCRYPTION=true|false` (gilt beim ersten Start).
+
+Nachträglich umstellen (dauert je nach Datenmenge einige Minuten):
+
+```bash
+systemctl stop nexoravault
+sudo -u nexoravault nexoravault encryption on     # oder: off
+systemctl start nexoravault
+```
+
+Stand anzeigen: `sudo -u nexoravault nexoravault encryption status`. Wird die Umstellung unterbrochen, startet NexoraVault erst wieder, wenn man den Befehl erneut ausführt – es entsteht nie ein halber Zustand.
+
+**Was beim Umstellen auf „verschlüsselt“ mit den alten Klartext-Daten passiert:** Die alten Dateien und die alte Datenbank werden an Ort und Stelle mit Nullen überschrieben, bevor sie ersetzt werden. Danach wird einmal der gesamte freie Platz des Laufwerks überschrieben – dort liegen sonst noch Reste, die das Dateisystem im unverschlüsselten Betrieb freigegeben hat. Das Laufwerk ist dabei kurz voll; überspringen mit `--no-wipe`. Den für root reservierten Platz (ext4: meist 5 %) erreicht nur root: `sudo nexoravault wipe-free-space`.
+
+Ehrliche Grenzen:
+
+- **Ältere Sicherungen, Snapshots (VM, LVM, btrfs/ZFS) und Exporte** enthalten die Daten weiterhin unverschlüsselt – diese selbst löschen.
+- **SSDs** verteilen Schreibvorgänge intern; alte Kopien können im Speicherchip verbleiben, bis die SSD sie aufräumt (`fstrim` hilft). **Copy-on-Write-Dateisysteme** (btrfs, ZFS) überschreiben nie an Ort und Stelle.
+- Wirklich vollständig ist nur: **von Anfang an verschlüsselt** – oder zusätzlich Festplattenverschlüsselung (LUKS).
+
+**Notfall-Schlüssel:** Unter *Einstellungen → Sicherheit* kann der Administrator den Schlüssel nach Passwort-Eingabe anzeigen, als Datei speichern oder ausdrucken.
+
+## Export
+
+*Einstellungen → Import & Export → ZIP herunterladen* – für alle oder einen Bereich:
+
+```
+NexoraVault-Export-2026-12-03/
+  Privat/Stadtwerke München/2026-11-05 Stromrechnung.pdf
+  Privat/Stadtwerke München/Originale/2026-11-05 Stromrechnung.jpg
+  dokumente.csv   vertraege.csv   fristen.csv   nexoravault.json   LIESMICH.txt
+```
+
+Das Änderungsdatum jeder Datei ist das Dokumentdatum. Der Export ist unverschlüsselt – sicher aufbewahren.
+
+## Sicherung
+
+Sichere zwei Dinge, am besten an verschiedenen Orten:
+
+| Was | Wo (Installer) | Wo (Docker) |
+|---|---|---|
+| Daten (Datenbank + verschlüsselte Dateien) | `/var/lib/nexoravault` | Volume `/data` |
+| Schlüssel | `/etc/nexoravault/key` | Volume `/key` |
+
+**Ohne den Schlüssel sind die Dokumente nicht lesbar.** Umgekehrt nützt eine gestohlene Datensicherung ohne Schlüssel niemandem etwas – weder die Dateien noch die Datenbank enthalten lesbaren Text. Schlüssel und Daten deshalb **getrennt** sichern.
+
+Was die Verschlüsselung nicht leisten kann: Wer den laufenden Server selbst übernimmt (root), kommt auch an den Schlüssel. Dagegen helfen Updates, ein gut abgesicherter Server und die Sandbox, in der NexoraVault läuft.
+
+## Einstellungen
+
+In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `NV_PUBLIC_URL` | `http://127.0.0.1:8090` | Adresse für Links in E-Mails und im Kalender |
+| `NV_LISTEN` | `127.0.0.1:8090` | Adresse und Port des Dienstes |
+| `NV_DATA_DIR` | `/var/lib/nexoravault` | Datenverzeichnis |
+| `NV_KEY_FILE` | `/etc/nexoravault/key` | Schlüsseldatei (legt der Installer bzw. der erste Start an) |
+| `NV_MAX_UPLOAD_MB` | `100` | Maximale Dateigröße |
+| `NV_OCR_LANGUAGES` | `deu+eng` | Sprachen der Texterkennung |
+| `NV_TRUST_PROXY` | automatisch | Client-IP aus `X-Real-IP`/`X-Forwarded-For` übernehmen (automatisch: nur von Proxys auf demselben Server) |
+| `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off` |
+
+E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail*.
+
+Passwort vergessen? Auf dem Server: `sudo -u nexoravault nexoravault reset-password <benutzername>` (Docker: `docker exec nexoravault nexoravault reset-password <benutzername>`)
+
+## Datenschutz (DSGVO)
+
+NexoraVault ist Software, die du selbst betreibst – NexoraHost sieht und verarbeitet keine deiner Daten. Für die rein private Nutzung gilt die DSGVO nicht. Nutzt eine Firma NexoraVault, ist sie selbst Verantwortliche; NexoraVault unterstützt sie dabei mit Rechten pro Bereich, verschlüsselter Speicherung, Zugriffsprotokoll und Löschung.
+
+Die Fristberechnung ist eine Hilfe ohne Gewähr – maßgeblich ist immer der Vertrag.
+
+## Entwickeln
+
+```bash
+cd web && pnpm install && pnpm build && cd ..   # Oberfläche (wird in die Binärdatei eingebettet)
+cargo run                                        # http://127.0.0.1:8090
+cd web && pnpm dev                               # Oberfläche mit Live-Reload (Proxy auf :8090)
+cargo test
+```
+
+Aufbau: Rust (axum, SQLite mit FTS5) und React (Vite, Tailwind). Texterkennung über [OCRmyPDF](https://github.com/ocrmypdf/OCRmyPDF)/Tesseract, Vorschaubilder über Poppler, PDF-Anzeige mit pdf.js.
+
+Beiträge sind willkommen – siehe [CONTRIBUTING.md](CONTRIBUTING.md). Sicherheitslücken bitte vertraulich melden: [SECURITY.md](SECURITY.md).
+
+## Lizenz
+
+[AGPL-3.0](LICENSE). Frei nutzbar, veränderbar und weitergebbar. Wer eine veränderte Version für andere betreibt, muss deren Quellcode ebenfalls unter der AGPL veröffentlichen.
