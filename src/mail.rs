@@ -30,6 +30,11 @@ pub struct Smtp {
     pub from: String,
 }
 
+/// Ist ein Mailserver eingerichtet?
+pub async fn configured(state: &AppState) -> bool {
+    load(state).await.is_some()
+}
+
 async fn load(state: &AppState) -> Option<Smtp> {
     let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'smtp'").fetch_optional(&state.db).await.ok()?;
     let mut s: Smtp = serde_json::from_str(&raw?).ok()?;
@@ -43,6 +48,24 @@ pub async fn send(state: &AppState, to: &str, subject: &str, body: String) -> an
     let smtp = load(state).await.ok_or_else(|| anyhow::anyhow!("Kein Mailserver eingerichtet"))?;
     let from: Mailbox = smtp.from.parse().map_err(|_| anyhow::anyhow!("Absenderadresse ungültig"))?;
     let msg = Message::builder().from(from).to(to.parse().map_err(|_| anyhow::anyhow!("Empfängeradresse ungültig"))?).subject(subject).header(ContentType::TEXT_PLAIN).body(body)?;
+    deliver(smtp, msg).await
+}
+
+/// E-Mail mit einer Datei im Anhang (Dokument senden).
+pub async fn send_with_attachment(state: &AppState, to: &str, subject: &str, body: String, file: &str, mime: &str, data: Vec<u8>) -> anyhow::Result<()> {
+    use lettre::message::{Attachment, MultiPart, SinglePart};
+    let smtp = load(state).await.ok_or_else(|| anyhow::anyhow!("Kein Mailserver eingerichtet (Einstellungen → E-Mail-Versand)"))?;
+    let from: Mailbox = smtp.from.parse().map_err(|_| anyhow::anyhow!("Absenderadresse ungültig"))?;
+    let ct = ContentType::parse(mime).unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("gültiger Typ"));
+    let msg = Message::builder()
+        .from(from)
+        .to(to.parse().map_err(|_| anyhow::anyhow!("Empfängeradresse ungültig"))?)
+        .subject(subject)
+        .multipart(MultiPart::mixed().singlepart(SinglePart::plain(body)).singlepart(Attachment::new(file.to_string()).body(data, ct)))?;
+    deliver(smtp, msg).await
+}
+
+async fn deliver(smtp: Smtp, msg: Message) -> anyhow::Result<()> {
     let builder = match smtp.security.as_str() {
         "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)?,
         "none" => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host),

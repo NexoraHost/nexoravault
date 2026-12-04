@@ -161,7 +161,24 @@ export interface DocDetail {
   role: Role
   contracts: { id: string; title: string }[]
   deadlines: { id: string; title: string; due_date: string; done_at: string | null }[]
+  custom_fields: FieldValue[]
+  /** Wer das Dokument hinzugefügt hat */
+  owner: string | null
+  sha256: string
 }
+
+export type FieldType = 'text' | 'number' | 'money' | 'date' | 'boolean' | 'url' | 'select'
+export interface CustomField {
+  id: string
+  name: string
+  data_type: FieldType
+  options: string[]
+}
+export interface FieldValue {
+  field_id: string
+  value: string
+}
+export const FIELD_TYPES: Record<FieldType, string> = { text: 'Text', number: 'Zahl', money: 'Geldbetrag', date: 'Datum', boolean: 'Ja/Nein', url: 'Link', select: 'Auswahl' }
 
 export interface ContractStatus {
   state: 'active' | 'cancelled' | 'ended' | 'unknown'
@@ -209,6 +226,7 @@ export interface Deadline {
   document_title: string | null
   contract_id: string | null
   notes: string
+  in_calendar: boolean
 }
 
 export interface Upcoming {
@@ -243,6 +261,8 @@ export interface Status {
   encrypted?: boolean
   /** Admin hat den Notfall-Schlüssel noch nicht gesichert */
   key_backup_needed?: boolean
+  /** E-Mail-Versand eingerichtet (Dokumente senden, Erinnerungen) */
+  mail?: boolean
 }
 
 export interface Extracted {
@@ -281,6 +301,7 @@ export interface Features {
   digest: boolean
   letter_pdf: boolean
   mail_import: boolean
+  update_check: boolean
   power: 'auto' | 'eco' | 'normal'
   ocr_night: boolean
 }

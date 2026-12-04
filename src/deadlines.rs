@@ -31,9 +31,10 @@ pub struct DeadlineRow {
     pub document_title: Option<String>,
     pub contract_id: Option<String>,
     pub notes: String,
+    pub in_calendar: bool,
 }
 
-const COLS: &str = "f.id, f.space_id, f.title, f.kind, f.due_date, f.remind_days, f.done_at, f.document_id, d.title AS document_title, f.contract_id, f.notes";
+const COLS: &str = "f.id, f.space_id, f.title, f.kind, f.due_date, f.remind_days, f.done_at, f.document_id, d.title AS document_title, f.contract_id, f.notes, f.in_calendar";
 
 pub async fn load_for_user(state: &AppState, user_id: &str, space: Option<&str>, include_done: bool) -> ApiResult<Vec<DeadlineRow>> {
     Ok(sqlx::query_as(&format!(
@@ -73,6 +74,12 @@ pub struct Body {
     notes: String,
     #[serde(default)]
     done: bool,
+    #[serde(default = "yes")]
+    in_calendar: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn seven() -> i64 {
@@ -108,7 +115,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(mut b
     require_space(&state, &user, &b.space_id, Role::Editor).await?;
     validate(&state, &mut b).await?;
     let id = new_id();
-    sqlx::query("INSERT INTO deadlines (id, space_id, title, kind, due_date, remind_days, document_id, notes, done_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO deadlines (id, space_id, title, kind, due_date, remind_days, document_id, notes, done_at, in_calendar, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&b.space_id)
         .bind(&b.title)
@@ -118,6 +125,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(mut b
         .bind(&b.document_id)
         .bind(&b.notes)
         .bind(b.done.then(now))
+        .bind(b.in_calendar)
         .bind(now())
         .execute(&state.db)
         .await?;
@@ -136,7 +144,7 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     }
     validate(&state, &mut b).await?;
     sqlx::query(
-        "UPDATE deadlines SET space_id = ?, title = ?, kind = ?, due_date = ?, remind_days = ?, document_id = ?, notes = ?,
+        "UPDATE deadlines SET space_id = ?, title = ?, kind = ?, due_date = ?, remind_days = ?, document_id = ?, notes = ?, in_calendar = ?,
          done_at = CASE WHEN ? THEN COALESCE(done_at, ?) ELSE NULL END WHERE id = ?",
     )
     .bind(&b.space_id)
@@ -146,6 +154,7 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     .bind(b.remind_days)
     .bind(&b.document_id)
     .bind(&b.notes)
+    .bind(b.in_calendar)
     .bind(b.done)
     .bind(now())
     .bind(&id)
@@ -320,15 +329,34 @@ pub async fn ics(State(state): State<AppState>, Path(file): Path<String>, header
     let today = today();
     let contracts = contracts::load_for_user(&state, &user, None).await?;
     let deadlines = self::load_for_user(&state, &user, None, false).await?;
+    // Nur, was noch kommt – und bei eigenen Fristen nur die mit „Im Kalender“
     let mut events = contract_events(&contracts, today);
-    events.extend(deadline_events(&deadlines));
+    events.extend(deadline_events(&deadlines.into_iter().filter(|d| d.in_calendar).collect::<Vec<_>>()));
+    events.retain(|e| e.date >= today);
+    Ok(calendar_response(&state, &events, "NexoraVault Fristen", None))
+}
+
+/// Eine einzelne Frist als .ics-Datei – zum direkten Eintragen, auch ohne Kalender-Abo.
+pub async fn ics_one(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Response> {
+    let space = space_of(&state, &id).await?;
+    require_space(&state, &user, &space, Role::Viewer).await?;
+    let row: DeadlineRow = sqlx::query_as(&format!("SELECT {COLS} FROM deadlines f LEFT JOIN documents d ON d.id = f.document_id WHERE f.id = ?")).bind(&id).fetch_one(&state.db).await?;
+    let events = deadline_events(std::slice::from_ref(&row));
+    let name: String = row.title.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-').collect::<String>().trim().replace(' ', "-");
+    Ok(calendar_response(&state, &events, &row.title, Some(&format!("{}.ics", if name.is_empty() { "frist" } else { &name }))))
+}
+
+fn calendar_response(state: &AppState, events: &[Upcoming], name: &str, download: Option<&str>) -> Response {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let host = state.cfg.public_url.split("://").nth(1).unwrap_or("nexoravault").split('/').next().unwrap_or("nexoravault").to_string();
-    let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//NexoraHost//NexoraVault//DE\r\nCALSCALE:GREGORIAN\r\nX-WR-CALNAME:NexoraVault Fristen\r\nX-PUBLISHED-TTL:PT1H\r\nREFRESH-INTERVAL;VALUE=DURATION:PT1H\r\n");
+    let mut out = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//NexoraHost//NexoraVault//DE\r\nCALSCALE:GREGORIAN\r\n{}",
+        if download.is_some() { "METHOD:PUBLISH\r\n".to_string() } else { format!("X-WR-CALNAME:{}\r\nX-PUBLISHED-TTL:PT1H\r\nREFRESH-INTERVAL;VALUE=DURATION:PT1H\r\n", ics_escape(name)) }
+    );
     for e in events {
         let link = format!("{}/{}/{}", state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id);
         out.push_str(&format!(
-            "BEGIN:VEVENT\r\nUID:{kind}-{id}-{date}@{host}\r\nDTSTAMP:{stamp}\r\nDTSTART;VALUE=DATE:{d}\r\nDTEND;VALUE=DATE:{d2}\r\nSUMMARY:{title}\r\nDESCRIPTION:{desc}\r\nURL:{link}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:{title}\r\nTRIGGER:-P{rd}D\r\nEND:VALARM\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:{kind}-{id}-{date}@{host}\r\nDTSTAMP:{stamp}\r\nDTSTART;VALUE=DATE:{d}\r\nDTEND;VALUE=DATE:{d2}\r\nSUMMARY:{title}\r\nDESCRIPTION:{desc}\r\nURL:{link}\r\nTRANSP:TRANSPARENT\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:{title}\r\nTRIGGER:-P{rd}D\r\nEND:VALARM\r\nEND:VEVENT\r\n",
             kind = e.kind,
             id = e.id,
             date = e.date.format("%Y%m%d"),
@@ -340,8 +368,13 @@ pub async fn ics(State(state): State<AppState>, Path(file): Path<String>, header
         ));
     }
     out.push_str("END:VCALENDAR\r\n");
-    let out = ics_fold(&out);
-    Ok(([(header::CONTENT_TYPE, HeaderValue::from_static("text/calendar; charset=utf-8")), (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=900"))], out).into_response())
+    let mut res = ([(header::CONTENT_TYPE, HeaderValue::from_static("text/calendar; charset=utf-8")), (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=900"))], ics_fold(&out)).into_response();
+    if let Some(file) = download {
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    res
 }
 
 #[cfg(test)]

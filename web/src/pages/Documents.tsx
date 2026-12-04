@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   Columns3,
+  Download,
   FileImage,
   FileText,
   FileWarning,
@@ -23,7 +24,7 @@ import {
   X,
   Shapes,
 } from 'lucide-react'
-import { api, viewsChanged, type DocRow, type MetaItem, type SavedView, type SpaceMeta } from '../api'
+import { api, downloadPost, viewsChanged, type DocRow, type MetaItem, type SavedView, type SpaceMeta } from '../api'
 import { useAllMeta, useApp, useViews } from '../app'
 import { fmtDate, fmtSize } from '../format'
 import { Badge, Button, Card, confirmAction, cx, Empty, Field, Input, Loading, Modal, PageHeader, Select, TagChip, useToast } from '../ui'
@@ -79,7 +80,7 @@ export function StatusBadge({ status }: { status: DocRow['status'] }) {
 // ---------------------------------------------------------------- Filter-Bausteine
 
 /** Aufklappbares Menü, schließt bei Klick daneben oder Escape */
-function Popover({ button, children, align = 'left', wide }: { button: (open: boolean, toggle: () => void) => ReactNode; children: (close: () => void) => ReactNode; align?: 'left' | 'right'; wide?: boolean }) {
+export function Popover({ button, children, align = 'left', wide }: { button: (open: boolean, toggle: () => void) => ReactNode; children: (close: () => void) => ReactNode; align?: 'left' | 'right'; wide?: boolean }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -269,7 +270,7 @@ function store(key: string, v: unknown) {
 // ---------------------------------------------------------------- Seite
 
 /** Parameter, die zur Filterung gehören (und in Ansichten gespeichert werden) */
-const FILTER_KEYS = ['q', 'tag', 'correspondent', 'doc_type', 'storage_path', 'from', 'to', 'status', 'sort', 'dir'] as const
+const FILTER_KEYS = ['q', 'tag', 'correspondent', 'doc_type', 'storage_path', 'from', 'to', 'status', 'sort', 'dir', 'more_like'] as const
 
 export default function Documents() {
   const { space, spaces, revision, bump, reloadSpaces } = useApp()
@@ -349,7 +350,8 @@ export default function Documents() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query])
   // Ansicht gewechselt → Suchfeld nachziehen
-  useEffect(() => setQuery(params.get('q') ?? ''), [params.get('view')]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Ansicht gewechselt oder Suche oben benutzt → Suchfeld nachziehen
+  useEffect(() => setQuery(params.get('q') ?? ''), [params.get('view'), params.get('q')]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const setFilters = (changes: Record<string, string>) => {
     const p = new URLSearchParams(params)
@@ -415,6 +417,7 @@ export default function Documents() {
 
   return (
     <>
+      {filters.more_like && <SimilarBanner id={filters.more_like} onClear={() => setFilters({ more_like: '' })} />}
       <PageHeader
         title={currentView?.name ?? 'Dokumente'}
         subtitle={data ? `${data.total} ${data.total === 1 ? 'Dokument' : 'Dokumente'}${filters.q ? ` für „${filters.q}“` : ''}${space ? ` · ${spaces.find((s) => s.id === space)?.name ?? ''}` : ''}` : undefined}
@@ -739,6 +742,25 @@ function BulkBar({ ids, rows, metas, onDone, onClear }: { ids: string[]; rows: D
       {pick('set_correspondent', meta?.correspondents ?? [], 'Absender …', '– kein Absender –')}
       {pick('set_doc_type', meta?.types ?? [], 'Art …', '– keine Art –')}
       {(meta?.paths.length ?? 0) > 0 && pick('set_storage_path', meta?.paths ?? [], 'Speicherpfad …', '– Standard –')}
+      <Button
+        variant="ghost"
+        icon={<Download className="size-4" />}
+        onClick={async () => {
+          setBusy(true)
+          try {
+            await downloadPost('/documents/download', { ids, variant: 'archive' }, 'NexoraVault-Dokumente.zip')
+          } catch (e) {
+            toast.error(e)
+          } finally {
+            setBusy(false)
+          }
+        }}
+        disabled={busy}
+        className="px-2.5 py-1.5"
+        title="Als ZIP herunterladen (durchsuchbare PDFs, sonst Original)"
+      >
+        Herunterladen
+      </Button>
       <Button variant="ghost" icon={<RefreshCw className="size-4" />} onClick={() => run('reprocess', null, 'Wird neu gelesen')} disabled={busy} className="px-2.5 py-1.5">
         Neu lesen
       </Button>
@@ -749,6 +771,28 @@ function BulkBar({ ids, rows, metas, onDone, onClear }: { ids: string[]; rows: D
         <X className="size-4" />
       </button>
       {spaceIds.size > 1 && <p className="w-full text-xs text-muted">Schlagwörter, Absender und Art lassen sich nur ändern, wenn alle ausgewählten Dokumente im selben Bereich liegen.</p>}
+    </div>
+  )
+}
+
+function SimilarBanner({ id, onClear }: { id: string; onClear: () => void }) {
+  const [title, setTitle] = useState('')
+  useEffect(() => {
+    api<{ document: { title: string } }>(`/documents/${id}`)
+      .then((d) => setTitle(d.document.title))
+      .catch(() => {})
+  }, [id])
+  return (
+    <div className="mb-4 flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/5 px-4 py-2.5 text-sm">
+      <span className="min-w-0 flex-1">
+        Ähnlich wie{' '}
+        <Link to={`/documents/${id}`} className="font-medium text-accent hover:underline">
+          „{title || '…'}“
+        </Link>
+      </span>
+      <button onClick={onClear} className="rounded p-1 text-muted hover:text-fg" aria-label="Ähnliche Dokumente beenden">
+        <X className="size-4" />
+      </button>
     </div>
   )
 }

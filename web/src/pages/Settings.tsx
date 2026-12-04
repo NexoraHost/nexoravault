@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { Calculator, Cpu, Lightbulb, Moon, CalendarPlus, Check, Download, FolderOpen, Inbox, Printer, Sheet, Wand2, Copy, Database, FolderLock, KeyRound, LogOut, Mail, Plus, ShieldCheck, Trash2, UserPlus, Users } from 'lucide-react'
-import { api, loadFeatures, type FeatureInfo, type Features, type MatchAlgo, type MetaItem, type Space } from '../api'
+import { api, FIELD_TYPES, loadFeatures, type CustomField, type FeatureInfo, type Features, type MatchAlgo, type MetaItem, type Space } from '../api'
+import { NewFieldModal, useFields } from '../components/DocTools'
 import MailImportTab from './MailImport'
+import UpdateCard from '../components/UpdateCard'
 import { useFeatures } from '../features'
 import { invalidateMeta, useApp, useMeta } from '../app'
 import { fmtAgo, fmtDate } from '../format'
@@ -396,6 +398,7 @@ function SpaceDetail({ space }: { space: Space }) {
           <MetaList title="Speicherpfade" spaceId={space.id} kind="paths" items={meta.paths} onChange={reload} canEdit={space.role !== 'viewer'} />
         </div>
       )}
+      <FieldsCard space={space} />
       <MirrorCard space={space} />
       <Modal open={!!audit} onClose={() => setAudit(null)} title={`Protokoll: ${space.name}`} wide>
         <p className="mb-3 text-sm text-muted">Wer hat wann Dokumente angesehen, heruntergeladen, geändert oder gelöscht (letzte 500 Einträge, 2 Jahre aufbewahrt).</p>
@@ -912,10 +915,11 @@ function MailTab() {
 }
 
 function About() {
-  const { status } = useApp()
+  const { status, me } = useApp()
   const t = status.tools ?? { ocrmypdf: false, tesseract: false, pdftoppm: false }
   return (
     <div className="grid max-w-4xl gap-6 md:grid-cols-2">
+      {me.is_admin && <UpdateCard />}
       <Card>
         <CardHeader title="NexoraVault" subtitle={`Version ${status.version ?? "–"}`} />
         <div className="space-y-3 px-5 py-4 text-sm text-muted">
@@ -1193,6 +1197,7 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
   { key: 'tax', title: 'Steuer-Export', text: 'Alle Dokumente eines Jahres mit einem Schlagwort als ZIP – mit Summen je Absender.' },
   { key: 'digest', title: 'Wochenüberblick per E-Mail', text: 'Montags: was diese Woche fällig wird, was fehlt, was neu ist. Braucht den E-Mail-Versand.' },
   { key: 'letter_pdf', title: 'Kündigungsschreiben als PDF', text: 'Fertiges PDF zum Ausdrucken oder Versenden, direkt aus dem Vertrag.' },
+  { key: 'update_check', title: 'Nach Updates suchen', text: 'Zweimal am Tag bei GitHub nachsehen, ob es eine neue Version gibt (nur Administratoren sehen den Hinweis). Es werden keine Daten übertragen.' },
   { key: 'mail_import', title: 'E-Mail-Import', text: 'Nutzer können Postfächer verbinden; Rechnungen und Anhänge landen nach Regeln automatisch im richtigen Bereich. Abruf alle paar Minuten, ohne Dauerverbindung.' },
 ]
 
@@ -1411,5 +1416,116 @@ function MirrorCard({ space }: { space: Space }) {
         )}
       </div>
     </Card>
+  )
+}
+
+// ---------------------------------------------------------------- Benutzerdefinierte Felder
+
+function FieldsCard({ space }: { space: Space }) {
+  const toast = useToast()
+  const { fields, reload } = useFields(space.id)
+  const [adding, setAdding] = useState(false)
+  const [editing, setEditing] = useState<CustomField | null>(null)
+  const canEdit = space.role !== 'viewer'
+  const remove = async (f: CustomField) => {
+    if (!confirmAction(`Feld „${f.name}“ löschen? Die Werte bei allen Dokumenten gehen verloren.`)) return
+    try {
+      await api(`/spaces/${space.id}/fields/${f.id}`, { method: 'DELETE' })
+      reload()
+    } catch (e) {
+      toast.error(e)
+    }
+  }
+  return (
+    <Card>
+      <CardHeader
+        title="Benutzerdefinierte Felder"
+        subtitle="Eigene Angaben für Dokumente – z. B. Betrag, Garantie bis, Ordner-Nr., Status"
+        actions={
+          canEdit && (
+            <Button variant="secondary" icon={<Plus className="size-4" />} onClick={() => setAdding(true)}>
+              Feld
+            </Button>
+          )
+        }
+      />
+      {fields.length === 0 ? (
+        <p className="px-5 py-4 text-sm text-muted">Noch keine Felder. Im Dokument über „Benutzerdefinierte Felder“ hinzufügen.</p>
+      ) : (
+        <ul className="divide-y divide-line">
+          {fields.map((f) => (
+            <li key={f.id} className="flex items-center justify-between gap-3 px-5 py-2.5 text-sm">
+              <span className="min-w-0 truncate">
+                {f.name} <span className="text-xs text-muted">· {FIELD_TYPES[f.data_type]}{f.data_type === 'select' ? ` (${f.options.length})` : ''}</span>
+              </span>
+              {canEdit && (
+                <span className="flex gap-1">
+                  <Button variant="ghost" onClick={() => setEditing(f)} className="px-2 py-1">
+                    Bearbeiten
+                  </Button>
+                  <button onClick={() => remove(f)} className="rounded p-1.5 text-muted hover:text-bad" aria-label={`${f.name} löschen`}>
+                    <Trash2 className="size-4" />
+                  </button>
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <NewFieldModal open={adding} onClose={() => setAdding(false)} spaceId={space.id} onCreated={() => reload()} />
+      <EditFieldModal field={editing} spaceId={space.id} onClose={() => setEditing(null)} onSaved={() => reload()} />
+    </Card>
+  )
+}
+
+function EditFieldModal({ field, spaceId, onClose, onSaved }: { field: CustomField | null; spaceId: string; onClose: () => void; onSaved: () => void }) {
+  const toast = useToast()
+  const [name, setName] = useState('')
+  const [options, setOptions] = useState('')
+  useEffect(() => {
+    if (field) {
+      setName(field.name)
+      setOptions(field.options.join('\n'))
+    }
+  }, [field])
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!field) return
+    try {
+      await api(`/spaces/${spaceId}/fields/${field.id}`, { method: 'PUT', body: { name, options: options.split('\n').map((o) => o.trim()).filter(Boolean) } })
+      onSaved()
+      onClose()
+    } catch (err) {
+      toast.error(err)
+    }
+  }
+  return (
+    <Modal
+      open={!!field}
+      onClose={onClose}
+      title="Feld bearbeiten"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Abbrechen
+          </Button>
+          <Button type="submit" form="edit-field">
+            Speichern
+          </Button>
+        </>
+      }
+    >
+      <form id="edit-field" onSubmit={save} className="space-y-4">
+        <Field label="Name">
+          <Input value={name} onChange={(e) => setName(e.target.value)} required />
+        </Field>
+        {field?.data_type === 'select' && (
+          <Field label="Auswahlmöglichkeiten" hint="Eine pro Zeile">
+            <Textarea rows={5} value={options} onChange={(e) => setOptions(e.target.value)} />
+          </Field>
+        )}
+        <p className="text-xs text-muted">Typ: {field ? FIELD_TYPES[field.data_type] : ''} (lässt sich nicht ändern)</p>
+      </form>
+    </Modal>
   )
 }

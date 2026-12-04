@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
-import { CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake } from 'lucide-react'
+import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
+import { ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
@@ -11,6 +11,8 @@ import Contracts from './pages/Contracts'
 import ContractEdit from './pages/ContractEdit'
 import Deadlines from './pages/Deadlines'
 import Settings from './pages/Settings'
+import { loadUpdate } from './components/UpdateCard'
+import GlobalSearch from './components/GlobalSearch'
 
 interface Ctx {
   me: Me
@@ -235,6 +237,10 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
         <Sidebar onLogout={onLogout} />
         <main className="min-w-0 flex-1 pb-24 md:pb-10">
           <TopBar />
+          {/* Suche immer oben – auf jeder Seite */}
+          <div className="sticky top-[53px] z-20 border-b border-line bg-bg/85 px-4 py-2.5 backdrop-blur md:top-0 md:px-8 md:py-3">
+            <GlobalSearch className="mx-auto max-w-6xl" />
+          </div>
           <div className="mx-auto max-w-6xl px-4 pt-4 md:px-8 md:pt-6">
             {keyReminder && <KeyReminder />}
             <div className="md:hidden">
@@ -420,6 +426,7 @@ function Sidebar({ onLogout }: { onLogout: () => void }) {
         <SpaceList />
         <ViewList />
       </div>
+      {me.is_admin && <UpdatePill />}
       <div className="flex items-center justify-between gap-2 border-t border-line pt-4 text-sm">
         <div className="min-w-0">
           <div className="truncate font-medium">{me.display_name || me.username}</div>
@@ -430,6 +437,21 @@ function Sidebar({ onLogout }: { onLogout: () => void }) {
         </button>
       </div>
     </aside>
+  )
+}
+
+function UpdatePill() {
+  const [v, setV] = useState('')
+  useEffect(() => {
+    loadUpdate()
+      .then((i) => setV(i.available && i.latest ? i.latest.version : ''))
+      .catch(() => {})
+  }, [])
+  if (!v) return null
+  return (
+    <Link to="/settings?tab=about" className="mb-3 flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-3 py-2 text-xs font-medium text-ok hover:bg-ok/15">
+      <ArrowUpCircle className="size-4" /> Update auf {v} verfügbar
+    </Link>
   )
 }
 

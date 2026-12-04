@@ -7,6 +7,7 @@ mod crypto;
 mod db;
 mod encmode;
 mod deadlines;
+mod docextra;
 mod documents;
 mod error;
 mod export;
@@ -26,6 +27,7 @@ mod spaces;
 mod state;
 mod storage;
 mod users;
+mod update;
 mod views;
 mod web;
 
@@ -166,6 +168,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(mirror::run(state.clone()));
     tokio::spawn(mailimport::run(state.clone()));
+    tokio::spawn(update::run(state.clone()));
 
     let listen: SocketAddr = state.cfg.listen.parse().with_context(|| format!("NV_LISTEN ungültig: {}", state.cfg.listen))?;
     let app = router(state.clone());
@@ -246,6 +249,7 @@ async fn status(State(state): State<AppState>, mut parts: axum::http::request::P
         "ablage": {"available": mirror::available(&state), "dir": if user.is_admin { Some(state.cfg.mirror_dir.display().to_string()) } else { None }},
         // Erinnerung „Notfall-Schlüssel sichern“ nur für Admins, nur bei Verschlüsselung
         "key_backup_needed": user.is_admin && encrypted && !keybackup::is_confirmed(&state).await,
+        "mail": mail::configured(&state).await,
     }))
 }
 
@@ -272,6 +276,9 @@ fn router(state: AppState) -> Router {
         .route("/path-preview", post(spaces::path_preview))
         .route("/views", get(views::list).post(views::create))
         .route("/views/{id}", put(views::update).delete(views::delete))
+        .route("/update", get(update::get))
+        .route("/update/check", post(update::check_now))
+        .route("/update/install", post(update::install))
         .route("/mail-import", get(mailimport::overview))
         .route("/mail-import/accounts", post(mailimport::create_account))
         .route("/mail-import/accounts/{id}", put(mailimport::update_account).delete(mailimport::delete_account))
@@ -289,12 +296,21 @@ fn router(state: AppState) -> Router {
         .route("/documents/{id}/file", get(documents::file))
         .route("/documents/{id}/thumb", get(documents::thumb))
         .route("/documents/{id}/reprocess", post(documents::reprocess))
+        .route("/documents/{id}/history", get(docextra::history))
+        .route("/documents/{id}/permissions", get(docextra::permissions))
+        .route("/documents/{id}/send", post(docextra::send))
+        .route("/documents/{id}/pages", post(docextra::pages))
+        .route("/documents/{id}/fields", put(docextra::set_values))
+        .route("/documents/download", post(docextra::download))
+        .route("/spaces/{id}/fields", get(docextra::fields).post(docextra::field_create))
+        .route("/spaces/{id}/fields/{fid}", put(docextra::field_update).delete(docextra::field_delete))
         .route("/contracts", get(contracts::list).post(contracts::create))
         .route("/contracts/{id}", get(contracts::get).put(contracts::update).delete(contracts::delete))
         .route("/contracts/{id}/letter", get(contracts::letter))
         .route("/contracts/{id}/letter.pdf", post(contracts::letter_pdf))
         .route("/deadlines", get(deadlines::list).post(deadlines::create))
         .route("/deadlines/{id}", put(deadlines::update).delete(deadlines::delete))
+        .route("/deadlines/{id}/ics", get(deadlines::ics_one))
         .route("/overview", get(deadlines::overview))
         .route("/settings/mail", get(mail::get_settings).put(mail::put_settings))
         .route("/settings/mail/test", post(mail::test))

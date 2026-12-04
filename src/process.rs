@@ -182,7 +182,15 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
             // Sparmodus: Dokument ist sofort sichtbar, der Text kommt heute Nacht
             deferred = true;
         } else if tools().ocrmypdf {
-            match ocrmypdf(state, &input, dir.path(), is_image, eco).await {
+            // Vorschaubild schon vorher, damit das Dokument nicht minutenlang ohne Bild dasteht
+            if is_pdf && tools().pdftoppm {
+                if let Ok(png) = thumbnail(&input, dir.path()).await {
+                    if storage::write(state, id, Variant::Thumb, &png).await.is_ok() {
+                        let _ = sqlx::query("UPDATE documents SET has_thumb = 1 WHERE id = ?").bind(id).execute(&state.db).await;
+                    }
+                }
+            }
+            match ocrmypdf(state, &input, dir.path(), is_image, ocr_jobs(&f, eco)).await {
                 Ok((pdf, sidecar)) => {
                     if meaningful(&sidecar) > meaningful(&text) {
                         text = sidecar;
@@ -332,16 +340,28 @@ async fn extract_pdf_text(data: Vec<u8>) -> String {
         .unwrap_or_default()
 }
 
-async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, eco: bool) -> Result<(Vec<u8>, String)> {
+/// Wie viele Seiten ocrmypdf gleichzeitig liest: die Kerne auf die aktiven Arbeiter verteilt
+/// (Sparmodus höchstens 2). Läuft mit niedriger Priorität, bremst also nichts anderes aus.
+fn ocr_jobs(f: &crate::features::Features, eco: bool) -> usize {
+    let cpus = crate::features::machine().1.max(1);
+    if eco {
+        cpus.min(2)
+    } else {
+        (cpus / crate::features::workers(f).max(1)).clamp(1, 8)
+    }
+}
+
+async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize) -> Result<(Vec<u8>, String)> {
     let out = dir.join("ocr.pdf");
     let sidecar = dir.join("ocr.txt");
     let mut cmd = tool("ocrmypdf", dir);
-    cmd.arg("-l").arg(&state.cfg.ocr_languages).args(["--rotate-pages", "--deskew", "--skip-text", "--output-type", "pdf", "--optimize", "1", "--quiet"]);
+    // Bewusst ohne --deskew und --optimize: kosten je Seite mehrere Sekunden, machen die Datei
+    // bis zu dreimal so groß und bringen für die Suche nichts (gemessen mit ocrmypdf 14).
+    cmd.arg("-l").arg(&state.cfg.ocr_languages).args(["--rotate-pages", "--skip-text", "--output-type", "pdf", "--optimize", "0", "--quiet"]);
     if is_image {
         cmd.args(["--image-dpi", "300"]);
     }
-    // Sparmodus: Seite für Seite statt parallel
-    cmd.args(["--jobs", if eco { "1" } else { "2" }]);
+    cmd.arg("--jobs").arg(jobs.to_string());
     cmd.arg("--sidecar").arg(&sidecar).arg(input).arg(&out);
     let output = cmd.kill_on_drop(true).output().await.context("ocrmypdf startet nicht")?;
     if !output.status.success() {

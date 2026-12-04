@@ -43,6 +43,9 @@ pub struct Features {
     /// Dokumente aus E-Mail-Postfächern abholen (IMAP, mit Regeln)
     #[serde(default = "yes")]
     pub mail_import: bool,
+    /// Regelmäßig auf GitHub nach einer neuen Version sehen (überträgt keine Daten)
+    #[serde(default = "yes")]
+    pub update_check: bool,
     /// Leistung: auto | eco | normal
     #[serde(default = "auto")]
     pub power: String,

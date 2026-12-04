@@ -19,6 +19,10 @@ services:
       # Hinter einem Reverse-Proxy (Caddy, nginx, Traefik): echte Client-IP übernehmen.
       # Nur aktivieren, wenn der Port wirklich nur für den Proxy erreichbar ist (wie oben).
       NV_TRUST_PROXY: "true"
+      # Optional: Update per Knopfdruck in der Weboberfläche (Einstellungen → Über → Update).
+      # Dazu unten den Dienst „watchtower“ einschalten und hier denselben geheimen Token eintragen:
+      # NV_WATCHTOWER_URL: "http://watchtower:8080"
+      # NV_WATCHTOWER_TOKEN: "ein-langes-zufälliges-passwort"
     # Entschlüsselte Zwischenkopien nur im Arbeitsspeicher
     tmpfs:
       - /tmp:size=1g,mode=1777
@@ -30,3 +34,14 @@ services:
     volumes:
       - ./data:/data
       - ./key:/key
+
+  # watchtower:
+  #   image: containrrr/watchtower:1.7.1
+  #   container_name: nexoravault-watchtower
+  #   restart: unless-stopped
+  #   # Nur NexoraVault aktualisieren, und nur wenn die Weboberfläche es anstößt
+  #   command: --http-api-update nexoravault
+  #   environment:
+  #     WATCHTOWER_HTTP_API_TOKEN: "ein-langes-zufälliges-passwort"
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock

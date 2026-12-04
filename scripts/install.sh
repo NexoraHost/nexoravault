@@ -203,6 +203,61 @@ UMask=0077
 WantedBy=multi-user.target
 EOF
 
+# Update per Knopfdruck aus der Weboberfläche: Der Dienst legt nur eine Anfrage-Datei ab,
+# systemd startet daraufhin dieses Skript als root. Es installiert ausschließlich eine NEUERE,
+# offizielle Version aus den GitHub-Releases (Prüfsummen werden kontrolliert).
+install -d -m 0755 /usr/local/lib/nexoravault
+cat > /usr/local/lib/nexoravault/update.sh <<'UPDATE_SH'
+#!/bin/bash
+set -uo pipefail
+DATA=/var/lib/nexoravault
+REQ="$DATA/update-request"
+STATUS="$DATA/update-status"
+LOG="$DATA/update.log"
+[ -f "$REQ" ] || exit 0
+WANT="$(head -c 32 "$REQ" | tr -cd '0-9.')"
+rm -f "$REQ"
+status() { printf '%s\n' "$*" > "$STATUS.tmp" && chown nexoravault:nexoravault "$STATUS.tmp" && chmod 0600 "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"; }
+[[ "$WANT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { status "failed Ungültige Version"; exit 1; }
+CUR="$(/usr/local/bin/nexoravault version 2>/dev/null | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)"
+if [ "$CUR" = "$WANT" ] || [ "$(printf '%s\n%s\n' "$CUR" "$WANT" | sort -V | tail -1)" != "$WANT" ]; then
+  status "failed Version $WANT ist nicht neuer als $CUR"; exit 1
+fi
+status "running $WANT"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+BASE="https://github.com/nexorahost/nexoravault/releases/download/v$WANT"
+: > "$LOG"; chown nexoravault:nexoravault "$LOG"; chmod 0600 "$LOG"
+if curl -fsSL "$BASE/install.sh" -o "$TMP/install.sh" >>"$LOG" 2>&1 \
+  && curl -fsSL "$BASE/SHA256SUMS" -o "$TMP/SHA256SUMS" >>"$LOG" 2>&1 \
+  && (cd "$TMP" && grep ' install.sh$' SHA256SUMS | sha256sum -c --quiet -) >>"$LOG" 2>&1 \
+  && bash "$TMP/install.sh" --version "$WANT" </dev/null >>"$LOG" 2>&1; then
+  status "done $WANT"
+else
+  status "failed Update auf $WANT fehlgeschlagen – die bisherige Version läuft weiter"
+fi
+UPDATE_SH
+chmod 0755 /usr/local/lib/nexoravault/update.sh
+cat > /etc/systemd/system/nexoravault-update.service <<'UNIT'
+[Unit]
+Description=NexoraVault – Update installieren (aus der Weboberfläche angestoßen)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/nexoravault/update.sh
+TimeoutStartSec=30min
+UNIT
+cat > /etc/systemd/system/nexoravault-update.path <<'UNIT'
+[Unit]
+Description=NexoraVault – auf Update-Anfragen aus der Weboberfläche warten
+
+[Path]
+PathExists=/var/lib/nexoravault/update-request
+Unit=nexoravault-update.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 if [ "$CADDY" -eq 1 ] && [ -n "$DOMAIN" ]; then
   say "HTTPS für $DOMAIN einrichten"
   mkdir -p /etc/caddy/sites
@@ -226,6 +281,7 @@ EOF
 fi
 
 systemctl daemon-reload
+systemctl enable --now nexoravault-update.path >/dev/null 2>&1 || true
 systemctl enable nexoravault >/dev/null 2>&1
 systemctl restart nexoravault
 sleep 2
@@ -257,5 +313,5 @@ else
   fi
   echo
   echo "  Sicherung: /var/lib/nexoravault + /etc/nexoravault/key"
-  echo "  Update:    diesen Befehl einfach erneut ausführen"
+  echo "  Update:    Einstellungen → Über → Update (oder diesen Befehl erneut ausführen)"
 fi

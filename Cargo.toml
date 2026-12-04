@@ -39,6 +39,9 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 rust-embed = "8"
 mime_guess = "2"
 pdf-extract = "0.9"
+# Seiten drehen/löschen (dieselbe Version, die pdf-extract mitbringt)
+lopdf = { version = "0.36", default-features = false }
+tokio-util = { version = "0.7", features = ["io"] }
 tempfile = "3"
 regex = "1"
 subtle = "2"

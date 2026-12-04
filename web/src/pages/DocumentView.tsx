@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
-import { ArrowLeft, CalendarPlus, Copy, Copy as CopyIcon, Download, ExternalLink, FileText, Handshake, Moon, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
-import { api, type Deadline, type DocDetail, type Extracted } from '../api'
+import { ArrowLeft, CalendarPlus, Copy, Copy as CopyIcon, Download, ExternalLink, FileDown, FilePenLine, FileText, Handshake, ListPlus, Mail, Moon, MoreHorizontal, Network, Printer, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
+import { api, type CustomField, type Deadline, type DocDetail, type Extracted, type FieldValue } from '../api'
 import { invalidateMeta, useApp, useMeta } from '../app'
 import { fmtDate, fmtMoney, fmtSize } from '../format'
 import PdfView from '../components/PdfView'
 import { MetaSelect, TagPicker } from '../components/Pickers'
-import { Badge, Button, Card, CardHeader, confirmAction, Field, Input, Loading, Select, Textarea, useToast } from '../ui'
+import { Badge, Button, Card, CardHeader, confirmAction, Field, Input, Loading, Textarea, useToast } from '../ui'
 import { StatusBadge } from './Documents'
+import { CustomFieldsEditor, HistoryTab, Menu, MenuItem, NewFieldModal, PageEditor, PermissionsTab, printPdf, SendModal, useFields } from '../components/DocTools'
+import { cx } from '../ui'
 import { DeadlineModal } from './Deadlines'
 
 const SOURCES: Record<string, string> = { upload: 'Hochgeladen', mobile: 'Mit dem Handy gescannt', paperless: 'Aus Paperless übernommen', mail: 'Per E-Mail' }
@@ -15,21 +17,25 @@ const SOURCES: Record<string, string> = { upload: 'Hochgeladen', mobile: 'Mit de
 export default function DocumentView() {
   const { id } = useParams()
   const nav = useNavigate()
-  const { spaces, bump } = useApp()
+  const { spaces, bump, status } = useApp()
   const toast = useToast()
   const [data, setData] = useState<DocDetail | null>(null)
   const [form, setForm] = useState({ title: '', doc_date: '', correspondent_id: null as string | null, doc_type_id: null as string | null, storage_path_id: null as string | null, tag_ids: [] as string[], notes: '', space_id: '' })
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [showText, setShowText] = useState(false)
+  const [tab, setTab] = useState<'details' | 'content' | 'meta' | 'notes' | 'history' | 'permissions'>('details')
   const [deadline, setDeadline] = useState<Partial<Deadline> | null>(null)
+  const [values, setValues] = useState<FieldValue[]>([])
+  const [modal, setModal] = useState<'' | 'send' | 'pages' | 'field'>('')
   const { meta, reload: reloadMeta } = useMeta(data?.document.space_id)
+  const { fields, reload: reloadFields } = useFields(data?.document.space_id)
 
   const load = async () => {
     try {
       const d = await api<DocDetail>(`/documents/${id}`)
       setData(d)
       setForm({ title: d.document.title, doc_date: d.document.doc_date ?? '', correspondent_id: d.document.correspondent_id, doc_type_id: d.document.doc_type_id, storage_path_id: d.document.storage_path_id, tag_ids: d.tag_ids, notes: d.document.notes, space_id: d.document.space_id })
+      setValues(d.custom_fields)
       setDirty(false)
     } catch (e) {
       toast.error(e)
@@ -64,6 +70,10 @@ export default function DocumentView() {
   const save = async () => {
     setSaving(true)
     try {
+      // Felder zuerst (gehören zum bisherigen Bereich), dann die Angaben
+      const before = new Set(data.custom_fields.map((v) => v.field_id))
+      const changes = [...values.map((v) => ({ field_id: v.field_id, value: v.value })), ...data.custom_fields.filter((v) => !values.some((x) => x.field_id === v.field_id)).map((v) => ({ field_id: v.field_id, value: null }))]
+      if (changes.length && (changes.some((c) => !before.has(c.field_id)) || JSON.stringify(values) !== JSON.stringify(data.custom_fields))) await api(`/documents/${doc.id}/fields`, { method: 'PUT', body: { values: changes } })
       await api(`/documents/${doc.id}`, { method: 'PUT', body: { ...form, doc_date: form.doc_date || null } })
       if (form.space_id !== doc.space_id) invalidateMeta()
       toast.ok('Gespeichert')
@@ -88,6 +98,27 @@ export default function DocumentView() {
     }
   }
 
+  const addField = (f: CustomField) => {
+    if (!values.some((v) => v.field_id === f.id)) setValues((v) => [...v, { field_id: f.id, value: '' }])
+    setDirty(true)
+    setTab('details')
+  }
+  const print = () => printPdf(isPdf ? fileUrl : `/api/documents/${doc.id}/file`).catch(toast.error)
+  const moveTo = async (space_id: string) => {
+    if (space_id === doc.space_id) return
+    const name = spaces.find((s) => s.id === space_id)?.name
+    if (!confirmAction(`Dokument nach „${name}“ verschieben? Danach sehen es nur noch die Personen in diesem Bereich.`)) return
+    try {
+      await api(`/documents/${doc.id}`, { method: 'PUT', body: { ...form, doc_date: form.doc_date || null, space_id } })
+      invalidateMeta()
+      toast.ok(`Verschoben nach „${name}“`)
+      bump()
+      await load()
+    } catch (e) {
+      toast.error(e)
+    }
+  }
+
   const reprocess = async () => {
     try {
       await api(`/documents/${doc.id}/reprocess`, { method: 'POST' })
@@ -99,7 +130,6 @@ export default function DocumentView() {
   }
 
   const correspondentName = meta?.correspondents.find((c) => c.id === form.correspondent_id)?.name ?? ''
-  const editable = spaces.filter((s) => s.role !== 'viewer')
   const ex = data.extracted
   const contractUrl = () => {
     const p = new URLSearchParams({ space: doc.space_id, doc: doc.id, provider: correspondentName, title: form.title })
@@ -133,24 +163,93 @@ export default function DocumentView() {
         <button onClick={() => nav(-1)} className="flex items-center gap-1.5 text-sm text-muted hover:text-fg">
           <ArrowLeft className="size-4" /> Zurück
         </button>
-        <div className="flex flex-wrap gap-2">
-          <a href={`/api/documents/${doc.id}/file?download=1`} className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium hover:border-muted/40">
-            <Download className="size-4" /> Original
-          </a>
-          {doc.has_archive && (
-            <a href={`/api/documents/${doc.id}/file?variant=archive&download=1`} className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium hover:border-muted/40" title="PDF mit erkanntem Text – durchsuchbar und kopierbar">
-              <Download className="size-4" /> Durchsuchbares PDF
-            </a>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
           {canEdit && (
             <Button variant="danger" icon={<Trash2 className="size-4" />} onClick={remove}>
-              Löschen
+              <span className="hidden sm:inline">Löschen</span>
             </Button>
           )}
+          <Menu label="Herunterladen" icon={<Download className="size-4" />}>
+            {(close) => (
+              <>
+                {doc.has_archive && (
+                  <MenuItem icon={<FileDown className="size-4" />} href={`/api/documents/${doc.id}/file?variant=archive&download=1`} onClick={close} hint="PDF mit erkanntem Text – durchsuchbar und kopierbar">
+                    Durchsuchbares PDF
+                  </MenuItem>
+                )}
+                <MenuItem icon={<Download className="size-4" />} href={`/api/documents/${doc.id}/file?download=1`} onClick={close} hint={`${doc.original_name} · ${fmtSize(doc.size)}`}>
+                  Original
+                </MenuItem>
+              </>
+            )}
+          </Menu>
+          <Menu label="Aktionen" icon={<MoreHorizontal className="size-4" />}>
+            {(close) => (
+              <>
+                <MenuItem icon={<RefreshCw className="size-4" />} disabled={!canEdit || processing === true} onClick={() => (close(), reprocess())}>
+                  Erneut verarbeiten
+                </MenuItem>
+                <MenuItem icon={<Printer className="size-4" />} disabled={!isPdf && !isImage} onClick={() => (close(), print())}>
+                  Drucken
+                </MenuItem>
+                <MenuItem icon={<Network className="size-4" />} onClick={() => (close(), nav(`/documents?more_like=${doc.id}`))}>
+                  Ähnliche Dokumente
+                </MenuItem>
+                <MenuItem icon={<FilePenLine className="size-4" />} disabled={!canEdit || doc.mime !== 'application/pdf' || processing === true} onClick={() => (close(), setModal('pages'))} hint="Seiten drehen oder löschen">
+                  PDF bearbeiten
+                </MenuItem>
+              </>
+            )}
+          </Menu>
+          {canEdit && (
+            <Menu label={<span className="hidden sm:inline">Benutzerdefinierte Felder</span>} icon={<ListPlus className="size-4" />} align="right">
+              {(close) => (
+                <>
+                  {fields.length === 0 && <p className="px-3 py-2 text-xs text-muted">Noch keine Felder in diesem Bereich.</p>}
+                  {fields.map((f) => (
+                    <MenuItem key={f.id} disabled={values.some((v) => v.field_id === f.id)} onClick={() => (close(), addField(f))}>
+                      {f.name}
+                    </MenuItem>
+                  ))}
+                  <div className="my-1 border-t border-line" />
+                  <MenuItem icon={<ListPlus className="size-4" />} onClick={() => (close(), setModal('field'))}>
+                    Neues Feld anlegen …
+                  </MenuItem>
+                </>
+              )}
+            </Menu>
+          )}
+          <Menu label="Senden" icon={<Mail className="size-4" />} align="right">
+            {(close) => (
+              <>
+                <MenuItem icon={<Mail className="size-4" />} disabled={!status.mail} onClick={() => (close(), setModal('send'))} hint={status.mail ? 'Als Anhang an eine E-Mail-Adresse' : 'Erst E-Mail-Versand einrichten (Administrator)'}>
+                  Per E-Mail senden
+                </MenuItem>
+                {'share' in navigator && (
+                  <MenuItem
+                    icon={<ExternalLink className="size-4" />}
+                    onClick={async () => {
+                      close()
+                      try {
+                        const blob = await fetch(isPdf ? fileUrl : `/api/documents/${doc.id}/file`, { credentials: 'same-origin' }).then((r) => r.blob())
+                        const file = new File([blob], doc.has_archive ? doc.original_name.replace(/\.[^.]+$/, '') + '.pdf' : doc.original_name, { type: blob.type })
+                        await navigator.share({ files: [file], title: doc.title })
+                      } catch {
+                        // abgebrochen
+                      }
+                    }}
+                    hint="WhatsApp, Signal, AirDrop … (Handy)"
+                  >
+                    Teilen
+                  </MenuItem>
+                )}
+              </>
+            )}
+          </Menu>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_400px]">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_420px] xl:grid-cols-[minmax(0,1fr)_480px]">
         <Card className="min-h-[300px] p-3 sm:p-4">
           {isPdf ? (
             <PdfView url={fileUrl} />
@@ -195,56 +294,142 @@ export default function DocumentView() {
               )}
             </div>
           )}
-          <Card>
-            <CardHeader title="Angaben" actions={<StatusBadge status={doc.status} />} />
+          <Card className="overflow-hidden">
+            <div className="border-b border-line">
+              <div className="-mb-px flex overflow-x-auto px-2" role="tablist">
+                {(
+                  [
+                    ['details', 'Details'],
+                    ['content', 'Inhalt'],
+                    ['meta', 'Metadaten'],
+                    ['notes', 'Notizen'],
+                    ['history', 'Verlauf'],
+                    ['permissions', 'Berechtigungen'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    role="tab"
+                    aria-selected={tab === k}
+                    onClick={() => setTab(k)}
+                    className={cx('whitespace-nowrap border-b-2 px-2 py-3 text-[13px] font-medium', tab === k ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg')}
+                  >
+                    {label}
+                    {k === 'notes' && form.notes.trim() && <span className="ml-1 inline-block size-1.5 rounded-full bg-accent align-middle" />}
+                  </button>
+                ))}
+              </div>
+            </div>
             {doc.needs_ocr && (
               <p className="mx-5 mt-4 flex items-center gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs text-muted">
                 <Moon className="size-3.5 shrink-0" /> Sparmodus: Die Texterkennung läuft heute Nacht, danach wird das Dokument automatisch zugeordnet.
               </p>
             )}
-            <div className="space-y-4 px-5 py-4">
-              <Field label="Titel">
-                <Input value={form.title} onChange={(e) => set('title', e.target.value)} disabled={!canEdit} />
-              </Field>
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Datum">
-                  <Input type="date" value={form.doc_date} onChange={(e) => set('doc_date', e.target.value)} disabled={!canEdit} />
+            {doc.status === 'failed' && <p className="mx-5 mt-4 rounded-lg bg-bad/10 px-3 py-2 text-sm text-bad">{doc.error || 'Verarbeitung fehlgeschlagen'}</p>}
+
+            {tab === 'details' && (
+              <div className="space-y-4 px-5 py-4">
+                {doc.status !== 'done' && <StatusBadge status={doc.status} />}
+                <Field label="Titel">
+                  <Input value={form.title} onChange={(e) => set('title', e.target.value)} disabled={!canEdit} />
                 </Field>
-                <Field label="Art">
-                  <MetaSelect spaceId={doc.space_id} kind="types" items={meta?.types ?? []} value={form.doc_type_id} onChange={(v) => set('doc_type_id', v)} onCreated={reloadMeta} placeholder="–" disabled={!canEdit} />
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Datum">
+                    <Input type="date" value={form.doc_date} onChange={(e) => set('doc_date', e.target.value)} disabled={!canEdit} />
+                  </Field>
+                  <Field label="Art">
+                    <MetaSelect spaceId={doc.space_id} kind="types" items={meta?.types ?? []} value={form.doc_type_id} onChange={(v) => set('doc_type_id', v)} onCreated={reloadMeta} placeholder="–" disabled={!canEdit} />
+                  </Field>
+                </div>
+                <Field label="Absender">
+                  <MetaSelect spaceId={doc.space_id} kind="correspondents" items={meta?.correspondents ?? []} value={form.correspondent_id} onChange={(v) => set('correspondent_id', v)} onCreated={reloadMeta} placeholder="Unbekannt" disabled={!canEdit} />
                 </Field>
+                <Field label="Schlagwörter">
+                  <TagPicker spaceId={doc.space_id} tags={meta?.tags ?? []} value={form.tag_ids} onChange={(v) => set('tag_ids', v)} onCreated={reloadMeta} disabled={!canEdit} />
+                </Field>
+                {((meta?.paths.length ?? 0) > 0 || data.mirror_path) && (
+                  <Field label="Speicherpfad" hint={data.mirror_path ? <span className="break-all">Im Ablage-Ordner: {data.mirror_path}</span> : 'Legt fest, wo die Datei im Ablage-Ordner liegt'}>
+                    <MetaSelect spaceId={doc.space_id} kind="paths" items={meta?.paths ?? []} value={form.storage_path_id} onChange={(v) => set('storage_path_id', v)} onCreated={reloadMeta} placeholder="Standard des Bereichs" disabled={!canEdit} />
+                  </Field>
+                )}
+                <CustomFieldsEditor
+                  fields={fields}
+                  values={values}
+                  canEdit={canEdit}
+                  onChange={(v) => {
+                    setValues(v)
+                    setDirty(true)
+                  }}
+                />
+                {canEdit && (
+                  <Button onClick={save} loading={saving} disabled={!dirty} className="w-full">
+                    Speichern
+                  </Button>
+                )}
               </div>
-              <Field label="Absender">
-                <MetaSelect spaceId={doc.space_id} kind="correspondents" items={meta?.correspondents ?? []} value={form.correspondent_id} onChange={(v) => set('correspondent_id', v)} onCreated={reloadMeta} placeholder="Unbekannt" disabled={!canEdit} />
-              </Field>
-              <Field label="Schlagwörter">
-                <TagPicker spaceId={doc.space_id} tags={meta?.tags ?? []} value={form.tag_ids} onChange={(v) => set('tag_ids', v)} onCreated={reloadMeta} disabled={!canEdit} />
-              </Field>
-              {((meta?.paths.length ?? 0) > 0 || data.mirror_path) && (
-                <Field label="Speicherpfad" hint={data.mirror_path ? <span className="break-all">Im Ablage-Ordner: {data.mirror_path}</span> : 'Legt fest, wo die Datei im Ablage-Ordner liegt'}>
-                  <MetaSelect spaceId={doc.space_id} kind="paths" items={meta?.paths ?? []} value={form.storage_path_id} onChange={(v) => set('storage_path_id', v)} onCreated={reloadMeta} placeholder="Standard des Bereichs" disabled={!canEdit} />
-                </Field>
-              )}
-              <Field label="Notiz">
-                <Textarea rows={3} value={form.notes} onChange={(e) => set('notes', e.target.value)} disabled={!canEdit} placeholder="z. B. „Original liegt im Ordner Versicherungen“" />
-              </Field>
-              {editable.length > 1 && canEdit && (
-                <Field label="Bereich" hint="Verschieben z. B. von „Privat“ nach „Familie“">
-                  <Select value={form.space_id} onChange={(e) => set('space_id', e.target.value)}>
-                    {editable.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </Select>
-                </Field>
-              )}
-              {canEdit && (
-                <Button onClick={save} loading={saving} disabled={!dirty} className="w-full">
-                  Speichern
-                </Button>
-              )}
-            </div>
+            )}
+
+            {tab === 'content' && (
+              <div>
+                <div className="flex items-center justify-between gap-2 px-5 pt-4">
+                  <p className="text-xs text-muted">{doc.content ? `${doc.content.length.toLocaleString('de-DE')} Zeichen erkannt` : 'Kein Text erkannt.'}</p>
+                  <div className="flex gap-1">
+                    {doc.content && (
+                      <Button variant="ghost" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText(doc.content).then(() => toast.ok('Text kopiert'))}>
+                        Kopieren
+                      </Button>
+                    )}
+                    {canEdit && doc.status !== 'processing' && (
+                      <Button variant="ghost" icon={<RefreshCw className="size-4" />} onClick={reprocess} title="Text neu erkennen">
+                        Neu lesen
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <pre className="max-h-[70vh] overflow-auto whitespace-pre-wrap px-5 py-4 text-xs leading-relaxed text-muted">{doc.content || '–'}</pre>
+              </div>
+            )}
+
+            {tab === 'meta' && (
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 px-5 py-4 text-sm">
+                {(
+                  [
+                    ['Dateiname', doc.original_name],
+                    ['Dateityp', doc.mime],
+                    ['Größe', fmtSize(doc.size)],
+                    ['Durchsuchbares PDF', doc.has_archive ? 'ja' : 'nein'],
+                    ['Hinzugefügt', `${fmtDate(doc.added_at)} ${doc.added_at.slice(11, 16)}`],
+                    ['Geändert', `${fmtDate(doc.updated_at)} ${doc.updated_at.slice(11, 16)}`],
+                    ['Herkunft', SOURCES[doc.source] ?? doc.source],
+                    ['Hinzugefügt von', data.owner ?? '–'],
+                    ['Im Ablage-Ordner', data.mirror_path ?? '–'],
+                    ['Prüfsumme (SHA-256)', <span key="sha" className="break-all font-mono text-xs">{data.sha256}</span>],
+                    ['ID', <span key="id" className="break-all font-mono text-xs">{doc.id}</span>],
+                  ] as [string, React.ReactNode][]
+                ).map(([k, v]) => (
+                  <div key={k} className="contents">
+                    <dt className="text-muted">{k}</dt>
+                    <dd className="min-w-0 break-words text-right">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+
+            {tab === 'notes' && (
+              <div className="space-y-3 px-5 py-4">
+                <Textarea rows={8} value={form.notes} onChange={(e) => set('notes', e.target.value)} disabled={!canEdit} placeholder="z. B. „Original liegt im Ordner Versicherungen“, „mit Steuerberater besprochen“ …" />
+                <p className="text-xs text-muted">Notizen werden mit durchsucht.</p>
+                {canEdit && (
+                  <Button onClick={save} loading={saving} disabled={!dirty} className="w-full">
+                    Speichern
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {tab === 'history' && <HistoryTab key={doc.updated_at} docId={doc.id} />}
+
+            {tab === 'permissions' && <PermissionsTab docId={doc.id} spaces={spaces} canMove={canEdit} spaceId={doc.space_id} onMove={moveTo} />}
           </Card>
 
           <Card>
@@ -292,39 +477,19 @@ export default function DocumentView() {
             />
           )}
 
-          <Card>
-            <CardHeader
-              title="Erkannter Text"
-              actions={
-                <div className="flex gap-1">
-                  {canEdit && doc.status !== 'processing' && (
-                    <Button variant="ghost" icon={<RefreshCw className="size-4" />} onClick={reprocess} title="Text neu erkennen">
-                      Neu lesen
-                    </Button>
-                  )}
-                  <Button variant="ghost" onClick={() => setShowText(!showText)}>
-                    {showText ? 'Ausblenden' : 'Anzeigen'}
-                  </Button>
-                </div>
-              }
-            />
-            {doc.status === 'failed' && <p className="mx-5 mt-4 rounded-lg bg-bad/10 px-3 py-2 text-sm text-bad">{doc.error || 'Verarbeitung fehlgeschlagen'}</p>}
-            {showText && <pre className="max-h-96 overflow-auto whitespace-pre-wrap px-5 py-4 text-xs leading-relaxed text-muted">{doc.content || 'Kein Text erkannt.'}</pre>}
-            <dl className="grid grid-cols-2 gap-x-4 gap-y-1 border-t border-line px-5 py-3 text-xs text-muted">
-              <dt>Datei</dt>
-              <dd className="truncate text-right" title={doc.original_name}>
-                {doc.original_name}
-              </dd>
-              <dt>Größe</dt>
-              <dd className="text-right">{fmtSize(doc.size)}</dd>
-              <dt>Hinzugefügt</dt>
-              <dd className="text-right">{fmtDate(doc.added_at)}</dd>
-              <dt>Herkunft</dt>
-              <dd className="text-right">{SOURCES[doc.source] ?? doc.source}</dd>
-            </dl>
-          </Card>
         </div>
       </div>
+      <SendModal open={modal === 'send'} onClose={() => setModal('')} docId={doc.id} title={doc.title} hasArchive={doc.has_archive} />
+      <PageEditor open={modal === 'pages'} onClose={() => setModal('')} docId={doc.id} onSaved={load} />
+      <NewFieldModal
+        open={modal === 'field'}
+        onClose={() => setModal('')}
+        spaceId={doc.space_id}
+        onCreated={(f) => {
+          reloadFields()
+          addField(f)
+        }}
+      />
       <DeadlineModal
         open={!!deadline}
         onClose={() => setDeadline(null)}

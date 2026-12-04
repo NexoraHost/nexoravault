@@ -25,7 +25,7 @@ use std::io::Write;
 
 /// Minimaler ZIP-Schreiber ohne Zurückspulen: Einträge „gespeichert“ (PDFs/Bilder sind schon
 /// komprimiert), UTF-8-Namen, ZIP64 für Archive über 4 GB.
-struct ZipStream<W: Write> {
+pub struct ZipStream<W: Write> {
     w: W,
     offset: u64,
     entries: Vec<Entry>,
@@ -54,7 +54,7 @@ fn dos_datetime(date: &str) -> (u16, u16) {
 }
 
 impl<W: Write> ZipStream<W> {
-    fn new(w: W) -> Self {
+    pub fn new(w: W) -> Self {
         Self { w, offset: 0, entries: Vec::new() }
     }
 
@@ -64,7 +64,7 @@ impl<W: Write> ZipStream<W> {
         Ok(())
     }
 
-    fn add(&mut self, name: &str, data: &[u8], date: &str) -> std::io::Result<()> {
+    pub fn add(&mut self, name: &str, data: &[u8], date: &str) -> std::io::Result<()> {
         let crc = crc32fast::hash(data);
         let size = data.len() as u64;
         let big = size >= 0xFFFF_FFFF;
@@ -96,7 +96,7 @@ impl<W: Write> ZipStream<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> std::io::Result<W> {
+    pub fn finish(mut self) -> std::io::Result<W> {
         let cd_start = self.offset;
         let entries = std::mem::take(&mut self.entries);
         for e in &entries {

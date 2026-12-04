@@ -291,6 +291,8 @@ pub struct ListQuery {
     dir: Option<String>,
     page: Option<i64>,
     per_page: Option<i64>,
+    /// Ähnliche Dokumente zu dieser ID (nach den prägendsten Wörtern)
+    more_like: Option<String>,
 }
 
 /// Komma-Liste in IDs zerlegen (höchstens 100); `none` getrennt melden.
@@ -363,7 +365,14 @@ pub struct DocRow {
 pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let per_page = q.per_page.unwrap_or(50).clamp(1, 200);
     let page = q.page.unwrap_or(1).max(1);
-    let search = q.q.as_deref().map(parse_search).unwrap_or_default();
+    let mut search = q.q.as_deref().map(parse_search).unwrap_or_default();
+    // „Ähnliche Dokumente“: nur zu einem Dokument, das der Nutzer selbst sehen darf
+    if let Some(src) = q.more_like.as_deref().filter(|s| !s.is_empty()) {
+        access(&state, &user, src, Role::Viewer).await?;
+        let (title, content): (String, String) = sqlx::query_as("SELECT title, content FROM documents WHERE id = ?").bind(src).fetch_one(&state.db).await?;
+        let terms = crate::docextra::top_terms(&title, &content);
+        search = Search { word: Some(if terms.is_empty() { "\"\u{1}\"".into() } else { terms.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" OR ") }), ..Default::default() };
+    }
     // Haupttabelle für Treffer-Ausschnitt und Rangfolge
     let main = if search.tri.is_some() { Some("documents_tri") } else if search.word.is_some() { Some("documents_fts") } else { None };
 
@@ -392,6 +401,9 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
         b.push(" WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ").push_bind(user.id.clone()).push(")");
         if let Some(space) = &q.space {
             b.push(" AND d.space_id = ").push_bind(space.clone());
+        }
+        if let Some(src) = q.more_like.as_deref().filter(|s| !s.is_empty()) {
+            b.push(" AND d.id <> ").push_bind(src.to_string());
         }
         if let Some(f) = &search.tri {
             b.push(" AND documents_tri MATCH ").push_bind(f.clone());
@@ -619,7 +631,12 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
     };
     let dismissed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(format!("similar:{id}")).fetch_one(&state.db).await?;
     let mirror_path: Option<String> = sqlx::query_scalar("SELECT path FROM mirror_files WHERE document_id = ?").bind(&id).fetch_optional(&state.db).await?;
+    let owner: Option<String> = sqlx::query_scalar("SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM documents d JOIN users u ON u.id = d.created_by WHERE d.id = ?").bind(&id).fetch_optional(&state.db).await?;
+    let sha256: String = sqlx::query_scalar("SELECT sha256 FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
     Ok(Json(json!({
+        "custom_fields": crate::docextra::values_of(&state.db, &id).await?,
+        "owner": owner,
+        "sha256": sha256,
         "mirror_path": mirror_path,
         "extracted": extracted,
         "similar": similar.filter(|_| !dismissed).map(|(id, title, date)| json!({"id": id, "title": title, "doc_date": date})),
@@ -767,8 +784,9 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
 }
 
 pub async fn reprocess(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    access(&state, &user, &id, Role::Editor).await?;
+    let (space, _) = access(&state, &user, &id, Role::Editor).await?;
     sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0 WHERE id = ?").bind(&id).execute(&state.db).await?;
+    crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.reprocess", &id, "").await;
     state.worker.notify_one();
     Ok(Json(json!({"ok": true})))
 }

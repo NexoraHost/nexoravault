@@ -15,11 +15,14 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 **Dokumente**
 - Hochladen per Drag & drop, Handy-Kamera („Scannen“) oder „Teilen → NexoraVault“ auf Android
 - Texterkennung (OCR) für Scans und Fotos – jedes Dokument wird durchsuchbar, auf Wunsch als durchsuchbares PDF
+- **Suchleiste immer oben** (Strg+K): Treffer mit Vorschau schon beim Tippen
 - Volltextsuche, die auch **Wortteile** findet („versicherung“ → „Hausratversicherung“), mit „genauer Phrase“, `-ausschließen` und Treffer-Ausschnitten – durchsucht Text, Titel, Notizen, Schlagwörter, Absender und Art
 - **Automatische Zuordnung wie in Paperless:** Schlagwörter, Absender und Dokumentart per Regel (eines der Wörter, alle Wörter, exakt, regulärer Ausdruck, ungefähr) oder **selbstlernend** aus deinen bereits geprüften Dokumenten; Regeln lassen sich direkt an Beispieltext testen
 - Posteingang-Schlagwort für alles, was noch geprüft werden muss; Dokumentdatum wird automatisch erkannt
 - Dokumentenliste wie in Paperless: Liste oder Kacheln, Spalten wählbar, Sortieren per Klick, Mehrfach-Filter (Schlagwörter mit „und/oder/ohne“, Absender, Art, Speicherpfad, Datum, hinzugefügt)
 - **Gespeicherte Ansichten** in der Seitenleiste und auf der Übersicht („Offene Rechnungen“, „Steuer 2026“ …)
+- **Dokument-Ansicht wie in Paperless:** Reiter für Details, Inhalt, Metadaten, Notizen, Verlauf (wer hat wann was gemacht) und Berechtigungen; Herunterladen (Original oder durchsuchbares PDF), Drucken, Ähnliche Dokumente, **PDF bearbeiten** (Seiten drehen und löschen), **per E-Mail senden**
+- **Benutzerdefinierte Felder** je Bereich: Text, Zahl, Geldbetrag, Datum, Ja/Nein, Link, Auswahl
 - **Massenbearbeitung:** mehrere Dokumente auswählen und Schlagwörter, Absender, Art oder Speicherpfad setzen, neu verarbeiten oder löschen
 - **Speicherpfade** (`{correspondent}/{created_year}/{title}`) und ein lesbarer **Ablage-Ordner**: bei unverschlüsselter Speicherung liegen die Dateien zusätzlich sortiert wie im Explorer – ideal für die NAS-Freigabe
 - **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Schlagwörter festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
@@ -33,7 +36,8 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 
 **Fristen & Erinnerungen**
 - Eigene Fristen: Garantie, TÜV, Ausweis, Rechnungen, Steuer …
-- Erinnerung per E-Mail und als **Kalender-Abo** (Handy, Google, Outlook, Apple)
+- Erinnerung per E-Mail und als **Kalender-Abo** (Handy, Google, Outlook, Apple) – kommende Fristen erscheinen automatisch, je Frist abschaltbar; einzelne Fristen auch als .ics-Datei
+- Die Einstellungen zeigen, ob der Kalender verbunden ist und wann ihn welche App zuletzt abgerufen hat
 
 **Für Familie und Team**
 - Bereiche wie „Privat“, „Familie“ oder „Firma“ – jeder sieht nur, wozu er eingeladen ist. Ein privater Bereich ist nur für dich, ein geteilter Bereich ist der gemeinsame Ordner für alle, die du einlädst
@@ -56,7 +60,7 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - **Kein Einsperren:** Export aller Dokumente als ganz normaler Ordner (ZIP) – sortiert nach Bereich und Absender, mit Excel-Tabellen und allen Angaben. Funktioniert auch ohne NexoraVault.
 - Notfall-Schlüssel zum Herunterladen oder Ausdrucken (QR-Code), mit Erinnerung, bis er gesichert ist
 - Gehärtet: Einrichtungscode für das erste Konto, Login-Bremse je IP und je Konto, Schutz vor Zugriffen ins interne Netz beim Import, strenge systemd-Sandbox
-- Keine Verbindung zu fremden Diensten, keine Telemetrie, keine Cloud-KI
+- Keine Telemetrie, keine Cloud-KI – nur die Update-Prüfung fragt GitHub nach der neuesten Version (überträgt nichts, abschaltbar)
 - Widerrufbare Sitzungen, Schutz gegen Passwort-Raten und CSRF, gehärteter Systemdienst
 
 ## Installation
@@ -69,7 +73,7 @@ curl -fsSL https://github.com/nexorahost/nexoravault/releases/latest/download/in
 
 Der Installer richtet NexoraVault, die Texterkennung und HTTPS (Caddy + Let's Encrypt) ein. Danach die Adresse öffnen und das erste Konto anlegen – es wird Administrator.
 
-**Update:** denselben Befehl erneut ausführen. Daten und Einstellungen bleiben erhalten.
+**Update:** in der Weboberfläche unter *Einstellungen → Über → Update* per Knopfdruck (NexoraVault sieht zweimal am Tag auf GitHub nach einer neuen Version, abschaltbar unter *Funktionen*). Oder denselben Befehl erneut ausführen. Daten und Einstellungen bleiben erhalten.
 
 ### Mit Docker
 
@@ -78,6 +82,8 @@ docker run -d --name nexoravault -p 8090:8090 \
   -v nexoravault-data:/data -v nexoravault-key:/key \
   ghcr.io/nexorahost/nexoravault:latest
 ```
+
+Update: `docker compose pull && docker compose up -d` – oder per Knopfdruck in der Weboberfläche, wenn du den (auskommentierten) Watchtower-Dienst in der [`docker-compose.yml`](docker-compose.yml) einschaltest.
 
 Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem Internet einen Reverse-Proxy mit HTTPS davorsetzen und `NV_PUBLIC_URL` setzen.
 
@@ -146,6 +152,7 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_TRUST_PROXY` | automatisch | Client-IP aus `X-Real-IP`/`X-Forwarded-For` übernehmen (automatisch: nur von Proxys auf demselben Server) |
 | `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off` |
 | `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
+| `NV_WATCHTOWER_URL`, `NV_WATCHTOWER_TOKEN` | – | Docker: Update-Knopf über Watchtower (siehe docker-compose.yml) |
 | `NV_MAIL_CA_FILE` | – | Zusätzliche CA (PEM) für eigene Mailserver mit selbst signiertem Zertifikat |
 
 E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail-Versand*, Postfächer für den Import unter *Einstellungen → E-Mail-Import*. Bei Gmail, GMX, iCloud & Co. brauchst du dafür ein **App-Passwort**.
