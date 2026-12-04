@@ -5,8 +5,10 @@
 //!   Eine systemd-Path-Unit startet daraufhin `nexoravault-update.service` (root), das genau die
 //!   angefragte, neuere Version aus den GitHub-Releases holt, Prüfsummen kontrolliert und den
 //!   Installer im Update-Modus ausführt. Der Dienst selbst bekommt so keine Root-Rechte.
-//! - **Docker mit Watchtower:** `NV_WATCHTOWER_URL` + `NV_WATCHTOWER_TOKEN` → Knopf stößt
-//!   Watchtower an, das das Image neu holt und den Container neu startet.
+//! - **Docker mit Watchtower:** `NV_WATCHTOWER_URL` → Knopf stößt Watchtower an, das das Image
+//!   neu holt und den Container neu startet. Den geheimen Token legt NexoraVault selbst im
+//!   Datenverzeichnis an (`update-token`); Watchtower liest ihn von dort (siehe docker-compose.yml).
+//!   Wer ihn selbst setzen will: `NV_WATCHTOWER_TOKEN`.
 //! - **Docker ohne Watchtower / manuell:** Hinweis mit den passenden Befehlen.
 //!
 //! Die Prüfung fragt nur die öffentliche GitHub-API nach der neuesten Version – es werden keine
@@ -64,6 +66,39 @@ fn mode() -> &'static str {
         "native"
     } else {
         "manual"
+    }
+}
+
+fn token_file(state: &AppState) -> PathBuf {
+    state.cfg.data_dir.join("update-token")
+}
+
+/// Docker: Token für Watchtower beim Start anlegen (einmalig, nur für root/den Dienst lesbar),
+/// damit der Update-Knopf ohne eigenes Passwort funktioniert.
+pub fn ensure_token(state: &AppState) {
+    if mode() == "native" || mode() == "manual" {
+        return;
+    }
+    let path = token_file(state);
+    if path.exists() {
+        return;
+    }
+    let token = crate::crypto::random_token(32);
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        f.write_all(token.as_bytes())
+    })();
+    if let Err(e) = res {
+        tracing::warn!("Update-Token anlegen: {e}");
+    }
+}
+
+fn watchtower_token(state: &AppState) -> String {
+    match std::env::var("NV_WATCHTOWER_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => std::fs::read_to_string(token_file(state)).unwrap_or_default().trim().to_string(),
     }
 }
 
@@ -177,12 +212,18 @@ pub async fn install(State(state): State<AppState>, admin: AdminUser) -> ApiResu
         }
         "watchtower" => {
             let url = std::env::var("NV_WATCHTOWER_URL").unwrap_or_default();
-            let token = std::env::var("NV_WATCHTOWER_TOKEN").unwrap_or_default();
+            let token = watchtower_token(&state);
             let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(anyhow::Error::from)?;
-            let res = http.post(format!("{}/v1/update", url.trim_end_matches('/'))).bearer_auth(token).send().await;
+            // async=true: Watchtower antwortet sofort und arbeitet im Hintergrund (ältere Versionen
+            // ignorieren das und antworten erst am Ende – dann gilt eine Zeitüberschreitung als „läuft“).
+            let res = http.post(format!("{}/v1/update?async=true", url.trim_end_matches('/'))).bearer_auth(token).send().await;
             match res {
                 Ok(r) if r.status().is_success() => {}
+                Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                    return Err(bad("Watchtower lehnt den Token ab – bitte einmal „docker compose restart updater“ ausführen (der Updater liest den Token beim Start)"))
+                }
                 Ok(r) => return Err(bad(format!("Watchtower antwortet mit {}", r.status()))),
+                Err(e) if e.is_timeout() => {}
                 Err(e) => return Err(bad(format!("Watchtower nicht erreichbar: {e}"))),
             }
         }

@@ -83,7 +83,9 @@ jobs:
           {
             echo "## Änderungen / Changes"
             echo
-            git log --no-merges --format='- %s' ${prev:+$prev..}"$GITHUB_REF_NAME" | grep -v -i -E '^- (release|version) ' || true
+            # Je Commit: Betreff als Punkt, dazu die Stichpunkte aus der Beschreibung
+            git log --no-merges --format='- **%s**%n%b' ${prev:+$prev..}"$GITHUB_REF_NAME" \
+              | grep -E '^(- |  )' | grep -v -i -E '^- \*\*(release|version) ' | sed -E 's/^- ([^*])/  - \1/' || true
             echo
             echo "**Installieren / Update:** \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sudo bash\`"
             echo

@@ -20,6 +20,63 @@ export function loadUpdate(fresh = false) {
   return cached
 }
 
+/** Zum Einfügen in die docker-compose.yml (unter „services:“) – macht den Knopf möglich */
+const UPDATER = `  updater:
+    image: nickfedor/watchtower:1.24.3
+    container_name: nexoravault-updater
+    restart: unless-stopped
+    command: --http-api-update --cleanup nexoravault
+    environment:
+      WATCHTOWER_HTTP_API_TOKEN: /nexoravault/update-token
+    depends_on:
+      nexoravault:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/nexoravault:ro`
+
+/** Zeilenumbrüche innerhalb eines Stichpunkts zusammenziehen */
+function joinLines(text: string) {
+  const out: string[] = []
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    const prev = out[out.length - 1]
+    if (line && prev && !/^([-*#]\s|#)/.test(line) && /^[-*]\s/.test(prev)) out[out.length - 1] = `${prev} ${line}`
+    else out.push(line)
+  }
+  return out
+}
+
+/** Änderungen aus GitHub (Markdown) lesbar anzeigen: Überschriften, Listen, **fett**, `Code` */
+function Notes({ text }: { text: string }) {
+  const inline = (line: string) =>
+    line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) =>
+      part.startsWith('**') && part.endsWith('**') ? (
+        <strong key={i} className="font-medium text-fg">{part.slice(2, -2)}</strong>
+      ) : part.startsWith('`') && part.endsWith('`') ? (
+        <code key={i} className="rounded bg-bg px-1 py-0.5 font-mono text-[11px] break-all">{part.slice(1, -1)}</code>
+      ) : (
+        part
+      ),
+    )
+  return (
+    <div className="mt-2 max-h-72 space-y-1.5 overflow-auto">
+      {joinLines(text).map((line, i) => {
+        if (!line) return null
+        if (line.startsWith('#')) return <p key={i} className="pt-1 font-medium text-fg">{line.replace(/^#+\s*/, '')}</p>
+        if (/^[-*]\s/.test(line))
+          return (
+            <p key={i} className="flex gap-2">
+              <span className="text-accent">•</span>
+              <span>{inline(line.slice(2))}</span>
+            </p>
+          )
+        return <p key={i}>{inline(line)}</p>
+      })}
+    </div>
+  )
+}
+
 const CMDS: Record<string, string> = {
   docker: 'docker compose pull && docker compose up -d',
   manual: 'curl -fsSL https://github.com/nexorahost/nexoravault/releases/latest/download/install.sh | sudo bash',
@@ -139,7 +196,31 @@ export default function UpdateCard() {
                   <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-md bg-bg px-3 py-2 font-mono text-xs">{cmd}</code>
                   <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText(cmd).then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
                 </div>
-                {info.mode === 'docker' && <p className="mt-1.5 text-xs text-muted">Tipp: Mit Watchtower geht es auch hier per Knopfdruck – siehe docker-compose.yml.</p>}
+                {info.mode === 'docker' && (
+                  <details className="mt-3 text-xs text-muted">
+                    <summary className="cursor-pointer select-none font-medium text-fg hover:text-accent">Künftig per Knopfdruck aktualisieren – einmalig einrichten</summary>
+                    <ol className="mt-2 list-decimal space-y-2 pl-4">
+                      <li>
+                        In der <code className="font-mono">docker-compose.yml</code> bei <code className="font-mono">nexoravault</code> unter <code className="font-mono">environment:</code> ergänzen:
+                        <div className="mt-1 flex gap-2">
+                          <code className="min-w-0 flex-1 overflow-x-auto whitespace-pre rounded-md bg-bg px-3 py-2 font-mono">{'      NV_WATCHTOWER_URL: "http://updater:8080"'}</code>
+                          <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText('      NV_WATCHTOWER_URL: "http://updater:8080"').then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
+                        </div>
+                      </li>
+                      <li>
+                        Am Ende unter <code className="font-mono">services:</code> diesen Dienst einfügen:
+                        <div className="mt-1 flex gap-2">
+                          <pre className="min-w-0 flex-1 overflow-x-auto rounded-md bg-bg px-3 py-2 font-mono">{UPDATER}</pre>
+                          <Button variant="secondary" className="self-start" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText(UPDATER + '\n').then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
+                        </div>
+                      </li>
+                      <li>
+                        Den Befehl oben ausführen. Ab dann erscheint hier der Knopf „Jetzt aktualisieren“ – ein Passwort ist nicht nötig, NexoraVault legt den geheimen Schlüssel selbst an.
+                      </li>
+                    </ol>
+                    <p className="mt-2">Der Updater bekommt Zugriff auf Docker, aktualisiert aber nur NexoraVault und nur, wenn du hier klickst.</p>
+                  </details>
+                )}
               </div>
             )}
           </div>
@@ -159,7 +240,7 @@ export default function UpdateCard() {
         {l?.notes && info.available && (
           <details className="text-xs text-muted">
             <summary className="cursor-pointer select-none hover:text-fg">Änderungen in {l.version}</summary>
-            <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap font-sans">{l.notes}</pre>
+            <Notes text={l.notes} />
           </details>
         )}
         <p className="text-xs text-muted">

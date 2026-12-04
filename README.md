@@ -83,7 +83,7 @@ docker run -d --name nexoravault -p 8090:8090 \
   ghcr.io/nexorahost/nexoravault:latest
 ```
 
-Update: `docker compose pull && docker compose up -d` – oder per Knopfdruck in der Weboberfläche, wenn du den (auskommentierten) Watchtower-Dienst in der [`docker-compose.yml`](docker-compose.yml) einschaltest.
+Update: per Knopfdruck in der Weboberfläche (Einstellungen → Über & Update). Das erledigt der Dienst `updater` aus der [`docker-compose.yml`](docker-compose.yml) (Watchtower, nur für NexoraVault und nur auf Klick); den geheimen Token legt NexoraVault selbst an. Ohne ihn: `docker compose pull && docker compose up -d`.
 
 Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem Internet einen Reverse-Proxy mit HTTPS davorsetzen und `NV_PUBLIC_URL` setzen.
 
@@ -152,7 +152,7 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_TRUST_PROXY` | automatisch | Client-IP aus `X-Real-IP`/`X-Forwarded-For` übernehmen (automatisch: nur von Proxys auf demselben Server) |
 | `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off` |
 | `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
-| `NV_WATCHTOWER_URL`, `NV_WATCHTOWER_TOKEN` | – | Docker: Update-Knopf über Watchtower (siehe docker-compose.yml) |
+| `NV_WATCHTOWER_URL` | – | Docker: Update-Knopf über den Dienst `updater` (siehe docker-compose.yml). Token automatisch in `data/update-token`, oder selbst per `NV_WATCHTOWER_TOKEN` |
 | `TZ` | Docker: `Europe/Berlin` | Zeitzone für Uhrzeiten, Fristen und den Nachtmodus (nativ gilt die des Systems) |
 | `NV_MAIL_CA_FILE` | – | Zusätzliche CA (PEM) für eigene Mailserver mit selbst signiertem Zertifikat |
 

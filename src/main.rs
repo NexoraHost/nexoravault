@@ -171,6 +171,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(mirror::run(state.clone()));
     tokio::spawn(mailimport::run(state.clone()));
+    update::ensure_token(&state);
     tokio::spawn(update::run(state.clone()));
 
     let listen: SocketAddr = state.cfg.listen.parse().with_context(|| format!("NV_LISTEN ungültig: {}", state.cfg.listen))?;
