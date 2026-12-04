@@ -78,6 +78,11 @@ export interface Space {
   /** Ablage-Ordner mit sprechenden Dateinamen */
   mirror: boolean
   mirror_template: string
+  /** Was in diesem Bereich automatisch zugeordnet wird (sonst nur manuell) */
+  auto_tags: boolean
+  auto_correspondents: boolean
+  auto_types: boolean
+  auto_paths: boolean
 }
 
 export type MatchAlgo = 'none' | 'any' | 'all' | 'literal' | 'regex' | 'fuzzy' | 'auto'
@@ -125,6 +130,10 @@ export interface DocRow {
   storage_path_id: string | null
   storage_path: string | null
   notes: string
+  /** Erkannte Zeichen */
+  chars: number
+  /** Fertig, aber mit Hinweis (z. B. kein Text erkannt) */
+  has_note: boolean
 }
 
 export interface DocDetail {
@@ -263,6 +272,26 @@ export interface Status {
   key_backup_needed?: boolean
   /** E-Mail-Versand eingerichtet (Dokumente senden, Erinnerungen) */
   mail?: boolean
+  /** Zeitzone des Servers, z. B. „Europe/Berlin“ */
+  timezone?: string
+  /** false = Server hat keine Zeitzone gesetzt (läuft auf UTC) */
+  timezone_set?: boolean
+}
+
+export interface Stats {
+  total: number
+  size: number
+  chars: number
+  no_text: number
+  pending: number
+  failed: number
+  with_sender: number
+  with_type: number
+  this_month: number
+  kinds: { kind: string; count: number; size: number }[]
+  senders: { name: string; count: number }[]
+  types: { name: string; count: number }[]
+  months: { month: string; count: number }[]
 }
 
 export interface Extracted {
@@ -270,6 +299,8 @@ export interface Extracted {
   amount_cents?: number
   amount_label?: string
   due_date?: string
+  /** Art der Frist */
+  due_kind?: 'payment' | 'debit' | 'objection' | 'reply'
   iban?: string
   invoice_number?: string
   customer_number?: string
@@ -302,13 +333,20 @@ export interface Features {
   letter_pdf: boolean
   mail_import: boolean
   update_check: boolean
+  auto_detect: boolean
   power: 'auto' | 'eco' | 'normal'
-  ocr_night: boolean
+  /** always | window | idle | window_or_idle */
+  ocr_schedule: 'always' | 'window' | 'idle' | 'window_or_idle'
+  ocr_from: number
+  ocr_to: number
+  ocr_idle_percent: number
+  ocr_max_wait_hours: number
 }
 
 export interface FeatureInfo {
   features: Features
   machine: { memory_mb: number; cpus: number; power: 'eco' | 'normal'; workers: number }
+  ocr: { busy_percent: number; allowed_now: boolean; waiting: number }
 }
 
 let featureCache: Promise<FeatureInfo> | null = null

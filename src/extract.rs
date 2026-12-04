@@ -3,7 +3,6 @@
 //! Kündigungsfrist und Verlängerung. Läuft in Millisekunden, auch auf dem kleinsten NAS.
 
 use crate::process::find_date;
-use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -20,6 +19,9 @@ pub struct Extracted {
     pub amount_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
+    /// payment | debit | objection | reply
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub due_kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub iban: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -111,8 +113,10 @@ fn find_amount(text: &str) -> Option<(i64, String)> {
     static AMT: OnceLock<Regex> = OnceLock::new();
     static CUR: OnceLock<Regex> = OnceLock::new();
     // Je weiter vorne, desto eindeutiger
-    const LABELS: [(&str, &str); 14] = [
+    const LABELS: [(&str, &str); 16] = [
         ("zu zahlen", "Zu zahlen"),
+        ("nachzahlung", "Nachzahlung"),
+        ("offener betrag", "Offener Betrag"),
         ("zahlbetrag", "Zahlbetrag"),
         ("rechnungsbetrag", "Rechnungsbetrag"),
         ("gesamtbetrag", "Gesamtbetrag"),
@@ -127,7 +131,7 @@ fn find_amount(text: &str) -> Option<(i64, String)> {
         ("gesamt", "Gesamt"),
         ("summe", "Summe"),
     ];
-    let key = re(&KEY, r"(?i)zu zahlen(?:der betrag)?|zahlbetrag|rechnungsbetrag|gesamtbetrag|endbetrag|rechnungssumme|gesamtsumme|bruttobetrag|summe brutto|abschlag(?:sbetrag)?|monatsbeitrag|beitrag|total|gesamt|summe");
+    let key = re(&KEY, r"(?i)zu zahlen(?:der betrag)?|nachzahlung(?:sbetrag)?|offener betrag|zahlbetrag|rechnungsbetrag|gesamtbetrag|endbetrag|rechnungssumme|gesamtsumme|bruttobetrag|summe brutto|abschlag(?:sbetrag)?|monatsbeitrag|beitrag|total|gesamt|summe");
     let amt = re(&AMT, AMOUNT);
     let mut best: Option<(usize, usize, i64, &str)> = None; // (Rang, Position, Betrag, Name)
     for m in key.find_iter(text) {
@@ -151,23 +155,6 @@ fn find_amount(text: &str) -> Option<(i64, String)> {
     // Sonst: größter Betrag mit Währungszeichen
     let cur = re(&CUR, r"(?:€|EUR)\s?(\d{1,3}(?:[.\u{a0} ]\d{3})*[.,]\d{2})|(\d{1,3}(?:[.\u{a0} ]\d{3})*[.,]\d{2})\s?(?:€|EUR|Euro)\b");
     cur.captures_iter(text).filter_map(|c| parse_amount(c.get(1).or(c.get(2))?.as_str())).max().map(|c| (c, String::new()))
-}
-
-fn find_due(text: &str, doc_date: Option<&str>) -> Option<String> {
-    static DUE: OnceLock<Regex> = OnceLock::new();
-    static DAYS: OnceLock<Regex> = OnceLock::new();
-    let due = re(&DUE, r"(?i)zahlbar\s+(?:bis|zum)|f[äa]llig(?:keit)?(?:\s+(?:am|zum|bis))?|zahlungsziel|sp[äa]testens\s+(?:am|bis)|bis\s+(?:sp[äa]testens\s+)?zum|abbuchung\s+(?:am|erfolgt am)|einzug\s+am|wird\s+am");
-    for m in due.find_iter(text) {
-        let rest = &text[m.end()..];
-        let end = rest.char_indices().nth(40).map_or(rest.len(), |(i, _)| i);
-        if let Some(d) = find_date(&rest[..end]) {
-            return Some(d);
-        }
-    }
-    let days = re(&DAYS, r"(?i)(?:zahlbar|zahlung)\s+innerhalb\s+(?:von\s+)?(\d{1,3})\s+tage");
-    let base = doc_date.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())?;
-    let n: i64 = days.captures(text)?[1].parse().ok()?;
-    Some((base + chrono::Duration::days(n)).format("%Y-%m-%d").to_string())
 }
 
 fn iban_valid(iban: &str) -> bool {
@@ -226,7 +213,10 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
         e.amount_cents = Some(cents);
         e.amount_label = label;
     }
-    e.due_date = find_due(text, doc_date);
+    if let Some(d) = crate::dates::due(text, doc_date) {
+        e.due_date = Some(d.date);
+        e.due_kind = d.kind.to_string();
+    }
     e.iban = find_iban(text);
 
     static INV: OnceLock<Regex> = OnceLock::new();

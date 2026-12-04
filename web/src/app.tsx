@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
-import { ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake } from 'lucide-react'
+import { ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2 } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
@@ -13,6 +13,7 @@ import Deadlines from './pages/Deadlines'
 import Settings from './pages/Settings'
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
+import { setTimeZone } from './format'
 
 interface Ctx {
   me: Me
@@ -356,7 +357,7 @@ function SpaceList() {
       <div className="mb-1 flex items-center justify-between px-3 text-[11px] font-semibold uppercase tracking-wide text-muted">
         Bereiche
         <NavLink to="/settings?tab=spaces" className="normal-case tracking-normal hover:text-fg" title="Bereiche verwalten und teilen">
-          verwalten
+          verwalten & teilen
         </NavLink>
       </div>
       {spaces.length > 1 && (
@@ -366,12 +367,23 @@ function SpaceList() {
         </button>
       )}
       {spaces.map((s) => (
-        <button key={s.id} onClick={() => pick(s.id)} className={item(space === s.id || spaces.length === 1)} title={s.role === 'viewer' ? 'Nur ansehen' : undefined}>
-          <FolderLock className="size-4 shrink-0" />
-          <span className="flex-1 truncate">{s.name}</span>
-          {s.members > 1 && <span className="text-[10px] text-muted" title={`${s.members} Personen`}>geteilt</span>}
-          <span className="text-xs tabular-nums text-muted">{s.documents}</span>
-        </button>
+        <div key={s.id} className="group relative">
+          <button onClick={() => pick(s.id)} className={item(space === s.id || spaces.length === 1)} title={s.role === 'viewer' ? 'Nur ansehen' : undefined}>
+            <FolderLock className="size-4 shrink-0" />
+            <span className="flex-1 truncate">{s.name}</span>
+            {s.members > 1 && <span className="text-[10px] text-muted group-hover:invisible" title={`${s.members} Personen`}>geteilt</span>}
+            <span className={cx('text-xs tabular-nums text-muted', s.role === 'owner' && 'group-hover:invisible')}>{s.documents}</span>
+          </button>
+          {s.role === 'owner' && (
+            <NavLink
+              to={`/settings?tab=spaces&space=${s.id}`}
+              className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted hover:bg-surface hover:text-fg group-hover:flex"
+              title={`„${s.name}“ mit anderen teilen`}
+            >
+              <Share2 className="size-3.5" /> Freigeben
+            </NavLink>
+          )}
+        </div>
       ))}
     </div>
   )
@@ -522,6 +534,7 @@ function Gate() {
     invalidateMeta()
     setMe(null)
   }
+  if (status) setTimeZone(status.timezone, status.timezone_set)
   if (!status || me === undefined) return <Loading />
   if (!me)
     return (

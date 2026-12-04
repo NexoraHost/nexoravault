@@ -25,13 +25,13 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates ocrmypdf tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng poppler-utils \
+ && apt-get install -y --no-install-recommends ca-certificates ocrmypdf tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng poppler-utils tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home /data nexoravault \
  && install -d -o nexoravault -g nexoravault -m 0700 /data /key
 COPY --from=build /src/target/release/nexoravault /usr/local/bin/nexoravault
 USER nexoravault
-ENV NV_DOCKER=1 NV_LISTEN=0.0.0.0:8090 NV_DATA_DIR=/data NV_KEY_FILE=/key/key NV_TRUST_PROXY=false
+ENV TZ=Europe/Berlin NV_DOCKER=1 NV_LISTEN=0.0.0.0:8090 NV_DATA_DIR=/data NV_KEY_FILE=/key/key NV_TRUST_PROXY=false
 VOLUME ["/data", "/key"]
 EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=5s CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8090 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3"]

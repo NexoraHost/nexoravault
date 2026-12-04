@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { ChevronDown, Crown, Eye, Loader2, Pencil, RotateCcw, RotateCw, Trash2, Undo2, Users, X } from 'lucide-react'
 import { api, FIELD_TYPES, type CustomField, type FieldType, type FieldValue } from '../api'
-import { fmtDate } from '../format'
+import { fmtDateTime } from '../format'
 import { Badge, Button, cx, Field, Input, Modal, Select, Textarea, useToast } from '../ui'
 import { openPdf } from './PdfView'
 
@@ -518,7 +518,7 @@ export function HistoryTab({ docId }: { docId: string }) {
               {r.detail && r.action !== 'document.upload' && <span className="font-normal text-muted"> · {r.detail}</span>}
             </div>
             <div className="text-xs text-muted">
-              {r.user ?? 'System'} · {fmtDate(r.at)} {r.at.slice(11, 16)}
+              {r.user ?? 'System'} · {fmtDateTime(r.at)}
             </div>
           </li>
         ))}

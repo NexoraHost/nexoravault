@@ -153,6 +153,7 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off` |
 | `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
 | `NV_WATCHTOWER_URL`, `NV_WATCHTOWER_TOKEN` | – | Docker: Update-Knopf über Watchtower (siehe docker-compose.yml) |
+| `TZ` | Docker: `Europe/Berlin` | Zeitzone für Uhrzeiten, Fristen und den Nachtmodus (nativ gilt die des Systems) |
 | `NV_MAIL_CA_FILE` | – | Zusätzliche CA (PEM) für eigene Mailserver mit selbst signiertem Zertifikat |
 
 E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail-Versand*, Postfächer für den Import unter *Einstellungen → E-Mail-Import*. Bei Gmail, GMX, iCloud & Co. brauchst du dafür ein **App-Passwort**.

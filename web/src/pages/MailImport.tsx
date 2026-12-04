@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Inbox, Mail, Pencil, Play, Plus, Plug, Trash2 } from 'lucide-react'
 import { api, type MailAccount, type MailImport, type MailRule } from '../api'
 import { useApp, useMeta } from '../app'
-import { relDays } from '../format'
+import { fmtDateTime, fmtTime, relDays } from '../format'
 import { TagPicker } from '../components/Pickers'
 import { Badge, Button, Card, CardHeader, confirmAction, cx, Empty, Field, Input, Loading, Modal, Select, useToast } from '../ui'
 
@@ -143,7 +143,7 @@ export default function MailImportTab() {
               </p>
             ) : a.last_check ? (
               <p className="flex items-center gap-2 text-muted">
-                <CheckCircle2 className="size-4 text-ok" /> Zuletzt abgerufen {relDays(a.last_check) === 'heute' ? `heute ${new Date(a.last_check).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}` : relDays(a.last_check)}
+                <CheckCircle2 className="size-4 text-ok" /> Zuletzt abgerufen {relDays(a.last_check) === 'heute' ? `heute ${fmtTime(a.last_check)}` : relDays(a.last_check)}
               </p>
             ) : (
               <p className="text-muted">{a.rules.length ? 'Wird in Kürze zum ersten Mal abgerufen.' : 'Lege eine Regel an, damit etwas abgeholt wird.'}</p>
@@ -186,7 +186,7 @@ export default function MailImportTab() {
                 </div>
                 <div className="shrink-0 text-right text-xs text-muted">
                   {r.status === 'done' && r.documents > 0 && <div className="text-fg">{r.documents === 1 ? '1 Dokument' : `${r.documents} Dokumente`}</div>}
-                  {new Date(r.processed_at).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                  {fmtDateTime(r.processed_at)}
                 </div>
               </div>
             ))}

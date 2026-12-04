@@ -1,101 +1,370 @@
-import { useEffect, useState } from 'react'
-import { useSearchParams } from 'react-router'
-import { Calculator, Cpu, Lightbulb, Moon, CalendarPlus, Check, Download, FolderOpen, Inbox, Printer, Sheet, Wand2, Copy, Database, FolderLock, KeyRound, LogOut, Mail, Plus, ShieldCheck, Trash2, UserPlus, Users } from 'lucide-react'
-import { api, FIELD_TYPES, loadFeatures, type CustomField, type FeatureInfo, type Features, type MatchAlgo, type MetaItem, type Space } from '../api'
-import { NewFieldModal, useFields } from '../components/DocTools'
-import MailImportTab from './MailImport'
-import UpdateCard from '../components/UpdateCard'
-import { useFeatures } from '../features'
-import { invalidateMeta, useApp, useMeta } from '../app'
-import { fmtAgo, fmtDate } from '../format'
-import { Badge, Button, Card, CardHeader, confirmAction, cx, Field, Input, Modal, PageHeader, Select, TagChip, Textarea, useToast } from '../ui'
+import { useEffect, useState } from "react";
+import { Link, useSearchParams } from "react-router";
+import {
+  Info,
+  Share2,
+  Tags,
+  UserRound,
+  Calculator,
+  Cpu,
+  Lightbulb,
+  Moon,
+  CalendarPlus,
+  Check,
+  Download,
+  FolderOpen,
+  Inbox,
+  Printer,
+  Sheet,
+  Wand2,
+  Copy,
+  Database,
+  FolderLock,
+  KeyRound,
+  LogOut,
+  Mail,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  Users,
+} from "lucide-react";
+import {
+  api,
+  FIELD_TYPES,
+  loadFeatures,
+  type CustomField,
+  type FeatureInfo,
+  type Features,
+  type MatchAlgo,
+  type MetaItem,
+  type Space,
+} from "../api";
+import { NewFieldModal, useFields } from "../components/DocTools";
+import MailImportTab from "./MailImport";
+import UpdateCard from "../components/UpdateCard";
+import { useFeatures } from "../features";
+import { invalidateMeta, useApp, useMeta } from "../app";
+import { currentTimeZone, fmtAgo, fmtDate, fmtDateTime } from "../format";
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  confirmAction,
+  cx,
+  Field,
+  Input,
+  Modal,
+  PageHeader,
+  Select,
+  TagChip,
+  Textarea,
+  useToast,
+} from "../ui";
 
-const TABS = [
-  { id: 'account', label: 'Mein Konto' },
-  { id: 'spaces', label: 'Bereiche & Teilen' },
-  { id: 'mailimport', label: 'E-Mail-Import' },
-  { id: 'import', label: 'Import & Export' },
-  { id: 'features', label: 'Funktionen', admin: true },
-  { id: 'security', label: 'Sicherheit', admin: true },
-  { id: 'users', label: 'Nutzer', admin: true },
-  { id: 'mail', label: 'E-Mail-Versand', admin: true },
-  { id: 'about', label: 'Über' },
-]
+type TabId =
+  | "account"
+  | "mailimport"
+  | "spaces"
+  | "assign"
+  | "fields"
+  | "import"
+  | "features"
+  | "power"
+  | "users"
+  | "security"
+  | "mail"
+  | "about";
+
+/** Einstellungen, nach Themen sortiert. Alte Links (?tab=…) funktionieren weiter. */
+const GROUPS: { title: string; admin?: boolean; tabs: { id: TabId; label: string; icon: React.ReactNode; admin?: boolean }[] }[] = [
+  {
+    title: "Persönlich",
+    tabs: [
+      { id: "account", label: "Mein Konto", icon: <UserRound className="size-4" /> },
+      { id: "mailimport", label: "E-Mail-Import", icon: <Inbox className="size-4" /> },
+    ],
+  },
+  {
+    title: "Bereiche (Ordner)",
+    tabs: [
+      { id: "spaces", label: "Bereiche & Freigaben", icon: <Share2 className="size-4" /> },
+      { id: "assign", label: "Zuordnung", icon: <Tags className="size-4" /> },
+      { id: "fields", label: "Felder & Ablage", icon: <FolderOpen className="size-4" /> },
+    ],
+  },
+  {
+    title: "Daten",
+    tabs: [{ id: "import", label: "Import & Export", icon: <Database className="size-4" /> }],
+  },
+  {
+    title: "Verwaltung",
+    admin: true,
+    tabs: [
+      { id: "features", label: "Funktionen", icon: <Lightbulb className="size-4" /> },
+      { id: "power", label: "Texterkennung", icon: <Cpu className="size-4" /> },
+      { id: "users", label: "Nutzer", icon: <Users className="size-4" /> },
+      { id: "security", label: "Sicherheit", icon: <ShieldCheck className="size-4" /> },
+      { id: "mail", label: "E-Mail-Versand", icon: <Mail className="size-4" /> },
+    ],
+  },
+  {
+    title: "System",
+    tabs: [{ id: "about", label: "Über & Update", icon: <Info className="size-4" /> }],
+  },
+];
 
 export default function Settings() {
-  const { me } = useApp()
-  const [params, setParams] = useSearchParams()
-  const tab = params.get('tab') ?? 'account'
+  const { me } = useApp();
+  const [params, setParams] = useSearchParams();
+  const groups = GROUPS.filter((g) => !g.admin || me.is_admin).map((g) => ({ ...g, tabs: g.tabs.filter((t) => !t.admin || me.is_admin) }));
+  const all = groups.flatMap((g) => g.tabs);
+  const wanted = (params.get("tab") ?? "account") as TabId;
+  const tab = all.some((t) => t.id === wanted) ? wanted : "account";
+  const current = all.find((t) => t.id === tab)!;
+  const go = (id: string) => setParams({ tab: id }, { replace: true });
   return (
     <>
       <PageHeader title="Einstellungen" />
-      <div className="-mx-4 mb-6 flex gap-1 overflow-x-auto border-b border-line px-4 md:mx-0 md:px-0">
-        {TABS.filter((t) => !t.admin || me.is_admin).map((t) => (
-          <button
-            key={t.id}
-            onClick={() => setParams({ tab: t.id }, { replace: true })}
-            className={cx('-mb-px whitespace-nowrap border-b-2 px-3 py-2.5 text-sm font-medium', tab === t.id ? 'border-accent text-fg' : 'border-transparent text-muted hover:text-fg')}
-          >
-            {t.label}
-          </button>
-        ))}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[230px_minmax(0,1fr)]">
+        {/* Handy/Tablet: Auswahlliste statt endloser Reiterleiste */}
+        <div className="lg:hidden">
+          <Select value={tab} onChange={(e) => go(e.target.value)} aria-label="Bereich der Einstellungen">
+            {groups.map((g) => (
+              <optgroup key={g.title} label={g.title}>
+                {g.tabs.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </Select>
+        </div>
+        <nav className="hidden lg:block">
+          <div className="sticky top-24 space-y-5">
+            {groups.map((g) => (
+              <div key={g.title}>
+                <p className="mb-1.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-muted">{g.title}</p>
+                {g.tabs.map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => go(t.id)}
+                    className={cx(
+                      "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm",
+                      tab === t.id ? "bg-surface-2 font-medium text-fg" : "text-muted hover:bg-surface-2/50 hover:text-fg",
+                    )}
+                  >
+                    {t.icon}
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </nav>
+        <div className="min-w-0">
+          <h2 className="mb-4 hidden text-lg font-semibold lg:block">{current.label}</h2>
+          {tab === "account" && <Account />}
+          {tab === "mailimport" && <MailImportTab />}
+          {tab === "spaces" && <Spaces />}
+          {tab === "assign" && <AssignTab />}
+          {tab === "fields" && <SpaceFieldsTab />}
+          {tab === "import" && (
+            <div className="space-y-6">
+              <Export />
+              <TaxExport />
+              <Import />
+            </div>
+          )}
+          {tab === "features" && me.is_admin && <FeaturesTab part="smart" />}
+          {tab === "power" && me.is_admin && <FeaturesTab part="power" />}
+          {tab === "security" && me.is_admin && <Security />}
+          {tab === "users" && me.is_admin && <UsersTab />}
+          {tab === "mail" && me.is_admin && <MailTab />}
+          {tab === "about" && <About />}
+        </div>
       </div>
-      {tab === 'account' && <Account />}
-      {tab === 'spaces' && <Spaces />}
-      {tab === 'mailimport' && <MailImportTab />}
-      {tab === 'import' && (
-        <div className="space-y-6">
-          <Export />
-          <TaxExport />
-          <Import />
+    </>
+  );
+}
+
+// ---------------------------------------------------------------- Bereich wählen
+
+/** Für Seiten, die sich auf einen Bereich beziehen (Zuordnung, Felder): gemerkte Auswahl */
+function useSpacePick(): [Space | undefined, React.ReactNode] {
+  const { spaces, space: active } = useApp();
+  const [params, setParams] = useSearchParams();
+  const id = params.get("space") ?? active ?? spaces[0]?.id;
+  const current = spaces.find((s) => s.id === id) ?? spaces[0];
+  const picker =
+    spaces.length > 1 ? (
+      <Field label="Bereich">
+        <Select
+          value={current?.id ?? ""}
+          onChange={(e) => {
+            const next = new URLSearchParams(params);
+            next.set("space", e.target.value);
+            setParams(next, { replace: true });
+          }}
+          className="sm:w-80!"
+        >
+          {spaces.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </Select>
+      </Field>
+    ) : null;
+  return [current, picker];
+}
+
+// ---------------------------------------------------------------- Zuordnung
+
+const AUTO_KINDS: { key: "tags" | "correspondents" | "types" | "paths"; field: keyof Space; label: string; hint: string }[] = [
+  { key: "tags", field: "auto_tags", label: "Schlagwörter", hint: "nach Regeln und Gelerntem vergeben" },
+  { key: "correspondents", field: "auto_correspondents", label: "Absender", hint: "aus Briefkopf, Firmenname und Gelerntem – neue werden angelegt" },
+  { key: "types", field: "auto_types", label: "Dokumentarten", hint: "Rechnung, Mahnung, Vertrag, Bescheid … – neue werden angelegt" },
+  { key: "paths", field: "auto_paths", label: "Speicherpfade (Ablage-Ordner)", hint: "Dokumente nach Regeln in Ordner einsortieren" },
+];
+
+function AssignTab() {
+  const [space, picker] = useSpacePick();
+  const { reloadSpaces } = useApp();
+  const toast = useToast();
+  const { meta, reload } = useMeta(space?.id ?? null);
+  if (!space) return null;
+  const canEdit = space.role !== "viewer";
+  const setAuto = async (key: (typeof AUTO_KINDS)[number]["key"], on: boolean) => {
+    const body = {
+      tags: space.auto_tags,
+      correspondents: space.auto_correspondents,
+      types: space.auto_types,
+      paths: space.auto_paths,
+      [key]: on,
+    };
+    try {
+      await api(`/spaces/${space.id}/auto`, { method: "PUT", body });
+      await reloadSpaces();
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+  return (
+    <div className="space-y-6">
+      {picker}
+      <Card>
+        <CardHeader title="Automatisch oder von Hand" subtitle="Was NexoraVault bei neuen Dokumenten in diesem Bereich selbst zuordnen darf. Von Hand ändern geht immer." />
+        <ul className="divide-y divide-line">
+          {AUTO_KINDS.map((k) => {
+            const on = space[k.field] as boolean;
+            return (
+              <li key={k.key} className="flex flex-col gap-2 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">{k.label}</p>
+                  <p className="mt-0.5 text-xs text-muted">{on ? `Automatisch – ${k.hint}` : "Nur manuell – NexoraVault ordnet nichts selbst zu"}</p>
+                </div>
+                <div className="flex shrink-0 self-start rounded-lg border border-line p-0.5 text-xs font-medium sm:self-auto">
+                  {[
+                    [true, "Automatisch"],
+                    [false, "Nur manuell"],
+                  ].map(([v, l]) => (
+                    <button
+                      key={String(v)}
+                      disabled={!canEdit}
+                      onClick={() => on !== v && setAuto(k.key, v as boolean)}
+                      className={cx("rounded-md px-2.5 py-1.5 disabled:opacity-60", on === v ? "bg-accent text-white" : "text-muted hover:text-fg")}
+                    >
+                      {l as string}
+                    </button>
+                  ))}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        <p className="border-t border-line px-5 py-3 text-xs text-muted">
+          Steht eine Art auf „automatisch“, lässt sich bei jedem einzelnen Eintrag (unten) noch festlegen, wie er erkannt wird – oder dass er nie automatisch vergeben wird („Zuordnung: keine“).
+        </p>
+      </Card>
+      {meta && (
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+          <MetaList title="Schlagwörter" spaceId={space.id} kind="tags" items={meta.tags} onChange={reload} canEdit={canEdit} />
+          <MetaList title="Absender" spaceId={space.id} kind="correspondents" items={meta.correspondents} onChange={reload} canEdit={canEdit} />
+          <MetaList title="Dokumentarten" spaceId={space.id} kind="types" items={meta.types} onChange={reload} canEdit={canEdit} />
+          <MetaList title="Speicherpfade" spaceId={space.id} kind="paths" items={meta.paths} onChange={reload} canEdit={canEdit} />
         </div>
       )}
-      {tab === 'features' && me.is_admin && <FeaturesTab />}
-      {tab === 'security' && me.is_admin && <Security />}
-      {tab === 'users' && me.is_admin && <UsersTab />}
-      {tab === 'mail' && me.is_admin && <MailTab />}
-      {tab === 'about' && <About />}
-    </>
-  )
+    </div>
+  );
+}
+
+function SpaceFieldsTab() {
+  const [space, picker] = useSpacePick();
+  if (!space) return null;
+  return (
+    <div className="space-y-6">
+      {picker}
+      <FieldsCard space={space} />
+      <MirrorCard space={space} />
+    </div>
+  );
 }
 
 function Account() {
-  const { me, reloadMe } = useApp()
-  const toast = useToast()
-  const [form, setForm] = useState({ display_name: me.display_name, email: me.email, full_name: me.full_name, address: me.address, notify_email: me.notify_email })
-  const [pw, setPw] = useState({ current: '', new: '' })
-  const [calUrl, setCalUrl] = useState('')
-  const [calHint, setCalHint] = useState('')
+  const { me, reloadMe } = useApp();
+  const toast = useToast();
+  const [form, setForm] = useState({
+    display_name: me.display_name,
+    email: me.email,
+    full_name: me.full_name,
+    address: me.address,
+    notify_email: me.notify_email,
+  });
+  const [pw, setPw] = useState({ current: "", new: "" });
+  const [calUrl, setCalUrl] = useState("");
+  const [calHint, setCalHint] = useState("");
   const save = async () => {
     try {
-      await api('/me', { method: 'PUT', body: form })
-      await reloadMe()
-      toast.ok('Gespeichert')
+      await api("/me", { method: "PUT", body: form });
+      await reloadMe();
+      toast.ok("Gespeichert");
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   const changePw = async (e: React.FormEvent) => {
-    e.preventDefault()
+    e.preventDefault();
     try {
-      await api('/me/password', { method: 'PUT', body: pw })
-      setPw({ current: '', new: '' })
-      toast.ok('Passwort geändert')
+      await api("/me/password", { method: "PUT", body: pw });
+      setPw({ current: "", new: "" });
+      toast.ok("Passwort geändert");
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     }
-  }
+  };
   const newCal = async () => {
-    if (me.has_calendar && !confirmAction('Neuen Link erzeugen? Der bisherige Link hört dann auf zu funktionieren.')) return
+    if (
+      me.has_calendar &&
+      !confirmAction(
+        "Neuen Link erzeugen? Der bisherige Link hört dann auf zu funktionieren.",
+      )
+    )
+      return;
     try {
-      const r = await api<{ url: string; reachable: boolean; hint: string }>('/me/calendar', { method: 'POST' })
-      setCalUrl(r.url)
-      setCalHint(r.reachable ? '' : r.hint)
-      reloadMe()
+      const r = await api<{ url: string; reachable: boolean; hint: string }>(
+        "/me/calendar",
+        { method: "POST" },
+      );
+      setCalUrl(r.url);
+      setCalHint(r.reachable ? "" : r.hint);
+      reloadMe();
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       <Card>
@@ -103,20 +372,48 @@ function Account() {
         <div className="space-y-4 px-5 py-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Anzeigename">
-              <Input value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} />
+              <Input
+                value={form.display_name}
+                onChange={(e) =>
+                  setForm({ ...form, display_name: e.target.value })
+                }
+              />
             </Field>
             <Field label="E-Mail" hint="Für Erinnerungen">
-              <Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+              <Input
+                type="email"
+                value={form.email}
+                onChange={(e) => setForm({ ...form, email: e.target.value })}
+              />
             </Field>
           </div>
-          <Field label="Vollständiger Name" hint="Absender in Kündigungsschreiben">
-            <Input value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} placeholder="Max Mustermann" />
+          <Field
+            label="Vollständiger Name"
+            hint="Absender in Kündigungsschreiben"
+          >
+            <Input
+              value={form.full_name}
+              onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+              placeholder="Max Mustermann"
+            />
           </Field>
           <Field label="Anschrift">
-            <Textarea rows={2} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} placeholder={'Musterstraße 1\n12345 Musterstadt'} />
+            <Textarea
+              rows={2}
+              value={form.address}
+              onChange={(e) => setForm({ ...form, address: e.target.value })}
+              placeholder={"Musterstraße 1\n12345 Musterstadt"}
+            />
           </Field>
           <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={form.notify_email} onChange={(e) => setForm({ ...form, notify_email: e.target.checked })} className="size-4 accent-[var(--color-accent)]" />
+            <input
+              type="checkbox"
+              checked={form.notify_email}
+              onChange={(e) =>
+                setForm({ ...form, notify_email: e.target.checked })
+              }
+              className="size-4 accent-[var(--color-accent)]"
+            />
             Per E-Mail an Fristen erinnern
           </label>
           <Button onClick={save}>Speichern</Button>
@@ -124,62 +421,123 @@ function Account() {
       </Card>
       <div className="space-y-6">
         <Card>
-          <CardHeader title="Kalender verbinden" subtitle="Alle Fristen und Kündigungstermine automatisch im Google-, Apple-, Outlook- oder Handy-Kalender." />
+          <CardHeader
+            title="Kalender verbinden"
+            subtitle="Alle Fristen und Kündigungstermine automatisch im Google-, Apple-, Outlook- oder Handy-Kalender."
+          />
           <div className="space-y-3 px-5 py-4 text-sm">
             {calUrl ? (
               <>
-                <p className="text-muted">Füge diesen Link in deinem Kalender als „Kalender abonnieren“ bzw. „Aus dem Internet“ hinzu. Er wird nur jetzt angezeigt – behandle ihn wie ein Passwort.</p>
+                <p className="text-muted">
+                  Füge diesen Link in deinem Kalender als „Kalender abonnieren“
+                  bzw. „Aus dem Internet“ hinzu. Er wird nur jetzt angezeigt –
+                  behandle ihn wie ein Passwort.
+                </p>
                 <div className="flex gap-2">
-                  <Input readOnly value={calUrl} onFocus={(e) => e.target.select()} className="font-mono text-xs" />
-                  <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText(calUrl).then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
+                  <Input
+                    readOnly
+                    value={calUrl}
+                    onFocus={(e) => e.target.select()}
+                    className="font-mono text-xs"
+                  />
+                  <Button
+                    variant="secondary"
+                    icon={<Copy className="size-4" />}
+                    onClick={() =>
+                      navigator.clipboard
+                        .writeText(calUrl)
+                        .then(() => toast.ok("Kopiert"))
+                    }
+                    aria-label="Kopieren"
+                  />
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <a
-                    href={`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(calUrl.replace(/^https?:/, 'webcal:'))}`}
+                    href={`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(calUrl.replace(/^https?:/, "webcal:"))}`}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-white hover:bg-accent/90"
                   >
-                    <CalendarPlus className="size-4" /> Mit Google Kalender verbinden
+                    <CalendarPlus className="size-4" /> Mit Google Kalender
+                    verbinden
                   </a>
-                  <a href={calUrl.replace(/^https?:/, 'webcal:')} className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium hover:border-muted/40">
+                  <a
+                    href={calUrl.replace(/^https?:/, "webcal:")}
+                    className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium hover:border-muted/40"
+                  >
                     iPhone, Mac, Outlook
                   </a>
                 </div>
-                {calHint && <p className="rounded-lg bg-warn/10 px-3 py-2 text-xs text-warn">{calHint}</p>}
+                {calHint && (
+                  <p className="rounded-lg bg-warn/10 px-3 py-2 text-xs text-warn">
+                    {calHint}
+                  </p>
+                )}
                 <p className="text-xs text-muted">
-                  Google übernimmt neue Fristen nach einigen Stunden (Google bestimmt, wie oft es nachschaut) und zeigt bei abonnierten Kalendern keine eigenen Erinnerungen an – dafür sorgen die E-Mail-Erinnerungen von NexoraVault. Auf dem Handy: einmal am Computer verbinden, dann erscheint der Kalender automatisch auch in der Google-Kalender-App.
+                  Google übernimmt neue Fristen nach einigen Stunden (Google
+                  bestimmt, wie oft es nachschaut) und zeigt bei abonnierten
+                  Kalendern keine eigenen Erinnerungen an – dafür sorgen die
+                  E-Mail-Erinnerungen von NexoraVault. Auf dem Handy: einmal am
+                  Computer verbinden, dann erscheint der Kalender automatisch
+                  auch in der Google-Kalender-App.
                 </p>
               </>
             ) : me.calendar ? (
               <>
-                <div className={cx('flex items-start gap-3 rounded-lg border px-3.5 py-3', me.calendar.last_fetch ? 'border-ok/30 bg-ok/10' : 'border-warn/30 bg-warn/10')}>
-                  <span className={cx('mt-1.5 size-2.5 shrink-0 rounded-full', me.calendar.last_fetch ? 'bg-ok' : 'bg-warn')} />
+                <div
+                  className={cx(
+                    "flex items-start gap-3 rounded-lg border px-3.5 py-3",
+                    me.calendar.last_fetch
+                      ? "border-ok/30 bg-ok/10"
+                      : "border-warn/30 bg-warn/10",
+                  )}
+                >
+                  <span
+                    className={cx(
+                      "mt-1.5 size-2.5 shrink-0 rounded-full",
+                      me.calendar.last_fetch ? "bg-ok" : "bg-warn",
+                    )}
+                  />
                   <div className="min-w-0">
-                    <div className="font-medium">{me.calendar.last_fetch ? `Verbunden mit ${me.calendar.client || 'einer Kalender-App'}` : 'Link erzeugt – noch nicht abgerufen'}</div>
+                    <div className="font-medium">
+                      {me.calendar.last_fetch
+                        ? `Verbunden mit ${me.calendar.client || "einer Kalender-App"}`
+                        : "Link erzeugt – noch nicht abgerufen"}
+                    </div>
                     <div className="text-xs text-muted">
                       {me.calendar.last_fetch
                         ? `Zuletzt abgerufen ${fmtAgo(me.calendar.last_fetch)} · eingerichtet am ${fmtDate(me.calendar.created_at)}`
-                        : 'Noch keine Kalender-App hat den Link geholt. Wurde er nicht eingetragen? Dann einfach einen neuen erzeugen.'}
+                        : "Noch keine Kalender-App hat den Link geholt. Wurde er nicht eingetragen? Dann einfach einen neuen erzeugen."}
                     </div>
                   </div>
                 </div>
-                <p className="text-xs text-muted">Der Link wird aus Sicherheitsgründen nur einmal angezeigt. Für ein weiteres Gerät: neuen Link erzeugen und überall neu eintragen – der alte hört dann auf zu funktionieren.</p>
+                <p className="text-xs text-muted">
+                  Der Link wird aus Sicherheitsgründen nur einmal angezeigt. Für
+                  ein weiteres Gerät: neuen Link erzeugen und überall neu
+                  eintragen – der alte hört dann auf zu funktionieren.
+                </p>
               </>
             ) : (
-              <p className="text-muted">Erzeuge einen persönlichen Link – danach mit einem Klick zu Google Kalender hinzufügen.</p>
+              <p className="text-muted">
+                Erzeuge einen persönlichen Link – danach mit einem Klick zu
+                Google Kalender hinzufügen.
+              </p>
             )}
             <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" icon={<CalendarPlus className="size-4" />} onClick={newCal}>
-                {me.has_calendar ? 'Neuen Link erzeugen' : 'Link erzeugen'}
+              <Button
+                variant="secondary"
+                icon={<CalendarPlus className="size-4" />}
+                onClick={newCal}
+              >
+                {me.has_calendar ? "Neuen Link erzeugen" : "Link erzeugen"}
               </Button>
               {me.has_calendar && (
                 <Button
                   variant="ghost"
                   onClick={async () => {
-                    await api('/me/calendar', { method: 'DELETE' })
-                    setCalUrl('')
-                    reloadMe()
+                    await api("/me/calendar", { method: "DELETE" });
+                    setCalUrl("");
+                    reloadMe();
                   }}
                 >
                   Abschalten
@@ -192,21 +550,45 @@ function Account() {
           <CardHeader title="Passwort & Sitzungen" />
           <form onSubmit={changePw} className="space-y-3 px-5 py-4">
             <Field label="Aktuelles Passwort">
-              <Input type="password" value={pw.current} onChange={(e) => setPw({ ...pw, current: e.target.value })} autoComplete="current-password" required />
+              <Input
+                type="password"
+                value={pw.current}
+                onChange={(e) => setPw({ ...pw, current: e.target.value })}
+                autoComplete="current-password"
+                required
+              />
             </Field>
             <Field label="Neues Passwort" hint="Mindestens 10 Zeichen">
-              <Input type="password" value={pw.new} onChange={(e) => setPw({ ...pw, new: e.target.value })} autoComplete="new-password" required minLength={10} />
+              <Input
+                type="password"
+                value={pw.new}
+                onChange={(e) => setPw({ ...pw, new: e.target.value })}
+                autoComplete="new-password"
+                required
+                minLength={10}
+              />
             </Field>
             <div className="flex flex-wrap gap-2">
-              <Button type="submit" variant="secondary" icon={<KeyRound className="size-4" />}>
+              <Button
+                type="submit"
+                variant="secondary"
+                icon={<KeyRound className="size-4" />}
+              >
                 Passwort ändern
               </Button>
               <Button
                 variant="ghost"
                 icon={<LogOut className="size-4" />}
                 onClick={async () => {
-                  const r = await api<{ ended: number }>('/auth/logout-others', { method: 'POST' })
-                  toast.ok(r.ended ? `${r.ended} andere Sitzung(en) abgemeldet` : 'Keine anderen Sitzungen')
+                  const r = await api<{ ended: number }>(
+                    "/auth/logout-others",
+                    { method: "POST" },
+                  );
+                  toast.ok(
+                    r.ended
+                      ? `${r.ended} andere Sitzung(en) abgemeldet`
+                      : "Keine anderen Sitzungen",
+                  );
                 }}
               >
                 Überall sonst abmelden
@@ -216,111 +598,171 @@ function Account() {
         </Card>
       </div>
     </div>
-  )
+  );
 }
 
 interface Member {
-  user_id: string
-  username: string
-  display_name: string
-  role: 'owner' | 'editor' | 'viewer'
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: "owner" | "editor" | "viewer";
 }
 
-const ROLES = { owner: 'Besitzer', editor: 'Bearbeiten', viewer: 'Nur ansehen' }
+const ROLES = {
+  owner: "Besitzer",
+  editor: "Bearbeiten",
+  viewer: "Nur ansehen",
+};
 
 function Spaces() {
-  const { spaces, reloadSpaces } = useApp()
-  const toast = useToast()
-  const [selected, setSelected] = useState<string | null>(null)
-  const current = spaces.find((s) => s.id === selected) ?? spaces[0]
+  const { spaces, reloadSpaces } = useApp();
+  const toast = useToast();
+  const [params] = useSearchParams();
+  const [selected, setSelected] = useState<string | null>(params.get("space"));
+  const current = spaces.find((s) => s.id === selected) ?? spaces[0];
   const create = async () => {
-    const name = window.prompt('Name des neuen Bereichs (z. B. „Familie“, „Firma“, „Haus“)')?.trim()
-    if (!name) return
+    const name = window
+      .prompt("Name des neuen Bereichs (z. B. „Familie“, „Firma“, „Haus“)")
+      ?.trim();
+    if (!name) return;
     try {
-      const { id } = await api<{ id: string }>('/spaces', { body: { name } })
-      await reloadSpaces()
-      setSelected(id)
+      const { id } = await api<{ id: string }>("/spaces", { body: { name } });
+      await reloadSpaces();
+      setSelected(id);
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-[260px_minmax(0,1fr)]">
       <div>
         <Card className="overflow-hidden">
           {spaces.map((s) => (
-            <button key={s.id} onClick={() => setSelected(s.id)} className={cx('flex w-full items-center justify-between gap-2 border-b border-line px-4 py-3 text-left text-sm last:border-0', current?.id === s.id ? 'bg-surface-2' : 'hover:bg-surface-2/50')}>
+            <button
+              key={s.id}
+              onClick={() => setSelected(s.id)}
+              className={cx(
+                "flex w-full items-center justify-between gap-2 border-b border-line px-4 py-3 text-left text-sm last:border-0",
+                current?.id === s.id ? "bg-surface-2" : "hover:bg-surface-2/50",
+              )}
+            >
               <span className="flex min-w-0 items-center gap-2">
                 <FolderLock className="size-4 shrink-0 text-muted" />
                 <span className="truncate font-medium">{s.name}</span>
               </span>
-              <span className="text-xs text-muted">{s.members > 1 ? `${s.members} Personen` : 'nur du'}</span>
+              <span className="text-xs text-muted">
+                {s.members > 1 ? `${s.members} Personen` : "nur du"}
+              </span>
             </button>
           ))}
         </Card>
-        <Button variant="secondary" icon={<Plus className="size-4" />} onClick={create} className="mt-3 w-full">
+        <Button
+          variant="secondary"
+          icon={<Plus className="size-4" />}
+          onClick={create}
+          className="mt-3 w-full"
+        >
           Neuer Bereich
         </Button>
-        <p className="mt-3 text-xs text-muted">Bereiche trennen Dokumente und Verträge – z. B. privat, gemeinsam mit der Familie oder für die Firma. Jeder sieht nur die Bereiche, in die er eingeladen wurde.</p>
+        <p className="mt-3 text-xs text-muted">
+          Bereiche trennen Dokumente und Verträge – z. B. privat, gemeinsam mit
+          der Familie oder für die Firma. Jeder sieht nur die Bereiche, in die
+          er eingeladen wurde.
+        </p>
       </div>
       {current && <SpaceDetail key={current.id} space={current} />}
     </div>
-  )
+  );
 }
 
 function SpaceDetail({ space }: { space: Space }) {
-  const { me, reloadSpaces } = useApp()
-  const toast = useToast()
-  const [members, setMembers] = useState<Member[]>([])
-  const [directory, setDirectory] = useState<{ id: string; username: string; display_name: string }[]>([])
-  const [audit, setAudit] = useState<{ at: string; username: string | null; action: string; title: string | null }[] | null>(null)
-  const { meta, reload } = useMeta(space.id)
-  const owner = space.role === 'owner'
+  const { me, reloadSpaces } = useApp();
+  const toast = useToast();
+  const [members, setMembers] = useState<Member[]>([]);
+  const [directory, setDirectory] = useState<
+    { id: string; username: string; display_name: string }[]
+  >([]);
+  const [audit, setAudit] = useState<
+    | {
+        at: string;
+        username: string | null;
+        action: string;
+        title: string | null;
+      }[]
+    | null
+  >(null);
+  const [addUser, setAddUser] = useState("");
+  const [addRole, setAddRole] = useState("editor");
+  const owner = space.role === "owner";
 
-  const load = () => api<Member[]>(`/spaces/${space.id}/members`).then(setMembers).catch(toast.error)
+  const load = () =>
+    api<Member[]>(`/spaces/${space.id}/members`)
+      .then(setMembers)
+      .catch(toast.error);
   useEffect(() => {
-    load()
-    if (owner) api<typeof directory>('/users/directory').then(setDirectory).catch(() => {})
-  }, [space.id]) // eslint-disable-line react-hooks/exhaustive-deps
+    load();
+    if (owner)
+      api<typeof directory>("/users/directory")
+        .then(setDirectory)
+        .catch(() => {});
+  }, [space.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const setRole = async (user: string, role: string) => {
     try {
-      await api(`/spaces/${space.id}/members/${user}`, { method: 'PUT', body: { role } })
-      load()
-      reloadSpaces()
+      await api(`/spaces/${space.id}/members/${user}`, {
+        method: "PUT",
+        body: { role },
+      });
+      load();
+      reloadSpaces();
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   const removeMember = async (m: Member) => {
-    const self = m.user_id === me.id
-    if (!confirmAction(self ? `„${space.name}“ verlassen? Du siehst die Dokumente darin dann nicht mehr.` : `${m.display_name || m.username} aus „${space.name}“ entfernen?`)) return
+    const self = m.user_id === me.id;
+    if (
+      !confirmAction(
+        self
+          ? `„${space.name}“ verlassen? Du siehst die Dokumente darin dann nicht mehr.`
+          : `${m.display_name || m.username} aus „${space.name}“ entfernen?`,
+      )
+    )
+      return;
     try {
-      await api(`/spaces/${space.id}/members/${m.user_id}`, { method: 'DELETE' })
-      if (self) await reloadSpaces()
-      else load()
+      await api(`/spaces/${space.id}/members/${m.user_id}`, {
+        method: "DELETE",
+      });
+      if (self) await reloadSpaces();
+      else load();
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   const rename = async () => {
-    const name = window.prompt('Neuer Name', space.name)?.trim()
-    if (!name) return
-    await api(`/spaces/${space.id}`, { method: 'PUT', body: { name } }).catch(toast.error)
-    reloadSpaces()
-  }
+    const name = window.prompt("Neuer Name", space.name)?.trim();
+    if (!name) return;
+    await api(`/spaces/${space.id}`, { method: "PUT", body: { name } }).catch(
+      toast.error,
+    );
+    reloadSpaces();
+  };
   const remove = async () => {
-    const typed = window.prompt(`Bereich „${space.name}“ mit ALLEN ${space.documents} Dokumenten, Verträgen und Fristen endgültig löschen? Zum Bestätigen den Namen eintippen:`)
-    if (typed !== space.name) return
+    const typed = window.prompt(
+      `Bereich „${space.name}“ mit ALLEN ${space.documents} Dokumenten, Verträgen und Fristen endgültig löschen? Zum Bestätigen den Namen eintippen:`,
+    );
+    if (typed !== space.name) return;
     try {
-      await api(`/spaces/${space.id}`, { method: 'DELETE' })
-      invalidateMeta(space.id)
-      reloadSpaces()
+      await api(`/spaces/${space.id}`, { method: "DELETE" });
+      invalidateMeta(space.id);
+      reloadSpaces();
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
-  const candidates = directory.filter((u) => !members.some((m) => m.user_id === u.id))
+  };
+  const candidates = directory.filter(
+    (u) => !members.some((m) => m.user_id === u.id),
+  );
 
   return (
     <div className="space-y-6">
@@ -334,10 +776,21 @@ function SpaceDetail({ space }: { space: Space }) {
                 <Button variant="ghost" onClick={rename}>
                   Umbenennen
                 </Button>
-                <Button variant="ghost" onClick={() => api<typeof audit>(`/spaces/${space.id}/audit`).then(setAudit).catch(toast.error)}>
+                <Button
+                  variant="ghost"
+                  onClick={() =>
+                    api<typeof audit>(`/spaces/${space.id}/audit`)
+                      .then(setAudit)
+                      .catch(toast.error)
+                  }
+                >
                   Protokoll
                 </Button>
-                <Button variant="danger" icon={<Trash2 className="size-4" />} onClick={remove}>
+                <Button
+                  variant="danger"
+                  icon={<Trash2 className="size-4" />}
+                  onClick={remove}
+                >
                   Löschen
                 </Button>
               </>
@@ -346,16 +799,28 @@ function SpaceDetail({ space }: { space: Space }) {
         />
         <div className="divide-y divide-line">
           {members.map((m) => (
-            <div key={m.user_id} className="flex flex-wrap items-center gap-3 px-5 py-3">
-              <div className="grid size-8 place-items-center rounded-full bg-surface-2 text-sm font-semibold">{(m.display_name || m.username).slice(0, 1).toUpperCase()}</div>
+            <div
+              key={m.user_id}
+              className="flex flex-wrap items-center gap-3 px-5 py-3"
+            >
+              <div className="grid size-8 place-items-center rounded-full bg-surface-2 text-sm font-semibold">
+                {(m.display_name || m.username).slice(0, 1).toUpperCase()}
+              </div>
               <div className="min-w-0 flex-1">
                 <div className="truncate text-sm font-medium">
-                  {m.display_name || m.username} {m.user_id === me.id && <span className="text-muted">(du)</span>}
+                  {m.display_name || m.username}{" "}
+                  {m.user_id === me.id && (
+                    <span className="text-muted">(du)</span>
+                  )}
                 </div>
                 <div className="text-xs text-muted">@{m.username}</div>
               </div>
               {owner ? (
-                <Select value={m.role} onChange={(e) => setRole(m.user_id, e.target.value)} className="w-auto!">
+                <Select
+                  value={m.role}
+                  onChange={(e) => setRole(m.user_id, e.target.value)}
+                  className="w-auto!"
+                >
                   {Object.entries(ROLES).map(([k, v]) => (
                     <option key={k} value={k}>
                       {v}
@@ -366,7 +831,11 @@ function SpaceDetail({ space }: { space: Space }) {
                 <Badge>{ROLES[m.role]}</Badge>
               )}
               {(owner || m.user_id === me.id) && (
-                <button onClick={() => removeMember(m)} className="p-1.5 text-muted hover:text-bad" aria-label="Entfernen">
+                <button
+                  onClick={() => removeMember(m)}
+                  className="p-1.5 text-muted hover:text-bad"
+                  aria-label="Entfernen"
+                >
                   <Trash2 className="size-4" />
                 </button>
               )}
@@ -374,132 +843,246 @@ function SpaceDetail({ space }: { space: Space }) {
           ))}
         </div>
         {owner && (
-          <div className="border-t border-line px-5 py-3">
+          <div className="border-t border-line px-5 py-4">
+            <p className="mb-2 flex items-center gap-2 text-sm font-medium">
+              <Share2 className="size-4 text-accent" /> Bereich freigeben
+            </p>
             {candidates.length ? (
-              <Select defaultValue="" onChange={(e) => e.target.value && setRole(e.target.value, 'editor')} className="sm:w-80!">
-                <option value="">+ Person hinzufügen …</option>
-                {candidates.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.display_name || u.username} (@{u.username})
-                  </option>
-                ))}
-              </Select>
+              <div className="flex flex-wrap gap-2">
+                <Select value={addUser} onChange={(e) => setAddUser(e.target.value)} className="min-w-0 flex-1 sm:w-64! sm:flex-none">
+                  <option value="">Person wählen …</option>
+                  {candidates.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.display_name || u.username} (@{u.username})
+                    </option>
+                  ))}
+                </Select>
+                <Select value={addRole} onChange={(e) => setAddRole(e.target.value)} className="w-auto!">
+                  <option value="viewer">darf ansehen</option>
+                  <option value="editor">darf bearbeiten</option>
+                  <option value="owner">Mitbesitzer</option>
+                </Select>
+                <Button
+                  icon={<UserPlus className="size-4" />}
+                  disabled={!addUser}
+                  onClick={async () => {
+                    await setRole(addUser, addRole);
+                    setAddUser("");
+                  }}
+                >
+                  Freigeben
+                </Button>
+              </div>
             ) : (
-              <p className="text-sm text-muted">{me.is_admin ? 'Lege unter „Nutzer“ weitere Konten an, um diesen Bereich zu teilen.' : 'Bitte den Administrator, Konten für weitere Personen anzulegen.'}</p>
+              <p className="text-sm text-muted">
+                {me.is_admin
+                  ? "Lege unter „Nutzer“ weitere Konten an, um diesen Bereich freizugeben."
+                  : "Bitte den Administrator, Konten für weitere Personen anzulegen."}
+              </p>
             )}
+            <p className="mt-2 text-xs text-muted">
+              Ansehen: nur lesen und herunterladen. Bearbeiten: auch hochladen, ändern, löschen. Mitbesitzer: zusätzlich freigeben, umbenennen, löschen. Andere Bereiche bleiben für diese Person unsichtbar.
+            </p>
           </div>
         )}
       </Card>
-      {meta && (
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-          <MetaList title="Schlagwörter" spaceId={space.id} kind="tags" items={meta.tags} onChange={reload} canEdit={space.role !== 'viewer'} />
-          <MetaList title="Absender" spaceId={space.id} kind="correspondents" items={meta.correspondents} onChange={reload} canEdit={space.role !== 'viewer'} />
-          <MetaList title="Dokumentarten" spaceId={space.id} kind="types" items={meta.types} onChange={reload} canEdit={space.role !== 'viewer'} />
-          <MetaList title="Speicherpfade" spaceId={space.id} kind="paths" items={meta.paths} onChange={reload} canEdit={space.role !== 'viewer'} />
+      <Card>
+        <CardHeader title="Mehr zu diesem Bereich" />
+        <div className="flex flex-wrap gap-2 px-5 py-4">
+          <Link to={`/settings?tab=assign&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
+            <Tags className="size-4 text-muted" /> Schlagwörter, Absender, Arten & Speicherpfade
+          </Link>
+          <Link to={`/settings?tab=fields&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
+            <FolderOpen className="size-4 text-muted" /> Eigene Felder & Ablage-Ordner
+          </Link>
         </div>
-      )}
-      <FieldsCard space={space} />
-      <MirrorCard space={space} />
-      <Modal open={!!audit} onClose={() => setAudit(null)} title={`Protokoll: ${space.name}`} wide>
-        <p className="mb-3 text-sm text-muted">Wer hat wann Dokumente angesehen, heruntergeladen, geändert oder gelöscht (letzte 500 Einträge, 2 Jahre aufbewahrt).</p>
+      </Card>
+      <Modal
+        open={!!audit}
+        onClose={() => setAudit(null)}
+        title={`Protokoll: ${space.name}`}
+        wide
+      >
+        <p className="mb-3 text-sm text-muted">
+          Wer hat wann Dokumente angesehen, heruntergeladen, geändert oder
+          gelöscht (letzte 500 Einträge, 2 Jahre aufbewahrt).
+        </p>
         <table className="w-full text-sm">
           <tbody className="divide-y divide-line">
             {audit?.map((a, i) => (
               <tr key={i}>
                 <td className="py-1.5 pr-3 text-muted tabular-nums">
-                  {fmtDate(a.at)} {a.at.slice(11, 16)}
+                  {fmtDateTime(a.at)}
                 </td>
-                <td className="py-1.5 pr-3">{a.username ?? '–'}</td>
+                <td className="py-1.5 pr-3">{a.username ?? "–"}</td>
                 <td className="py-1.5 pr-3">{ACTIONS[a.action] ?? a.action}</td>
-                <td className="py-1.5 text-muted">{a.title ?? ''}</td>
+                <td className="py-1.5 text-muted">{a.title ?? ""}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </Modal>
     </div>
-  )
+  );
 }
 
 const ACTIONS: Record<string, string> = {
-  'document.view': 'angesehen',
-  'document.download': 'heruntergeladen',
-  'document.upload': 'hochgeladen',
-  'document.update': 'geändert',
-  'document.delete': 'gelöscht',
-  'contract.create': 'Vertrag angelegt',
-  'contract.update': 'Vertrag geändert',
-  'contract.delete': 'Vertrag gelöscht',
-  'member.set': 'Mitglied/Rolle gesetzt',
-  'member.remove': 'Mitglied entfernt',
-  'import.paperless': 'Paperless-Import gestartet',
-}
+  "document.view": "angesehen",
+  "document.download": "heruntergeladen",
+  "document.upload": "hochgeladen",
+  "document.update": "geändert",
+  "document.delete": "gelöscht",
+  "contract.create": "Vertrag angelegt",
+  "contract.update": "Vertrag geändert",
+  "contract.delete": "Vertrag gelöscht",
+  "member.set": "Mitglied/Rolle gesetzt",
+  "member.remove": "Mitglied entfernt",
+  "import.paperless": "Paperless-Import gestartet",
+};
 
 const ALGOS: { id: MatchAlgo; label: string; hint: string }[] = [
-  { id: 'auto', label: 'Automatisch (lernt)', hint: 'Lernt aus deinen Dokumenten, die schon so zugeordnet sind. Ohne Suchtext.' },
-  { id: 'any', label: 'Eines der Wörter', hint: 'Mindestens eines der Wörter kommt vor. „Mehrere Wörter“ in Anführungszeichen bleiben zusammen.' },
-  { id: 'all', label: 'Alle Wörter', hint: 'Alle Wörter kommen vor, egal in welcher Reihenfolge.' },
-  { id: 'literal', label: 'Exakt', hint: 'Genau dieser Text kommt als ganze Wörter vor.' },
-  { id: 'regex', label: 'Regulärer Ausdruck', hint: 'Für Fortgeschrittene, z. B. Kundennr\\.?\\s*12345' },
-  { id: 'fuzzy', label: 'Ungefähr', hint: 'Wie „Exakt“, toleriert aber Tipp- und Texterkennungsfehler.' },
-  { id: 'none', label: 'Nie automatisch', hint: 'Wird nur von Hand zugeordnet.' },
-]
-const COLORS = ['#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#84cc16', '#f59e0b', '#f97316', '#ef4444', '#ec4899', '#64748b']
+  {
+    id: "auto",
+    label: "Automatisch (lernt)",
+    hint: "Lernt aus deinen Dokumenten, die schon so zugeordnet sind. Ohne Suchtext.",
+  },
+  {
+    id: "any",
+    label: "Eines der Wörter",
+    hint: "Mindestens eines der Wörter kommt vor. „Mehrere Wörter“ in Anführungszeichen bleiben zusammen.",
+  },
+  {
+    id: "all",
+    label: "Alle Wörter",
+    hint: "Alle Wörter kommen vor, egal in welcher Reihenfolge.",
+  },
+  {
+    id: "literal",
+    label: "Exakt",
+    hint: "Genau dieser Text kommt als ganze Wörter vor.",
+  },
+  {
+    id: "regex",
+    label: "Regulärer Ausdruck",
+    hint: "Für Fortgeschrittene, z. B. Kundennr\\.?\\s*12345",
+  },
+  {
+    id: "fuzzy",
+    label: "Ungefähr",
+    hint: "Wie „Exakt“, toleriert aber Tipp- und Texterkennungsfehler.",
+  },
+  {
+    id: "none",
+    label: "Nie automatisch",
+    hint: "Wird nur von Hand zugeordnet.",
+  },
+];
+const COLORS = [
+  "#8b5cf6",
+  "#3b82f6",
+  "#06b6d4",
+  "#10b981",
+  "#84cc16",
+  "#f59e0b",
+  "#f97316",
+  "#ef4444",
+  "#ec4899",
+  "#64748b",
+];
 
 function algoLabel(i: MetaItem) {
-  if (i.path !== null && (i.match_algo === 'none' || i.match_algo === 'auto')) return `${i.path} · nur von Hand`
-  if (i.path !== null) return `${i.path} · ${ALGOS.find((a) => a.id === i.match_algo)?.label}: ${i.match_text || '–'}`
-  if (i.match_algo === 'auto' || i.match_algo === 'none') return ALGOS.find((a) => a.id === i.match_algo)!.label
-  return `${ALGOS.find((a) => a.id === i.match_algo)?.label}: ${i.match_text || '–'}`
+  if (i.path !== null && (i.match_algo === "none" || i.match_algo === "auto"))
+    return `${i.path} · nur von Hand`;
+  if (i.path !== null)
+    return `${i.path} · ${ALGOS.find((a) => a.id === i.match_algo)?.label}: ${i.match_text || "–"}`;
+  if (i.match_algo === "auto" || i.match_algo === "none")
+    return ALGOS.find((a) => a.id === i.match_algo)!.label;
+  return `${ALGOS.find((a) => a.id === i.match_algo)?.label}: ${i.match_text || "–"}`;
 }
 
 /** Bearbeiten eines Eintrags inkl. Zuordnungsregel (wie in Paperless). */
-function MetaEditor({ spaceId, kind, item, onClose, onSaved }: { spaceId: string; kind: string; item: MetaItem | 'new'; onClose: () => void; onSaved: () => void }) {
-  const toast = useToast()
-  const init = item === 'new' ? null : item
-  const [name, setName] = useState(init?.name ?? '')
-  const [color, setColor] = useState(init?.color ?? COLORS[Math.floor(Math.random() * COLORS.length)])
-  const isPath = kind === 'paths'
-  const [algo, setAlgo] = useState<MatchAlgo>(init?.match_algo ?? (isPath ? 'none' : 'auto'))
-  const [path, setPath] = useState(init?.path ?? '{correspondent}/{created_year}/{title}')
-  const [text, setText] = useState(init?.match_text ?? '')
-  const [insensitive, setInsensitive] = useState(init?.match_insensitive ?? true)
-  const [inbox, setInbox] = useState(init?.is_inbox ?? false)
-  const [sample, setSample] = useState('')
-  const [result, setResult] = useState<boolean | null>(null)
-  const [busy, setBusy] = useState(false)
-  const needsText = algo !== 'auto' && algo !== 'none'
-  const rule = { match_algo: algo, match_text: needsText ? text : '', match_insensitive: insensitive, is_inbox: inbox }
+function MetaEditor({
+  spaceId,
+  kind,
+  item,
+  onClose,
+  onSaved,
+}: {
+  spaceId: string;
+  kind: string;
+  item: MetaItem | "new";
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const toast = useToast();
+  const init = item === "new" ? null : item;
+  const [name, setName] = useState(init?.name ?? "");
+  const [color, setColor] = useState(
+    init?.color ?? COLORS[Math.floor(Math.random() * COLORS.length)],
+  );
+  const isPath = kind === "paths";
+  const [algo, setAlgo] = useState<MatchAlgo>(
+    init?.match_algo ?? (isPath ? "none" : "auto"),
+  );
+  const [path, setPath] = useState(
+    init?.path ?? "{correspondent}/{created_year}/{title}",
+  );
+  const [text, setText] = useState(init?.match_text ?? "");
+  const [insensitive, setInsensitive] = useState(
+    init?.match_insensitive ?? true,
+  );
+  const [inbox, setInbox] = useState(init?.is_inbox ?? false);
+  const [sample, setSample] = useState("");
+  const [result, setResult] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const needsText = algo !== "auto" && algo !== "none";
+  const rule = {
+    match_algo: algo,
+    match_text: needsText ? text : "",
+    match_insensitive: insensitive,
+    is_inbox: inbox,
+  };
 
   const save = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
+    e.preventDefault();
+    setBusy(true);
     try {
-      const body = { name: name.trim(), color: kind === 'tags' ? color : null, ...(isPath ? { path: path.trim() } : {}), ...rule }
-      if (init) await api(`/spaces/${spaceId}/${kind}/${init.id}`, { method: 'PUT', body })
-      else await api(`/spaces/${spaceId}/${kind}`, { body })
-      onSaved()
-      onClose()
+      const body = {
+        name: name.trim(),
+        color: kind === "tags" ? color : null,
+        ...(isPath ? { path: path.trim() } : {}),
+        ...rule,
+      };
+      if (init)
+        await api(`/spaces/${spaceId}/${kind}/${init.id}`, {
+          method: "PUT",
+          body,
+        });
+      else await api(`/spaces/${spaceId}/${kind}`, { body });
+      onSaved();
+      onClose();
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     } finally {
-      setBusy(false)
+      setBusy(false);
     }
-  }
+  };
   const test = async () => {
     try {
-      const r = await api<{ match: boolean }>(`/spaces/${spaceId}/match-test`, { body: { ...rule, text: sample } })
-      setResult(r.match)
+      const r = await api<{ match: boolean }>(`/spaces/${spaceId}/match-test`, {
+        body: { ...rule, text: sample },
+      });
+      setResult(r.match);
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     }
-  }
+  };
 
   return (
     <Modal
       open
       onClose={onClose}
-      title={init ? `„${init.name}“ bearbeiten` : 'Neuer Eintrag'}
+      title={init ? `„${init.name}“ bearbeiten` : "Neuer Eintrag"}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -513,21 +1096,46 @@ function MetaEditor({ spaceId, kind, item, onClose, onSaved }: { spaceId: string
     >
       <form id="meta-edit" onSubmit={save} className="space-y-4">
         <Field label="Name">
-          <Input value={name} onChange={(e) => setName(e.target.value)} required maxLength={60} autoFocus />
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            required
+            maxLength={60}
+            autoFocus
+          />
         </Field>
-        {kind === 'tags' && (
+        {kind === "tags" && (
           <Field label="Farbe">
             <div className="flex flex-wrap gap-2">
               {COLORS.map((c) => (
-                <button key={c} type="button" onClick={() => setColor(c)} aria-label={c} className={cx('size-7 rounded-full ring-offset-2 ring-offset-surface', color === c && 'ring-2 ring-fg')} style={{ background: c }} />
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setColor(c)}
+                  aria-label={c}
+                  className={cx(
+                    "size-7 rounded-full ring-offset-2 ring-offset-surface",
+                    color === c && "ring-2 ring-fg",
+                  )}
+                  style={{ background: c }}
+                />
               ))}
             </div>
           </Field>
         )}
         {isPath && <PathTemplate value={path} onChange={setPath} />}
-        <Field label="Automatisch zuordnen" hint={ALGOS.find((a) => a.id === algo)?.hint}>
-          <Select value={algo} onChange={(e) => { setAlgo(e.target.value as MatchAlgo); setResult(null) }}>
-            {ALGOS.filter((a) => !isPath || a.id !== 'auto').map((a) => (
+        <Field
+          label="Automatisch zuordnen"
+          hint={ALGOS.find((a) => a.id === algo)?.hint}
+        >
+          <Select
+            value={algo}
+            onChange={(e) => {
+              setAlgo(e.target.value as MatchAlgo);
+              setResult(null);
+            }}
+          >
+            {ALGOS.filter((a) => !isPath || a.id !== "auto").map((a) => (
               <option key={a.id} value={a.id}>
                 {a.label}
               </option>
@@ -537,146 +1145,281 @@ function MetaEditor({ spaceId, kind, item, onClose, onSaved }: { spaceId: string
         {needsText && (
           <>
             <Field label="Suchtext">
-              <Input value={text} onChange={(e) => { setText(e.target.value); setResult(null) }} required maxLength={1000} placeholder={algo === 'regex' ? 'z. B. Vertragsnr\\.?\\s*\\d+' : 'z. B. Stadtwerke München'} />
+              <Input
+                value={text}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  setResult(null);
+                }}
+                required
+                maxLength={1000}
+                placeholder={
+                  algo === "regex"
+                    ? "z. B. Vertragsnr\\.?\\s*\\d+"
+                    : "z. B. Stadtwerke München"
+                }
+              />
             </Field>
             <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={insensitive} onChange={(e) => setInsensitive(e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={insensitive}
+                onChange={(e) => setInsensitive(e.target.checked)}
+              />
               Groß-/Kleinschreibung egal
             </label>
             <div className="rounded-lg border border-line p-3">
-              <p className="mb-2 text-xs text-muted">Ausprobieren: Text aus einem Dokument einfügen</p>
-              <Textarea rows={3} value={sample} onChange={(e) => { setSample(e.target.value); setResult(null) }} />
+              <p className="mb-2 text-xs text-muted">
+                Ausprobieren: Text aus einem Dokument einfügen
+              </p>
+              <Textarea
+                rows={3}
+                value={sample}
+                onChange={(e) => {
+                  setSample(e.target.value);
+                  setResult(null);
+                }}
+              />
               <div className="mt-2 flex items-center gap-3">
-                <Button type="button" variant="secondary" onClick={test} disabled={!sample.trim() || !text.trim()}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={test}
+                  disabled={!sample.trim() || !text.trim()}
+                >
                   Testen
                 </Button>
-                {result !== null && <Badge tone={result ? 'ok' : 'bad'}>{result ? 'Passt – würde zugeordnet' : 'Passt nicht'}</Badge>}
+                {result !== null && (
+                  <Badge tone={result ? "ok" : "bad"}>
+                    {result ? "Passt – würde zugeordnet" : "Passt nicht"}
+                  </Badge>
+                )}
               </div>
             </div>
           </>
         )}
-        {kind === 'tags' && (
+        {kind === "tags" && (
           <label className="flex items-start gap-2 text-sm">
-            <input type="checkbox" checked={inbox} onChange={(e) => setInbox(e.target.checked)} className="mt-1" />
+            <input
+              type="checkbox"
+              checked={inbox}
+              onChange={(e) => setInbox(e.target.checked)}
+              className="mt-1"
+            />
             <span>
               Posteingang-Schlagwort
-              <span className="block text-xs text-muted">Jedes neue Dokument bekommt es, bis du es geprüft und das Schlagwort entfernt hast.</span>
+              <span className="block text-xs text-muted">
+                Jedes neue Dokument bekommt es, bis du es geprüft und das
+                Schlagwort entfernt hast.
+              </span>
             </span>
           </label>
         )}
       </form>
     </Modal>
-  )
+  );
 }
 
-function MetaList({ title, spaceId, kind, items, onChange, canEdit }: { title: string; spaceId: string; kind: string; items: MetaItem[]; onChange: () => void; canEdit: boolean }) {
-  const toast = useToast()
-  const [editing, setEditing] = useState<MetaItem | 'new' | null>(null)
+function MetaList({
+  title,
+  spaceId,
+  kind,
+  items,
+  onChange,
+  canEdit,
+}: {
+  title: string;
+  spaceId: string;
+  kind: string;
+  items: MetaItem[];
+  onChange: () => void;
+  canEdit: boolean;
+}) {
+  const toast = useToast();
+  const [editing, setEditing] = useState<MetaItem | "new" | null>(null);
   const remove = async (i: MetaItem) => {
-    if (!confirmAction(`„${i.name}“ löschen? Die ${i.documents} Dokumente bleiben erhalten.`)) return
-    await api(`/spaces/${spaceId}/${kind}/${i.id}`, { method: 'DELETE' }).catch(toast.error)
-    onChange()
-  }
+    if (
+      !confirmAction(
+        `„${i.name}“ löschen? Die ${i.documents} Dokumente bleiben erhalten.`,
+      )
+    )
+      return;
+    await api(`/spaces/${spaceId}/${kind}/${i.id}`, { method: "DELETE" }).catch(
+      toast.error,
+    );
+    onChange();
+  };
   return (
     <Card>
       <CardHeader
         title={title}
         actions={
           canEdit && (
-            <Button variant="ghost" icon={<Plus className="size-4" />} onClick={() => setEditing('new')} aria-label="Hinzufügen" title="Hinzufügen" className="px-2" />
+            <Button
+              variant="ghost"
+              icon={<Plus className="size-4" />}
+              onClick={() => setEditing("new")}
+              aria-label="Hinzufügen"
+              title="Hinzufügen"
+              className="px-2"
+            />
           )
         }
       />
       <div className="max-h-80 divide-y divide-line overflow-y-auto">
-        {items.length === 0 && <p className="px-5 py-4 text-sm text-muted">Noch keine</p>}
+        {items.length === 0 && (
+          <p className="px-5 py-4 text-sm text-muted">Noch keine</p>
+        )}
         {items.map((i) => (
-          <div key={i.id} className="group flex items-center gap-2 px-5 py-2 text-sm">
-            <button onClick={() => canEdit && setEditing(i)} className="min-w-0 flex-1 text-left" title={canEdit ? 'Bearbeiten' : undefined}>
+          <div
+            key={i.id}
+            className="group flex items-center gap-2 px-5 py-2 text-sm"
+          >
+            <button
+              onClick={() => canEdit && setEditing(i)}
+              className="min-w-0 flex-1 text-left"
+              title={canEdit ? "Bearbeiten" : undefined}
+            >
               <span className="flex items-center gap-1.5">
-                {kind === 'tags' ? <TagChip name={i.name} color={i.color} /> : <span className="truncate">{i.name}</span>}
-                {i.is_inbox && <Inbox className="size-3.5 shrink-0 text-accent" aria-label="Posteingang" />}
+                {kind === "tags" ? (
+                  <TagChip name={i.name} color={i.color} />
+                ) : (
+                  <span className="truncate">{i.name}</span>
+                )}
+                {i.is_inbox && (
+                  <Inbox
+                    className="size-3.5 shrink-0 text-accent"
+                    aria-label="Posteingang"
+                  />
+                )}
               </span>
               <span className="mt-0.5 flex items-center gap-1 truncate text-xs text-muted">
                 <Wand2 className="size-3 shrink-0" />
                 <span className="truncate">{algoLabel(i)}</span>
               </span>
             </button>
-            <span className="text-xs text-muted tabular-nums">{i.documents}</span>
+            <span className="text-xs text-muted tabular-nums">
+              {i.documents}
+            </span>
             {canEdit && (
-              <button onClick={() => remove(i)} className="p-1 text-muted opacity-100 hover:text-bad sm:opacity-0 sm:group-hover:opacity-100" aria-label="Löschen">
+              <button
+                onClick={() => remove(i)}
+                className="p-1 text-muted opacity-100 hover:text-bad sm:opacity-0 sm:group-hover:opacity-100"
+                aria-label="Löschen"
+              >
                 <Trash2 className="size-3.5" />
               </button>
             )}
           </div>
         ))}
       </div>
-      {editing && <MetaEditor spaceId={spaceId} kind={kind} item={editing} onClose={() => setEditing(null)} onSaved={onChange} />}
+      {editing && (
+        <MetaEditor
+          spaceId={spaceId}
+          kind={kind}
+          item={editing}
+          onClose={() => setEditing(null)}
+          onSaved={onChange}
+        />
+      )}
     </Card>
-  )
+  );
 }
 
 interface Job {
-  id: string
-  space_id: string
-  status: 'running' | 'done' | 'failed'
-  total: number
-  imported: number
-  summary: string
-  skipped: number
-  failed: number
-  message: string
-  source: string
-  created_at: string
+  id: string;
+  space_id: string;
+  status: "running" | "done" | "failed";
+  total: number;
+  imported: number;
+  summary: string;
+  skipped: number;
+  failed: number;
+  message: string;
+  source: string;
+  created_at: string;
 }
 
 function Import() {
-  const { spaces, bump } = useApp()
-  const toast = useToast()
-  const owned = spaces.filter((s) => s.role === 'owner')
-  const [form, setForm] = useState({ space_id: owned[0]?.id ?? '', url: '', token: '' })
-  const [jobs, setJobs] = useState<Job[]>([])
-  const [busy, setBusy] = useState(false)
-  const load = () => api<Job[]>('/import/jobs').then(setJobs).catch(() => {})
-  const running = jobs.some((j) => j.status === 'running')
+  const { spaces, bump } = useApp();
+  const toast = useToast();
+  const owned = spaces.filter((s) => s.role === "owner");
+  const [form, setForm] = useState({
+    space_id: owned[0]?.id ?? "",
+    url: "",
+    token: "",
+  });
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [busy, setBusy] = useState(false);
+  const load = () =>
+    api<Job[]>("/import/jobs")
+      .then(setJobs)
+      .catch(() => {});
+  const running = jobs.some((j) => j.status === "running");
   useEffect(() => {
-    load()
-  }, [])
+    load();
+  }, []);
   useEffect(() => {
-    if (!running) return
+    if (!running) return;
     const t = setInterval(() => {
-      load()
-      bump()
-    }, 2000)
-    return () => clearInterval(t)
-  }, [running]) // eslint-disable-line react-hooks/exhaustive-deps
+      load();
+      bump();
+    }, 2000);
+    return () => clearInterval(t);
+  }, [running]); // eslint-disable-line react-hooks/exhaustive-deps
   const start = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
+    e.preventDefault();
+    setBusy(true);
     try {
-      const r = await api<{ total: number }>('/import/paperless', { body: form })
-      toast.ok(`Verbunden – ${r.total} Dokumente werden übernommen`)
-      setForm({ ...form, token: '' })
-      invalidateMeta(form.space_id)
-      load()
+      const r = await api<{ total: number }>("/import/paperless", {
+        body: form,
+      });
+      toast.ok(`Verbunden – ${r.total} Dokumente werden übernommen`);
+      setForm({ ...form, token: "" });
+      invalidateMeta(form.space_id);
+      load();
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     } finally {
-      setBusy(false)
+      setBusy(false);
     }
-  }
+  };
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       <Card>
-        <CardHeader title="Umzug aus Paperless-ngx" subtitle="Übernimmt Dokumente, erkannten Text, Schlagwörter, Absender, Dokumentarten und Notizen." />
+        <CardHeader
+          title="Umzug aus Paperless-ngx"
+          subtitle="Übernimmt Dokumente, erkannten Text, Schlagwörter, Absender, Dokumentarten und Notizen."
+        />
         <form onSubmit={start} className="space-y-4 px-5 py-4">
-          <Field label="Adresse deines Paperless" hint="So, wie du Paperless im Browser öffnest">
-            <Input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://paperless.example.com" required />
+          <Field
+            label="Adresse deines Paperless"
+            hint="So, wie du Paperless im Browser öffnest"
+          >
+            <Input
+              value={form.url}
+              onChange={(e) => setForm({ ...form, url: e.target.value })}
+              placeholder="https://paperless.example.com"
+              required
+            />
           </Field>
-          <Field label="API-Token" hint="In Paperless: oben rechts auf deinen Namen → „Mein Profil“ → API-Token. Wird nicht gespeichert.">
-            <Input type="password" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} autoComplete="off" required />
+          <Field
+            label="API-Token"
+            hint="In Paperless: oben rechts auf deinen Namen → „Mein Profil“ → API-Token. Wird nicht gespeichert."
+          >
+            <Input
+              type="password"
+              value={form.token}
+              onChange={(e) => setForm({ ...form, token: e.target.value })}
+              autoComplete="off"
+              required
+            />
           </Field>
           <Field label="In Bereich">
-            <Select value={form.space_id} onChange={(e) => setForm({ ...form, space_id: e.target.value })}>
+            <Select
+              value={form.space_id}
+              onChange={(e) => setForm({ ...form, space_id: e.target.value })}
+            >
               {owned.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -684,132 +1427,206 @@ function Import() {
               ))}
             </Select>
           </Field>
-          <Button type="submit" loading={busy} icon={<Database className="size-4" />} disabled={running}>
+          <Button
+            type="submit"
+            loading={busy}
+            icon={<Database className="size-4" />}
+            disabled={running}
+          >
             Import starten
           </Button>
-          <p className="text-xs text-muted">Du kannst den Import jederzeit wiederholen – bereits übernommene Dokumente werden übersprungen. Paperless selbst wird dabei nicht verändert.</p>
+          <p className="text-xs text-muted">
+            Du kannst den Import jederzeit wiederholen – bereits übernommene
+            Dokumente werden übersprungen. Paperless selbst wird dabei nicht
+            verändert.
+          </p>
         </form>
       </Card>
       <Card>
         <CardHeader title="Bisherige Importe" />
         <div className="divide-y divide-line">
-          {jobs.length === 0 && <p className="px-5 py-4 text-sm text-muted">Noch keine</p>}
+          {jobs.length === 0 && (
+            <p className="px-5 py-4 text-sm text-muted">Noch keine</p>
+          )}
           {jobs.map((j) => {
-            const done = j.imported + j.skipped + j.failed
+            const done = j.imported + j.skipped + j.failed;
             return (
               <div key={j.id} className="space-y-2 px-5 py-3 text-sm">
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate text-muted">{j.source}</span>
-                  <Badge tone={j.status === 'done' ? 'ok' : j.status === 'failed' ? 'bad' : 'accent'}>{j.status === 'done' ? 'fertig' : j.status === 'failed' ? 'abgebrochen' : 'läuft'}</Badge>
+                  <Badge
+                    tone={
+                      j.status === "done"
+                        ? "ok"
+                        : j.status === "failed"
+                          ? "bad"
+                          : "accent"
+                    }
+                  >
+                    {j.status === "done"
+                      ? "fertig"
+                      : j.status === "failed"
+                        ? "abgebrochen"
+                        : "läuft"}
+                  </Badge>
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-surface-2">
-                  <div className="h-full bg-accent transition-all" style={{ width: `${j.total ? (done / j.total) * 100 : 100}%` }} />
+                  <div
+                    className="h-full bg-accent transition-all"
+                    style={{
+                      width: `${j.total ? (done / j.total) * 100 : 100}%`,
+                    }}
+                  />
                 </div>
                 <div className="text-xs text-muted">
-                  {j.imported} übernommen · {j.skipped} übersprungen · {j.failed} Fehler · von {j.total} · {fmtDate(j.created_at)}
+                  {j.imported} übernommen · {j.skipped} übersprungen ·{" "}
+                  {j.failed} Fehler · von {j.total} · {fmtDate(j.created_at)}
                 </div>
-                {j.summary && <div className="text-xs text-muted">{j.summary}</div>}
-                {j.message && <pre className="whitespace-pre-wrap text-xs text-bad">{j.message}</pre>}
+                {j.summary && (
+                  <div className="text-xs text-muted">{j.summary}</div>
+                )}
+                {j.message && (
+                  <pre className="whitespace-pre-wrap text-xs text-bad">
+                    {j.message}
+                  </pre>
+                )}
               </div>
-            )
+            );
           })}
         </div>
       </Card>
     </div>
-  )
+  );
 }
 
 interface UserRow {
-  id: string
-  username: string
-  email: string
-  display_name: string
-  is_admin: boolean
-  disabled: boolean
-  created_at: string
+  id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  disabled: boolean;
+  created_at: string;
 }
 
 function UsersTab() {
-  const { me } = useApp()
-  const toast = useToast()
-  const [users, setUsers] = useState<UserRow[]>([])
-  const [create, setCreate] = useState(false)
-  const [form, setForm] = useState({ username: '', email: '', password: '', is_admin: false })
-  const load = () => api<UserRow[]>('/users').then(setUsers).catch(toast.error)
+  const { me } = useApp();
+  const toast = useToast();
+  const [users, setUsers] = useState<UserRow[]>([]);
+  const [create, setCreate] = useState(false);
+  const [form, setForm] = useState({
+    username: "",
+    email: "",
+    password: "",
+    is_admin: false,
+  });
+  const load = () => api<UserRow[]>("/users").then(setUsers).catch(toast.error);
   useEffect(() => {
-    load()
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  const update = async (u: UserRow, patch: Partial<UserRow> & { password?: string }) => {
+    load();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const update = async (
+    u: UserRow,
+    patch: Partial<UserRow> & { password?: string },
+  ) => {
     try {
-      await api(`/users/${u.id}`, { method: 'PUT', body: { is_admin: u.is_admin, disabled: u.disabled, ...patch } })
-      load()
-      if (patch.password) toast.ok('Passwort gesetzt')
+      await api(`/users/${u.id}`, {
+        method: "PUT",
+        body: { is_admin: u.is_admin, disabled: u.disabled, ...patch },
+      });
+      load();
+      if (patch.password) toast.ok("Passwort gesetzt");
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   const remove = async (u: UserRow) => {
-    if (!confirmAction(`${u.username} löschen? Bereiche, die nur ihm gehören und mit niemandem geteilt sind, werden mit allen Dokumenten gelöscht.`)) return
+    if (
+      !confirmAction(
+        `${u.username} löschen? Bereiche, die nur ihm gehören und mit niemandem geteilt sind, werden mit allen Dokumenten gelöscht.`,
+      )
+    )
+      return;
     try {
-      await api(`/users/${u.id}`, { method: 'DELETE' })
-      load()
+      await api(`/users/${u.id}`, { method: "DELETE" });
+      load();
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
+    e.preventDefault();
     try {
-      await api('/users', { body: form })
-      setCreate(false)
-      setForm({ username: '', email: '', password: '', is_admin: false })
-      toast.ok('Konto angelegt – jetzt unter „Bereiche & Teilen“ einladen')
-      load()
+      await api("/users", { body: form });
+      setCreate(false);
+      setForm({ username: "", email: "", password: "", is_admin: false });
+      toast.ok("Konto angelegt – jetzt unter „Bereiche & Teilen“ einladen");
+      load();
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     }
-  }
+  };
   return (
     <Card>
       <CardHeader
         title="Nutzer"
         subtitle="Jede Person hat ihren eigenen privaten Bereich. Gemeinsame Bereiche teilst du unter „Bereiche & Teilen“."
         actions={
-          <Button icon={<UserPlus className="size-4" />} onClick={() => setCreate(true)}>
+          <Button
+            icon={<UserPlus className="size-4" />}
+            onClick={() => setCreate(true)}
+          >
             Konto anlegen
           </Button>
         }
       />
       <div className="divide-y divide-line">
         {users.map((u) => (
-          <div key={u.id} className="flex flex-wrap items-center gap-3 px-5 py-3">
+          <div
+            key={u.id}
+            className="flex flex-wrap items-center gap-3 px-5 py-3"
+          >
             <Users className="size-4 text-muted" />
             <div className="min-w-0 flex-1">
               <div className="text-sm font-medium">
-                {u.display_name || u.username} <span className="text-muted">@{u.username}</span>
+                {u.display_name || u.username}{" "}
+                <span className="text-muted">@{u.username}</span>
               </div>
-              <div className="text-xs text-muted">{u.email || 'keine E-Mail'}</div>
+              <div className="text-xs text-muted">
+                {u.email || "keine E-Mail"}
+              </div>
             </div>
             {u.is_admin && <Badge tone="accent">Admin</Badge>}
             {u.disabled && <Badge tone="bad">gesperrt</Badge>}
             {u.id !== me.id && (
               <div className="flex gap-1">
-                <Button variant="ghost" onClick={() => update(u, { is_admin: !u.is_admin })}>
-                  {u.is_admin ? 'Admin entziehen' : 'Zum Admin'}
+                <Button
+                  variant="ghost"
+                  onClick={() => update(u, { is_admin: !u.is_admin })}
+                >
+                  {u.is_admin ? "Admin entziehen" : "Zum Admin"}
                 </Button>
-                <Button variant="ghost" onClick={() => update(u, { disabled: !u.disabled })}>
-                  {u.disabled ? 'Entsperren' : 'Sperren'}
+                <Button
+                  variant="ghost"
+                  onClick={() => update(u, { disabled: !u.disabled })}
+                >
+                  {u.disabled ? "Entsperren" : "Sperren"}
                 </Button>
                 <Button
                   variant="ghost"
                   onClick={() => {
-                    const p = window.prompt(`Neues Passwort für ${u.username} (mind. 10 Zeichen)`)
-                    if (p) update(u, { password: p })
+                    const p = window.prompt(
+                      `Neues Passwort für ${u.username} (mind. 10 Zeichen)`,
+                    );
+                    if (p) update(u, { password: p });
                   }}
                 >
                   Passwort
                 </Button>
-                <button onClick={() => remove(u)} className="p-2 text-muted hover:text-bad" aria-label="Löschen">
+                <button
+                  onClick={() => remove(u)}
+                  className="p-2 text-muted hover:text-bad"
+                  aria-label="Löschen"
+                >
                   <Trash2 className="size-4" />
                 </button>
               </div>
@@ -829,52 +1646,115 @@ function UsersTab() {
       >
         <form id="user-form" onSubmit={submit} className="space-y-4">
           <Field label="Benutzername">
-            <Input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} required autoFocus />
+            <Input
+              value={form.username}
+              onChange={(e) => setForm({ ...form, username: e.target.value })}
+              required
+              autoFocus
+            />
           </Field>
           <Field label="E-Mail (optional)">
-            <Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+            <Input
+              type="email"
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+            />
           </Field>
-          <Field label="Start-Passwort" hint="Mindestens 10 Zeichen. Die Person kann es danach selbst ändern.">
-            <Input value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required minLength={10} />
+          <Field
+            label="Start-Passwort"
+            hint="Mindestens 10 Zeichen. Die Person kann es danach selbst ändern."
+          >
+            <Input
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              required
+              minLength={10}
+            />
           </Field>
           <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={form.is_admin} onChange={(e) => setForm({ ...form, is_admin: e.target.checked })} className="size-4 accent-[var(--color-accent)]" /> Administrator (darf Konten und E-Mail-Versand verwalten)
+            <input
+              type="checkbox"
+              checked={form.is_admin}
+              onChange={(e) => setForm({ ...form, is_admin: e.target.checked })}
+              className="size-4 accent-[var(--color-accent)]"
+            />{" "}
+            Administrator (darf Konten und E-Mail-Versand verwalten)
           </label>
         </form>
       </Modal>
     </Card>
-  )
+  );
 }
 
 function MailTab() {
-  const toast = useToast()
-  const [form, setForm] = useState<{ host: string; port: number; security: string; username: string; password: string; from: string; has_password?: boolean } | null>(null)
+  const toast = useToast();
+  const [form, setForm] = useState<{
+    host: string;
+    port: number;
+    security: string;
+    username: string;
+    password: string;
+    from: string;
+    has_password?: boolean;
+  } | null>(null);
   useEffect(() => {
-    api<typeof form>('/settings/mail').then((s) => setForm(s && { ...s, password: '' })).catch(toast.error)
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  if (!form) return null
+    api<typeof form>("/settings/mail")
+      .then((s) => setForm(s && { ...s, password: "" }))
+      .catch(toast.error);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!form) return null;
   const save = async (e: React.FormEvent) => {
-    e.preventDefault()
+    e.preventDefault();
     try {
-      await api('/settings/mail', { method: 'PUT', body: { ...form, password: form.password || null } })
-      toast.ok('Gespeichert')
+      await api("/settings/mail", {
+        method: "PUT",
+        body: { ...form, password: form.password || null },
+      });
+      toast.ok("Gespeichert");
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     }
-  }
+  };
   return (
     <Card className="max-w-2xl">
-      <CardHeader title="E-Mail-Versand" subtitle="Für Erinnerungen an Fristen. Funktioniert mit jedem Postfach, das SMTP anbietet." />
+      <CardHeader
+        title="E-Mail-Versand"
+        subtitle="Für Erinnerungen an Fristen. Funktioniert mit jedem Postfach, das SMTP anbietet."
+      />
       <form onSubmit={save} className="space-y-4 px-5 py-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_110px_150px]">
           <Field label="SMTP-Server">
-            <Input value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} placeholder="smtp.example.com" />
+            <Input
+              value={form.host}
+              onChange={(e) => setForm({ ...form, host: e.target.value })}
+              placeholder="smtp.example.com"
+            />
           </Field>
           <Field label="Port">
-            <Input type="number" value={form.port} onChange={(e) => setForm({ ...form, port: Number(e.target.value) })} />
+            <Input
+              type="number"
+              value={form.port}
+              onChange={(e) =>
+                setForm({ ...form, port: Number(e.target.value) })
+              }
+            />
           </Field>
           <Field label="Verschlüsselung">
-            <Select value={form.security} onChange={(e) => setForm({ ...form, security: e.target.value, port: e.target.value === 'tls' ? 465 : e.target.value === 'starttls' ? 587 : 25 })}>
+            <Select
+              value={form.security}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  security: e.target.value,
+                  port:
+                    e.target.value === "tls"
+                      ? 465
+                      : e.target.value === "starttls"
+                        ? 587
+                        : 25,
+                })
+              }
+            >
               <option value="starttls">STARTTLS (587)</option>
               <option value="tls">TLS (465)</option>
               <option value="none">keine</option>
@@ -883,14 +1763,33 @@ function MailTab() {
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Benutzername">
-            <Input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} autoComplete="off" />
+            <Input
+              value={form.username}
+              onChange={(e) => setForm({ ...form, username: e.target.value })}
+              autoComplete="off"
+            />
           </Field>
-          <Field label="Passwort" hint={form.has_password ? 'Gespeichert – leer lassen, um es zu behalten' : undefined}>
-            <Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="new-password" />
+          <Field
+            label="Passwort"
+            hint={
+              form.has_password
+                ? "Gespeichert – leer lassen, um es zu behalten"
+                : undefined
+            }
+          >
+            <Input
+              type="password"
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              autoComplete="new-password"
+            />
           </Field>
         </div>
         <Field label="Absender" hint="z. B. NexoraVault <fristen@example.com>">
-          <Input value={form.from} onChange={(e) => setForm({ ...form, from: e.target.value })} />
+          <Input
+            value={form.from}
+            onChange={(e) => setForm({ ...form, from: e.target.value })}
+          />
         </Field>
         <div className="flex flex-wrap gap-2">
           <Button type="submit">Speichern</Button>
@@ -899,10 +1798,12 @@ function MailTab() {
             icon={<Mail className="size-4" />}
             onClick={async () => {
               try {
-                const r = await api<{ to: string }>('/settings/mail/test', { method: 'POST' })
-                toast.ok(`Test-Mail an ${r.to} verschickt`)
+                const r = await api<{ to: string }>("/settings/mail/test", {
+                  method: "POST",
+                });
+                toast.ok(`Test-Mail an ${r.to} verschickt`);
               } catch (e) {
-                toast.error(e)
+                toast.error(e);
               }
             }}
           >
@@ -911,25 +1812,54 @@ function MailTab() {
         </div>
       </form>
     </Card>
-  )
+  );
 }
 
 function About() {
-  const { status, me } = useApp()
-  const t = status.tools ?? { ocrmypdf: false, tesseract: false, pdftoppm: false }
+  const { status, me } = useApp();
+  const t = status.tools ?? {
+    ocrmypdf: false,
+    tesseract: false,
+    pdftoppm: false,
+  };
   return (
     <div className="grid max-w-4xl gap-6 md:grid-cols-2">
       {me.is_admin && <UpdateCard />}
       <Card>
-        <CardHeader title="NexoraVault" subtitle={`Version ${status.version ?? "–"}`} />
+        <CardHeader
+          title="NexoraVault"
+          subtitle={`Version ${status.version ?? "–"}`}
+        />
         <div className="space-y-3 px-5 py-4 text-sm text-muted">
-          <p>Dokumente, Verträge und Fristen an einem Ort – selbst gehostet, verschlüsselt gespeichert, kostenlos und quelloffen (AGPL-3.0).</p>
           <p>
-            Ein Projekt von{' '}
-            <a href="https://nexorahost.com" target="_blank" rel="noopener" className="text-fg hover:underline">
+            Dokumente, Verträge und Fristen an einem Ort – selbst gehostet,
+            verschlüsselt gespeichert, kostenlos und quelloffen (AGPL-3.0).
+          </p>
+          <p>
+            Ein Projekt von{" "}
+            <a
+              href="https://nexorahost.com"
+              target="_blank"
+              rel="noopener"
+              className="text-fg hover:underline"
+            >
               NexoraHost
-            </a>{' '}
-            · <a href="https://github.com/nexorahost/nexoravault" target="_blank" rel="noopener" className="text-fg hover:underline">GitHub</a>
+            </a>{" "}
+            ·{" "}
+            <a
+              href="https://github.com/nexorahost/nexoravault"
+              target="_blank"
+              rel="noopener"
+              className="text-fg hover:underline"
+            >
+              GitHub
+            </a>
+          </p>
+          <p>
+            Uhrzeiten: <span className="text-fg">{currentTimeZone()}</span>
+            {status.timezone_set === false
+              ? " (Zeit dieses Browsers – der Server hat keine Zeitzone gesetzt; bei Docker TZ=Europe/Berlin eintragen)"
+              : " (Zeitzone des Servers)"}
           </p>
         </div>
       </Card>
@@ -939,58 +1869,83 @@ function About() {
           <Tool ok={t.ocrmypdf} name="Texterkennung für Scans (OCRmyPDF)" />
           <Tool ok={t.pdftoppm} name="Vorschaubilder (Poppler)" />
           <Tool ok={t.tesseract} name="Tesseract" />
-          {!(t.ocrmypdf && t.pdftoppm) && <li className="pt-2 text-xs text-muted">Der Installer bringt beides mit. Manuell: <code>apt install ocrmypdf tesseract-ocr-deu poppler-utils</code></li>}
+          {!(t.ocrmypdf && t.pdftoppm) && (
+            <li className="pt-2 text-xs text-muted">
+              Der Installer bringt beides mit. Manuell:{" "}
+              <code>apt install ocrmypdf tesseract-ocr-deu poppler-utils</code>
+            </li>
+          )}
         </ul>
       </Card>
       <Card className="md:col-span-2">
         <CardHeader title="Sicherheit" />
         <div className="flex gap-3 px-5 py-4 text-sm text-muted">
-          <ShieldCheck className={cx('size-5 shrink-0', status.encrypted === false ? 'text-warn' : 'text-ok')} />
+          <ShieldCheck
+            className={cx(
+              "size-5 shrink-0",
+              status.encrypted === false ? "text-warn" : "text-ok",
+            )}
+          />
           {status.encrypted === false ? (
             <p>
-              <strong className="text-fg">Verschlüsselung ist aus.</strong> Dokumente und Datenbank liegen unverschlüsselt auf dem Server (wie bei Paperless). Einschalten kann der Administrator auf dem Server mit <code>nexoravault encryption on</code>.
+              <strong className="text-fg">Verschlüsselung ist aus.</strong>{" "}
+              Dokumente und Datenbank liegen unverschlüsselt auf dem Server (wie
+              bei Paperless). Einschalten kann der Administrator auf dem Server
+              mit <code>nexoravault encryption on</code>.
             </p>
           ) : (
             <p>
-              <strong className="text-fg">Verschlüsselung ist an.</strong> Dateien und Datenbank (inkl. erkanntem Text) liegen verschlüsselt auf dem Server, der Schlüssel getrennt davon. Wer nur eine Sicherung erbeutet, kann nichts lesen.
+              <strong className="text-fg">Verschlüsselung ist an.</strong>{" "}
+              Dateien und Datenbank (inkl. erkanntem Text) liegen verschlüsselt
+              auf dem Server, der Schlüssel getrennt davon. Wer nur eine
+              Sicherung erbeutet, kann nichts lesen.
             </p>
           )}
         </div>
       </Card>
     </div>
-  )
+  );
 }
 
 function Tool({ ok, name }: { ok: boolean; name: string }) {
   return (
     <li className="flex items-center justify-between gap-2">
       {name}
-      <Badge tone={ok ? 'ok' : 'warn'}>{ok ? 'aktiv' : 'fehlt'}</Badge>
+      <Badge tone={ok ? "ok" : "warn"}>{ok ? "aktiv" : "fehlt"}</Badge>
     </li>
-  )
+  );
 }
 
 /** Export als normaler Ordner (ZIP). */
 function Export() {
-  const { spaces } = useApp()
-  const [space, setSpace] = useState('')
-  const href = `/api/export${space ? `?space_id=${encodeURIComponent(space)}` : ''}`
+  const { spaces } = useApp();
+  const [space, setSpace] = useState("");
+  const href = `/api/export${space ? `?space_id=${encodeURIComponent(space)}` : ""}`;
   return (
     <Card className="max-w-3xl">
-      <CardHeader title="Export als normaler Ordner" subtitle="Alle Dokumente als ganz normale Dateien – jederzeit nutzbar, auch ohne NexoraVault" />
+      <CardHeader
+        title="Export als normaler Ordner"
+        subtitle="Alle Dokumente als ganz normale Dateien – jederzeit nutzbar, auch ohne NexoraVault"
+      />
       <div className="space-y-4 px-5 py-4 text-sm">
         <ul className="space-y-1.5 text-muted">
           <li className="flex gap-2">
             <FolderOpen className="mt-0.5 size-4 shrink-0 text-accent" />
-            Ordner je Bereich und Absender, Dateien mit Datum und Titel benannt (Scans als durchsuchbare PDF, Original dabei)
+            Ordner je Bereich und Absender, Dateien mit Datum und Titel benannt
+            (Scans als durchsuchbare PDF, Original dabei)
           </li>
           <li className="flex gap-2">
             <Sheet className="mt-0.5 size-4 shrink-0 text-accent" />
-            Tabellen für Excel: Dokumente mit Schlagwörtern, Verträge, Fristen – dazu eine JSON-Datei mit allen Angaben und dem erkannten Text
+            Tabellen für Excel: Dokumente mit Schlagwörtern, Verträge, Fristen –
+            dazu eine JSON-Datei mit allen Angaben und dem erkannten Text
           </li>
         </ul>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          <Select value={space} onChange={(e) => setSpace(e.target.value)} className="sm:w-auto!">
+          <Select
+            value={space}
+            onChange={(e) => setSpace(e.target.value)}
+            className="sm:w-auto!"
+          >
             <option value="">Alle meine Bereiche</option>
             {spaces.map((s) => (
               <option key={s.id} value={s.id}>
@@ -998,120 +1953,142 @@ function Export() {
               </option>
             ))}
           </Select>
-          <a href={href} download className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:bg-accent/90">
+          <a
+            href={href}
+            download
+            className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:bg-accent/90"
+          >
             <Download className="size-4" /> ZIP herunterladen
           </a>
         </div>
-        <p className="text-xs text-muted">Der Download startet sofort und wird beim Herunterladen zusammengestellt – auch bei vielen Gigabyte. Achtung: Der Export ist unverschlüsselt, also sicher aufbewahren.</p>
+        <p className="text-xs text-muted">
+          Der Download startet sofort und wird beim Herunterladen
+          zusammengestellt – auch bei vielen Gigabyte. Achtung: Der Export ist
+          unverschlüsselt, also sicher aufbewahren.
+        </p>
       </div>
     </Card>
-  )
+  );
 }
 
 interface KeyInfo {
-  key: string
-  grouped: string
-  qr_svg: string
-  server: string
-  key_file: string
-  created: string
+  key: string;
+  grouped: string;
+  qr_svg: string;
+  server: string;
+  key_file: string;
+  created: string;
 }
 
 /** Notfall-Schlüssel und Verschlüsselungsstatus (nur Admins). */
 function Security() {
-  const { status, keyBackedUp } = useApp()
-  const toast = useToast()
-  const [password, setPassword] = useState('')
-  const [info, setInfo] = useState<KeyInfo | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState(!status.key_backup_needed)
+  const { status, keyBackedUp } = useApp();
+  const toast = useToast();
+  const [password, setPassword] = useState("");
+  const [info, setInfo] = useState<KeyInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(!status.key_backup_needed);
 
   const reveal = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
+    e.preventDefault();
+    setBusy(true);
     try {
-      setInfo(await api<KeyInfo>('/admin/key', { body: { password } }))
-      setPassword('')
+      setInfo(await api<KeyInfo>("/admin/key", { body: { password } }));
+      setPassword("");
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     } finally {
-      setBusy(false)
+      setBusy(false);
     }
-  }
+  };
   const text = (i: KeyInfo) =>
     [
-      'NexoraVault – Notfall-Schlüssel',
-      '',
+      "NexoraVault – Notfall-Schlüssel",
+      "",
       `Server:   ${i.server}`,
       `Erstellt: ${fmtDate(i.created)}`,
-      '',
-      'Schlüssel (64 Zeichen):',
+      "",
+      "Schlüssel (64 Zeichen):",
       i.grouped,
-      '',
-      'Wiederherstellen: Die 64 Zeichen ohne Leerzeichen in die Datei',
+      "",
+      "Wiederherstellen: Die 64 Zeichen ohne Leerzeichen in die Datei",
       `${i.key_file} schreiben (nur für den Dienst lesbar) und NexoraVault starten.`,
-      '',
-      'Diesen Schlüssel getrennt von den Sicherungen aufbewahren',
-      '(z. B. im Passwortmanager oder ausgedruckt an einem sicheren Ort).',
-    ].join('\r\n')
+      "",
+      "Diesen Schlüssel getrennt von den Sicherungen aufbewahren",
+      "(z. B. im Passwortmanager oder ausgedruckt an einem sicheren Ort).",
+    ].join("\r\n");
   const download = (i: KeyInfo) => {
-    const url = URL.createObjectURL(new Blob([text(i)], { type: 'text/plain;charset=utf-8' }))
-    const a = document.createElement('a')
-    a.href = url
-    a.download = 'nexoravault-notfall-schluessel.txt'
-    a.click()
-    URL.revokeObjectURL(url)
-  }
+    const url = URL.createObjectURL(
+      new Blob([text(i)], { type: "text/plain;charset=utf-8" }),
+    );
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "nexoravault-notfall-schluessel.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const print = (i: KeyInfo) => {
-    const w = window.open('', '_blank', 'noopener=no,width=700,height=800')
-    if (!w) return toast.error('Pop-up wurde blockiert')
-    const doc = w.document
-    doc.title = 'NexoraVault – Notfall-Schlüssel'
-    const body = doc.body
-    body.style.fontFamily = 'system-ui, sans-serif'
-    body.style.padding = '32px'
-    const h = doc.createElement('h1')
-    h.textContent = 'NexoraVault – Notfall-Schlüssel'
-    const pre = doc.createElement('pre')
-    pre.style.fontSize = '15px'
-    pre.style.whiteSpace = 'pre-wrap'
-    pre.textContent = text(i)
-    const img = doc.createElement('img')
-    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(i.qr_svg)}`
-    img.style.width = '220px'
-    body.append(h, img, pre)
-    setTimeout(() => w.print(), 300)
-  }
+    const w = window.open("", "_blank", "noopener=no,width=700,height=800");
+    if (!w) return toast.error("Pop-up wurde blockiert");
+    const doc = w.document;
+    doc.title = "NexoraVault – Notfall-Schlüssel";
+    const body = doc.body;
+    body.style.fontFamily = "system-ui, sans-serif";
+    body.style.padding = "32px";
+    const h = doc.createElement("h1");
+    h.textContent = "NexoraVault – Notfall-Schlüssel";
+    const pre = doc.createElement("pre");
+    pre.style.fontSize = "15px";
+    pre.style.whiteSpace = "pre-wrap";
+    pre.textContent = text(i);
+    const img = doc.createElement("img");
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(i.qr_svg)}`;
+    img.style.width = "220px";
+    body.append(h, img, pre);
+    setTimeout(() => w.print(), 300);
+  };
   const confirm = async () => {
     try {
-      await api('/admin/key/confirm', { method: 'POST' })
-      setDone(true)
-      keyBackedUp()
-      toast.ok('Danke! Erinnerung ausgeblendet.')
+      await api("/admin/key/confirm", { method: "POST" });
+      setDone(true);
+      keyBackedUp();
+      toast.ok("Danke! Erinnerung ausgeblendet.");
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     }
-  }
+  };
 
   return (
     <div className="grid max-w-4xl grid-cols-1 gap-6">
       <Card>
         <CardHeader title="Speicherung" />
         <div className="flex gap-3 px-5 py-4 text-sm text-muted">
-          <ShieldCheck className={cx('size-5 shrink-0', status.encrypted === false ? 'text-warn' : 'text-ok')} />
+          <ShieldCheck
+            className={cx(
+              "size-5 shrink-0",
+              status.encrypted === false ? "text-warn" : "text-ok",
+            )}
+          />
           <div className="space-y-2">
             {status.encrypted === false ? (
               <p>
-                <strong className="text-fg">Verschlüsselung: aus.</strong> Dokumente und Datenbank liegen unverschlüsselt auf dem Server.
+                <strong className="text-fg">Verschlüsselung: aus.</strong>{" "}
+                Dokumente und Datenbank liegen unverschlüsselt auf dem Server.
               </p>
             ) : (
               <p>
-                <strong className="text-fg">Verschlüsselung: an.</strong> Dateien und Datenbank (inkl. erkanntem Text, Notizen, Verträgen) sind ohne Schlüssel unlesbar – auch für den Hoster oder wer eine Sicherung erbeutet.
+                <strong className="text-fg">Verschlüsselung: an.</strong>{" "}
+                Dateien und Datenbank (inkl. erkanntem Text, Notizen, Verträgen)
+                sind ohne Schlüssel unlesbar – auch für den Hoster oder wer eine
+                Sicherung erbeutet.
               </p>
             )}
             <p>
-              Umstellen auf dem Server (Dienst vorher stoppen):{' '}
-              <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">sudo -u nexoravault nexoravault encryption {status.encrypted === false ? 'on' : 'off'}</code>
+              Umstellen auf dem Server (Dienst vorher stoppen):{" "}
+              <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">
+                sudo -u nexoravault nexoravault encryption{" "}
+                {status.encrypted === false ? "on" : "off"}
+              </code>
             </p>
           </div>
         </div>
@@ -1119,37 +2096,75 @@ function Security() {
 
       {status.encrypted !== false && (
         <Card>
-          <CardHeader title="Notfall-Schlüssel" subtitle={done ? 'Gesichert – du kannst ihn jederzeit erneut anzeigen' : 'Noch nicht gesichert'} />
+          <CardHeader
+            title="Notfall-Schlüssel"
+            subtitle={
+              done
+                ? "Gesichert – du kannst ihn jederzeit erneut anzeigen"
+                : "Noch nicht gesichert"
+            }
+          />
           <div className="space-y-4 px-5 py-4 text-sm">
             <p className="text-muted">
-              Ohne diesen Schlüssel lassen sich deine Dokumente aus einer Sicherung <strong className="text-fg">nicht</strong> wiederherstellen – auch nicht von uns. Bewahre ihn getrennt von den Sicherungen auf, z. B. im Passwortmanager oder ausgedruckt.
+              Ohne diesen Schlüssel lassen sich deine Dokumente aus einer
+              Sicherung <strong className="text-fg">nicht</strong>{" "}
+              wiederherstellen – auch nicht von uns. Bewahre ihn getrennt von
+              den Sicherungen auf, z. B. im Passwortmanager oder ausgedruckt.
             </p>
             {!info ? (
-              <form onSubmit={reveal} className="flex flex-col gap-3 sm:flex-row sm:items-end">
+              <form
+                onSubmit={reveal}
+                className="flex flex-col gap-3 sm:flex-row sm:items-end"
+              >
                 <Field label="Dein Passwort zur Bestätigung" className="flex-1">
-                  <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+                  <Input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                    required
+                  />
                 </Field>
-                <Button type="submit" loading={busy} icon={<KeyRound className="size-4" />}>
+                <Button
+                  type="submit"
+                  loading={busy}
+                  icon={<KeyRound className="size-4" />}
+                >
                   Schlüssel anzeigen
                 </Button>
               </form>
             ) : (
               <div className="space-y-4">
                 <div className="flex flex-col items-start gap-4 sm:flex-row">
-                  <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(info.qr_svg)}`} alt="QR-Code des Schlüssels" className="size-44 shrink-0 rounded-lg border border-line bg-white p-1" />
+                  <img
+                    src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(info.qr_svg)}`}
+                    alt="QR-Code des Schlüssels"
+                    className="size-44 shrink-0 rounded-lg border border-line bg-white p-1"
+                  />
                   <div className="min-w-0 space-y-2">
                     <p className="text-xs text-muted">Schlüssel (64 Zeichen)</p>
-                    <code className="block break-all rounded-lg bg-surface-2 px-3 py-2 font-mono text-sm leading-relaxed text-fg">{info.grouped}</code>
+                    <code className="block break-all rounded-lg bg-surface-2 px-3 py-2 font-mono text-sm leading-relaxed text-fg">
+                      {info.grouped}
+                    </code>
                     <p className="text-xs text-muted">
-                      Wiederherstellen: die Zeichen ohne Leerzeichen in <code>{info.key_file}</code> speichern.
+                      Wiederherstellen: die Zeichen ohne Leerzeichen in{" "}
+                      <code>{info.key_file}</code> speichern.
                     </p>
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="secondary" icon={<Download className="size-4" />} onClick={() => download(info)}>
+                  <Button
+                    variant="secondary"
+                    icon={<Download className="size-4" />}
+                    onClick={() => download(info)}
+                  >
                     Als Datei speichern
                   </Button>
-                  <Button variant="secondary" icon={<Printer className="size-4" />} onClick={() => print(info)}>
+                  <Button
+                    variant="secondary"
+                    icon={<Printer className="size-4" />}
+                    onClick={() => print(info)}
+                  >
                     Drucken
                   </Button>
                   <Button variant="ghost" onClick={() => setInfo(null)}>
@@ -1160,21 +2175,37 @@ function Security() {
             )}
             {!done && (
               <div className="border-t border-line pt-4">
-                <Button onClick={confirm} disabled={!info} icon={<Check className="size-4" />}>
+                <Button
+                  onClick={confirm}
+                  disabled={!info}
+                  icon={<Check className="size-4" />}
+                >
                   Ich habe den Schlüssel sicher aufbewahrt
                 </Button>
-                {!info && <p className="mt-2 text-xs text-muted">Erst anzeigen und speichern, dann bestätigen.</p>}
+                {!info && (
+                  <p className="mt-2 text-xs text-muted">
+                    Erst anzeigen und speichern, dann bestätigen.
+                  </p>
+                )}
               </div>
             )}
           </div>
         </Card>
       )}
     </div>
-  )
+  );
 }
 
 /** Schalter: an/aus */
-function Switch({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+function Switch({
+  on,
+  onChange,
+  disabled,
+}: {
+  on: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+}) {
   return (
     <button
       type="button"
@@ -1182,101 +2213,324 @@ function Switch({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean
       aria-checked={on}
       disabled={disabled}
       onClick={() => onChange(!on)}
-      className={cx('relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50', on ? 'bg-accent' : 'bg-line')}
+      className={cx(
+        "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50",
+        on ? "bg-accent" : "bg-line",
+      )}
     >
-      <span className={cx('inline-block size-5 rounded-full bg-white shadow transition-transform', on ? 'translate-x-5.5' : 'translate-x-0.5')} />
+      <span
+        className={cx(
+          "inline-block size-5 rounded-full bg-white shadow transition-transform",
+          on ? "translate-x-5.5" : "translate-x-0.5",
+        )}
+      />
     </button>
-  )
+  );
 }
 
 const SMART: { key: keyof Features; title: string; text: string }[] = [
-  { key: 'extract', title: 'Angaben automatisch erkennen', text: 'Betrag, Fälligkeit, IBAN, Rechnungs-, Kunden- und Vertragsnummer, Laufzeit und Kündigungsfrist – mit Vorschlag per Klick (Frist eintragen, Vertrag anlegen).' },
-  { key: 'missing', title: 'Fehlende Dokumente melden', text: 'Kommt von einem Absender sonst regelmäßig etwas (monatlich, vierteljährlich, jährlich), meldet NexoraVault, wenn es ausbleibt.' },
-  { key: 'price', title: 'Preiserhöhungen melden', text: 'Wenn ein Betrag gegenüber den letzten Malen um mehr als 5 % steigt – z. B. Abschlag, Beitrag, Miete.' },
-  { key: 'similar', title: 'Doppelte Scans erkennen', text: 'Derselbe Brief zweimal eingescannt (gleiches Datum, gleicher Betrag, fast gleicher Text).' },
-  { key: 'tax', title: 'Steuer-Export', text: 'Alle Dokumente eines Jahres mit einem Schlagwort als ZIP – mit Summen je Absender.' },
-  { key: 'digest', title: 'Wochenüberblick per E-Mail', text: 'Montags: was diese Woche fällig wird, was fehlt, was neu ist. Braucht den E-Mail-Versand.' },
-  { key: 'letter_pdf', title: 'Kündigungsschreiben als PDF', text: 'Fertiges PDF zum Ausdrucken oder Versenden, direkt aus dem Vertrag.' },
-  { key: 'update_check', title: 'Nach Updates suchen', text: 'Zweimal am Tag bei GitHub nachsehen, ob es eine neue Version gibt (nur Administratoren sehen den Hinweis). Es werden keine Daten übertragen.' },
-  { key: 'mail_import', title: 'E-Mail-Import', text: 'Nutzer können Postfächer verbinden; Rechnungen und Anhänge landen nach Regeln automatisch im richtigen Bereich. Abruf alle paar Minuten, ohne Dauerverbindung.' },
-]
+  {
+    key: "auto_detect",
+    title: "Absender und Art selbst erkennen",
+    text: "Liest Absender (Briefkopf, Firmenname, Internetadresse) und Dokumentart (Rechnung, Mahnung, Vertrag, Bescheid …) aus dem Text und legt sie bei Bedarf neu an. Eigene Regeln haben immer Vorrang.",
+  },
+  {
+    key: "extract",
+    title: "Angaben automatisch erkennen",
+    text: "Betrag, Fälligkeit, IBAN, Rechnungs-, Kunden- und Vertragsnummer, Laufzeit und Kündigungsfrist – mit Vorschlag per Klick (Frist eintragen, Vertrag anlegen).",
+  },
+  {
+    key: "missing",
+    title: "Fehlende Dokumente melden",
+    text: "Kommt von einem Absender sonst regelmäßig etwas (monatlich, vierteljährlich, jährlich), meldet NexoraVault, wenn es ausbleibt.",
+  },
+  {
+    key: "price",
+    title: "Preiserhöhungen melden",
+    text: "Wenn ein Betrag gegenüber den letzten Malen um mehr als 5 % steigt – z. B. Abschlag, Beitrag, Miete.",
+  },
+  {
+    key: "similar",
+    title: "Doppelte Scans erkennen",
+    text: "Derselbe Brief zweimal eingescannt (gleiches Datum, gleicher Betrag, fast gleicher Text).",
+  },
+  {
+    key: "tax",
+    title: "Steuer-Export",
+    text: "Alle Dokumente eines Jahres mit einem Schlagwort als ZIP – mit Summen je Absender.",
+  },
+  {
+    key: "digest",
+    title: "Wochenüberblick per E-Mail",
+    text: "Montags: was diese Woche fällig wird, was fehlt, was neu ist. Braucht den E-Mail-Versand.",
+  },
+  {
+    key: "letter_pdf",
+    title: "Kündigungsschreiben als PDF",
+    text: "Fertiges PDF zum Ausdrucken oder Versenden, direkt aus dem Vertrag.",
+  },
+  {
+    key: "update_check",
+    title: "Nach Updates suchen",
+    text: "Zweimal am Tag bei GitHub nachsehen, ob es eine neue Version gibt (nur Administratoren sehen den Hinweis). Es werden keine Daten übertragen.",
+  },
+  {
+    key: "mail_import",
+    title: "E-Mail-Import",
+    text: "Nutzer können Postfächer verbinden; Rechnungen und Anhänge landen nach Regeln automatisch im richtigen Bereich. Abruf alle paar Minuten, ohne Dauerverbindung.",
+  },
+];
 
-function FeaturesTab() {
-  const toast = useToast()
-  const [info, setInfo] = useState<FeatureInfo | null>(null)
+function FeaturesTab({ part }: { part: "smart" | "power" }) {
+  const toast = useToast();
+  const [info, setInfo] = useState<FeatureInfo | null>(null);
   useEffect(() => {
-    loadFeatures(true).then(setInfo).catch(toast.error)
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  if (!info) return null
-  const f = info.features
+    loadFeatures(true).then(setInfo).catch(toast.error);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!info) return null;
+  const f = info.features;
   const save = async (next: Features) => {
-    setInfo({ ...info, features: next })
+    setInfo({ ...info, features: next });
     try {
-      await api('/settings/features', { method: 'PUT', body: next })
-      setInfo(await loadFeatures(true))
+      await api("/settings/features", { method: "PUT", body: next });
+      setInfo(await loadFeatures(true));
     } catch (e) {
-      toast.error(e)
-      setInfo(await loadFeatures(true))
+      toast.error(e);
+      setInfo(await loadFeatures(true));
     }
-  }
-  const m = info.machine
+  };
+  const m = info.machine;
   return (
     <div className="max-w-3xl space-y-6">
+      {part === "smart" && (
       <Card>
-        <CardHeader title={<span className="flex items-center gap-2"><Lightbulb className="size-4 text-accent" /> Mitdenken</span>} subtitle="Alles läuft auf deinem Server, ohne KI und ohne Cloud – jede Funktion einzeln abschaltbar." />
+        <CardHeader
+          title={
+            <span className="flex items-center gap-2">
+              <Lightbulb className="size-4 text-accent" /> Mitdenken
+            </span>
+          }
+          subtitle="Alles läuft auf deinem Server, ohne KI und ohne Cloud – jede Funktion einzeln abschaltbar."
+        />
         <ul className="divide-y divide-line">
           {SMART.map((x) => (
-            <li key={x.key} className="flex items-start justify-between gap-4 px-5 py-3.5">
+            <li
+              key={x.key}
+              className="flex items-start justify-between gap-4 px-5 py-3.5"
+            >
               <div className="min-w-0">
                 <p className="text-sm font-medium">{x.title}</p>
                 <p className="mt-0.5 text-xs text-muted">{x.text}</p>
               </div>
-              <Switch on={f[x.key] as boolean} onChange={(v) => save({ ...f, [x.key]: v })} />
+              <Switch
+                on={f[x.key] as boolean}
+                onChange={(v) => save({ ...f, [x.key]: v })}
+              />
             </li>
           ))}
         </ul>
       </Card>
+      )}
+      {part === "power" && (
       <Card>
-        <CardHeader title={<span className="flex items-center gap-2"><Cpu className="size-4 text-accent" /> Leistung</span>} subtitle="Neue Dokumente werden im Hintergrund gelesen – Hochladen ist sofort fertig." />
+        <CardHeader
+          title={
+            <span className="flex items-center gap-2">
+              <Cpu className="size-4 text-accent" /> Leistung
+            </span>
+          }
+          subtitle="Neue Dokumente werden im Hintergrund gelesen – Hochladen ist sofort fertig."
+        />
         <div className="space-y-4 px-5 py-4">
-          <Field label="Modus" hint={`Erkannt: ${m.memory_mb >= 1024 ? `${(m.memory_mb / 1024).toFixed(1).replace('.', ',')} GB` : `${m.memory_mb} MB`} Arbeitsspeicher, ${m.cpus} ${m.cpus === 1 ? 'Kern' : 'Kerne'} → ${m.power === 'eco' ? 'Sparsam' : 'Normal'}, ${m.workers} ${m.workers === 1 ? 'Dokument' : 'Dokumente'} gleichzeitig`}>
-            <Select value={f.power} onChange={(e) => save({ ...f, power: e.target.value as Features['power'] })}>
+          <Field
+            label="Modus"
+            hint={`Erkannt: ${m.memory_mb >= 1024 ? `${(m.memory_mb / 1024).toFixed(1).replace(".", ",")} GB` : `${m.memory_mb} MB`} Arbeitsspeicher, ${m.cpus} ${m.cpus === 1 ? "Kern" : "Kerne"} → ${m.power === "eco" ? "Sparsam" : "Normal"}, ${m.workers} ${m.workers === 1 ? "Dokument" : "Dokumente"} gleichzeitig`}
+          >
+            <Select
+              value={f.power}
+              onChange={(e) =>
+                save({ ...f, power: e.target.value as Features["power"] })
+              }
+            >
               <option value="auto">Automatisch (empfohlen)</option>
-              <option value="eco">Sparsam – für NAS, Raspberry Pi, kleine Server</option>
-              <option value="normal">Normal – mehrere Dokumente gleichzeitig</option>
+              <option value="eco">
+                Sparsam – für NAS, Raspberry Pi, kleine Server
+              </option>
+              <option value="normal">
+                Normal – mehrere Dokumente gleichzeitig
+              </option>
             </Select>
           </Field>
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <p className="flex items-center gap-1.5 text-sm font-medium"><Moon className="size-4 text-muted" /> Texterkennung nur nachts (22–6 Uhr)</p>
-              <p className="mt-0.5 text-xs text-muted">Neue Scans sind sofort da und auffindbar über Titel und Dateiname – den Text liest NexoraVault nachts, wenn das Gerät sonst nichts zu tun hat.</p>
+          <Field
+            label={
+              <span className="flex items-center gap-1.5">
+                <Moon className="size-4 text-muted" /> Wann gescannte Dokumente
+                gelesen werden
+              </span>
+            }
+            hint="Neue Scans sind sofort da und über Titel und Dateiname auffindbar – den Text liest NexoraVault dann, wenn es laut Einstellung darf. PDFs, die schon Text enthalten, brauchen gar keine Texterkennung."
+          >
+            <Select
+              value={f.ocr_schedule}
+              onChange={(e) =>
+                save({
+                  ...f,
+                  ocr_schedule: e.target.value as Features["ocr_schedule"],
+                })
+              }
+            >
+              <option value="always">Sofort (empfohlen)</option>
+              <option value="idle">Wenn der Server wenig zu tun hat</option>
+              <option value="window">Nur in einem Zeitraum</option>
+              <option value="window_or_idle">
+                Im Zeitraum oder wenn der Server wenig zu tun hat
+              </option>
+            </Select>
+          </Field>
+          {(f.ocr_schedule === "window" ||
+            f.ocr_schedule === "window_or_idle") && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Von">
+                <Select
+                  value={f.ocr_from}
+                  onChange={(e) =>
+                    save({ ...f, ocr_from: Number(e.target.value) })
+                  }
+                >
+                  {Array.from({ length: 24 }, (_, h) => (
+                    <option key={h} value={h}>
+                      {String(h).padStart(2, "0")}:00 Uhr
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="Bis">
+                <Select
+                  value={f.ocr_to}
+                  onChange={(e) =>
+                    save({ ...f, ocr_to: Number(e.target.value) })
+                  }
+                >
+                  {Array.from({ length: 24 }, (_, h) => (
+                    <option key={h} value={h}>
+                      {String(h).padStart(2, "0")}:00 Uhr
+                    </option>
+                  ))}
+                </Select>
+              </Field>
             </div>
-            <Switch on={f.ocr_night} onChange={(v) => save({ ...f, ocr_night: v })} />
+          )}
+          {(f.ocr_schedule === "idle" ||
+            f.ocr_schedule === "window_or_idle") && (
+            <Field
+              label="Wenig zu tun heißt"
+              hint="Gemessen wird, wie stark andere Programme den Prozessor gerade brauchen – die eigene Texterkennung zählt nicht mit."
+            >
+              <Select
+                value={f.ocr_idle_percent}
+                onChange={(e) =>
+                  save({ ...f, ocr_idle_percent: Number(e.target.value) })
+                }
+              >
+                {[10, 20, 30, 50, 70].map((p) => (
+                  <option key={p} value={p}>
+                    Auslastung unter {p} %{p === 30 ? " (empfohlen)" : ""}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+          {f.ocr_schedule !== "always" && (
+            <Field
+              label="Spätestens lesen nach"
+              hint="Damit kein Dokument ewig ohne Text bleibt, falls der Server nie zur Ruhe kommt. Einzelne Dokumente lassen sich jederzeit mit „Jetzt lesen“ sofort erkennen."
+            >
+              <Select
+                value={f.ocr_max_wait_hours}
+                onChange={(e) =>
+                  save({ ...f, ocr_max_wait_hours: Number(e.target.value) })
+                }
+              >
+                {[
+                  [6, "6 Stunden"],
+                  [12, "12 Stunden"],
+                  [24, "1 Tag"],
+                  [48, "2 Tagen"],
+                  [168, "1 Woche"],
+                  [0, "nie erzwingen"],
+                ].map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-surface-2 px-3 py-2 text-xs text-muted">
+            <span className="flex items-center gap-1.5">
+              <span
+                className={cx(
+                  "size-2 rounded-full",
+                  info.ocr.allowed_now ? "bg-ok" : "bg-warn",
+                )}
+              />
+              {info.ocr.allowed_now
+                ? "Texterkennung läuft gerade"
+                : "Texterkennung wartet gerade"}
+            </span>
+            <span>
+              Auslastung durch andere Programme: {info.ocr.busy_percent} %
+            </span>
+            {info.ocr.waiting > 0 && (
+              <span>
+                {info.ocr.waiting}{" "}
+                {info.ocr.waiting === 1
+                  ? "Dokument wartet"
+                  : "Dokumente warten"}{" "}
+                auf Texterkennung
+              </span>
+            )}
           </div>
-          <p className="text-xs text-muted">Texterkennung läuft immer mit niedriger Priorität – die Oberfläche und andere Programme auf dem Gerät bleiben flüssig. PDFs, die schon Text enthalten, brauchen gar keine.</p>
+          <p className="text-xs text-muted">
+            Die Texterkennung läuft immer mit niedriger Priorität und nimmt sich
+            nur die Prozessorkerne, die andere Programme gerade nicht brauchen –
+            Oberfläche und andere Dienste bleiben flüssig. Schlecht lesbare
+            Scans (schief, unscharf) werden automatisch ein zweites Mal
+            gründlicher gelesen.
+          </p>
         </div>
       </Card>
+      )}
     </div>
-  )
+  );
 }
 
 function TaxExport() {
-  const { spaces } = useApp()
-  const feats = useFeatures()
-  const [space, setSpace] = useState(spaces[0]?.id ?? '')
-  const year0 = new Date().getFullYear() - 1
-  const [year, setYear] = useState(year0)
-  const [tag, setTag] = useState('')
-  const { meta } = useMeta(space || null)
+  const { spaces } = useApp();
+  const feats = useFeatures();
+  const [space, setSpace] = useState(spaces[0]?.id ?? "");
+  const year0 = new Date().getFullYear() - 1;
+  const [year, setYear] = useState(year0);
+  const [tag, setTag] = useState("");
+  const { meta } = useMeta(space || null);
   useEffect(() => {
     // Schlagwort „Steuer“ vorschlagen, falls vorhanden
-    setTag(meta?.tags.find((t) => t.name.toLowerCase().includes('steuer'))?.id ?? '')
-  }, [meta])
-  if (!feats?.features.tax || spaces.length === 0) return null
-  const href = `/api/export?space_id=${encodeURIComponent(space)}&year=${year}${tag ? `&tag_id=${encodeURIComponent(tag)}` : ''}`
+    setTag(
+      meta?.tags.find((t) => t.name.toLowerCase().includes("steuer"))?.id ?? "",
+    );
+  }, [meta]);
+  if (!feats?.features.tax || spaces.length === 0) return null;
+  const href = `/api/export?space_id=${encodeURIComponent(space)}&year=${year}${tag ? `&tag_id=${encodeURIComponent(tag)}` : ""}`;
   return (
     <Card className="max-w-3xl">
-      <CardHeader title={<span className="flex items-center gap-2"><Calculator className="size-4 text-accent" /> Steuer-Export</span>} subtitle="Alle Belege eines Jahres auf einen Schlag – für die Steuererklärung oder den Steuerberater" />
+      <CardHeader
+        title={
+          <span className="flex items-center gap-2">
+            <Calculator className="size-4 text-accent" /> Steuer-Export
+          </span>
+        }
+        subtitle="Alle Belege eines Jahres auf einen Schlag – für die Steuererklärung oder den Steuerberater"
+      />
       <div className="space-y-4 px-5 py-4 text-sm">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <Field label="Bereich">
@@ -1289,7 +2543,10 @@ function TaxExport() {
             </Select>
           </Field>
           <Field label="Jahr">
-            <Select value={year} onChange={(e) => setYear(Number(e.target.value))}>
+            <Select
+              value={year}
+              onChange={(e) => setYear(Number(e.target.value))}
+            >
               {Array.from({ length: 8 }, (_, i) => year0 + 1 - i).map((y) => (
                 <option key={y} value={y}>
                   {y}
@@ -1308,52 +2565,93 @@ function TaxExport() {
             </Select>
           </Field>
         </div>
-        <a href={href} download className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:bg-accent/90">
+        <a
+          href={href}
+          download
+          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-medium text-white hover:bg-accent/90"
+        >
           <Download className="size-4" /> Steuer-ZIP {year} herunterladen
         </a>
-        <p className="text-xs text-muted">Enthält die Dokumente, eine Übersicht mit den erkannten Beträgen und Summen je Absender. Tipp: Gib steuerrelevanten Belegen das Schlagwort „Steuer“ – oder lege eine Regel an, die das automatisch tut.</p>
+        <p className="text-xs text-muted">
+          Enthält die Dokumente, eine Übersicht mit den erkannten Beträgen und
+          Summen je Absender. Tipp: Gib steuerrelevanten Belegen das Schlagwort
+          „Steuer“ – oder lege eine Regel an, die das automatisch tut.
+        </p>
       </div>
     </Card>
-  )
+  );
 }
 
 const PLACEHOLDERS: [string, string][] = [
-  ['{title}', 'Titel'],
-  ['{correspondent}', 'Absender'],
-  ['{document_type}', 'Art'],
-  ['{created_year}', 'Jahr'],
-  ['{created_month}', 'Monat'],
-  ['{created}', 'Datum'],
-  ['{tag_list}', 'Schlagwörter'],
-  ['{original_name}', 'Dateiname'],
-]
+  ["{title}", "Titel"],
+  ["{correspondent}", "Absender"],
+  ["{document_type}", "Art"],
+  ["{created_year}", "Jahr"],
+  ["{created_month}", "Monat"],
+  ["{created}", "Datum"],
+  ["{tag_list}", "Schlagwörter"],
+  ["{original_name}", "Dateiname"],
+];
 
 /** Vorlage für Speicherpfade mit Live-Vorschau */
-function PathTemplate({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [preview, setPreview] = useState<{ ok: boolean; example?: string; error?: string } | null>(null)
+function PathTemplate({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const [preview, setPreview] = useState<{
+    ok: boolean;
+    example?: string;
+    error?: string;
+  } | null>(null);
   useEffect(() => {
     const t = setTimeout(() => {
-      api<{ ok: boolean; example?: string; error?: string }>('/path-preview', { body: { template: value } })
+      api<{ ok: boolean; example?: string; error?: string }>("/path-preview", {
+        body: { template: value },
+      })
         .then(setPreview)
-        .catch(() => {})
-    }, 250)
-    return () => clearTimeout(t)
-  }, [value])
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [value]);
   return (
-    <Field label="Vorlage" hint="Ordner mit / trennen. Die Dateiendung (.pdf) kommt automatisch dazu.">
-      <Input value={value} onChange={(e) => onChange(e.target.value)} required maxLength={300} className="font-mono text-sm" />
+    <Field
+      label="Vorlage"
+      hint="Ordner mit / trennen. Die Dateiendung (.pdf) kommt automatisch dazu."
+    >
+      <Input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        required
+        maxLength={300}
+        className="font-mono text-sm"
+      />
       <div className="mt-2 flex flex-wrap gap-1">
         {PLACEHOLDERS.map(([p, l]) => (
-          <button key={p} type="button" onClick={() => onChange(value + p)} className="rounded-md border border-line px-1.5 py-0.5 text-xs text-muted hover:border-accent hover:text-fg" title={p}>
+          <button
+            key={p}
+            type="button"
+            onClick={() => onChange(value + p)}
+            className="rounded-md border border-line px-1.5 py-0.5 text-xs text-muted hover:border-accent hover:text-fg"
+            title={p}
+          >
             + {l}
           </button>
         ))}
       </div>
       {preview && (
-        <p className={cx('mt-2 break-all rounded-lg px-3 py-2 text-xs', preview.ok ? 'bg-surface-2 text-muted' : 'bg-bad/10 text-bad')}>
+        <p
+          className={cx(
+            "mt-2 break-all rounded-lg px-3 py-2 text-xs",
+            preview.ok ? "bg-surface-2 text-muted" : "bg-bad/10 text-bad",
+          )}
+        >
           {preview.ok ? (
             <>
-              Beispiel: <span className="font-mono text-fg">{preview.example}</span>
+              Beispiel:{" "}
+              <span className="font-mono text-fg">{preview.example}</span>
             </>
           ) : (
             preview.error
@@ -1361,81 +2659,124 @@ function PathTemplate({ value, onChange }: { value: string; onChange: (v: string
         </p>
       )}
     </Field>
-  )
+  );
 }
 
 /** Ablage-Ordner: lesbare Kopie mit sprechenden Namen (nur ohne Verschlüsselung) */
 function MirrorCard({ space }: { space: Space }) {
-  const { status, reloadSpaces } = useApp()
-  const toast = useToast()
-  const [template, setTemplate] = useState(space.mirror_template)
-  const [busy, setBusy] = useState(false)
-  const available = !!status.ablage?.available
-  const owner = space.role === 'owner'
+  const { status, reloadSpaces } = useApp();
+  const toast = useToast();
+  const [template, setTemplate] = useState(space.mirror_template);
+  const [busy, setBusy] = useState(false);
+  const available = !!status.ablage?.available;
+  const owner = space.role === "owner";
   const save = async (enabled: boolean) => {
-    setBusy(true)
+    setBusy(true);
     try {
-      await api(`/spaces/${space.id}/mirror`, { method: 'PUT', body: { enabled, template } })
-      await reloadSpaces()
-      toast.ok(enabled ? 'Ablage-Ordner wird gefüllt' : 'Ablage-Ordner für diesen Bereich aus')
+      await api(`/spaces/${space.id}/mirror`, {
+        method: "PUT",
+        body: { enabled, template },
+      });
+      await reloadSpaces();
+      toast.ok(
+        enabled
+          ? "Ablage-Ordner wird gefüllt"
+          : "Ablage-Ordner für diesen Bereich aus",
+      );
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     } finally {
-      setBusy(false)
+      setBusy(false);
     }
-  }
+  };
   return (
     <Card>
       <CardHeader
-        title={<span className="flex items-center gap-2"><FolderOpen className="size-4 text-accent" /> Ablage-Ordner</span>}
+        title={
+          <span className="flex items-center gap-2">
+            <FolderOpen className="size-4 text-accent" /> Ablage-Ordner
+          </span>
+        }
         subtitle="Alle Dokumente zusätzlich mit sprechenden Namen in Ordnern – zum Durchklicken am PC oder als Netzlaufwerk. Braucht keinen zusätzlichen Speicherplatz."
-        actions={owner && available && <Switch on={space.mirror} onChange={save} disabled={busy} />}
+        actions={
+          owner &&
+          available && (
+            <Switch on={space.mirror} onChange={save} disabled={busy} />
+          )
+        }
       />
       <div className="space-y-4 px-5 py-4 text-sm">
         {!available ? (
           <p className="text-muted">
-            Nicht verfügbar, weil die Dokumente <strong>verschlüsselt</strong> gespeichert werden – im Ablage-Ordner lägen sie sonst doch lesbar auf der Festplatte. Wer den Ablage-Ordner braucht, kann die Verschlüsselung ausschalten (Einstellungen → Sicherheit) und z. B. die Festplatte selbst verschlüsseln.
+            Nicht verfügbar, weil die Dokumente <strong>verschlüsselt</strong>{" "}
+            gespeichert werden – im Ablage-Ordner lägen sie sonst doch lesbar
+            auf der Festplatte. Wer den Ablage-Ordner braucht, kann die
+            Verschlüsselung ausschalten (Einstellungen → Sicherheit) und z. B.
+            die Festplatte selbst verschlüsseln.
           </p>
         ) : !owner ? (
-          <p className="text-muted">{space.mirror ? 'Eingeschaltet. ' : ''}Nur der Besitzer des Bereichs kann den Ablage-Ordner ein- oder ausschalten.</p>
+          <p className="text-muted">
+            {space.mirror ? "Eingeschaltet. " : ""}Nur der Besitzer des Bereichs
+            kann den Ablage-Ordner ein- oder ausschalten.
+          </p>
         ) : (
           <>
             <PathTemplate value={template} onChange={setTemplate} />
             <div className="flex flex-wrap items-center gap-3">
-              <Button variant="secondary" onClick={() => save(space.mirror)} loading={busy} disabled={template === space.mirror_template}>
+              <Button
+                variant="secondary"
+                onClick={() => save(space.mirror)}
+                loading={busy}
+                disabled={template === space.mirror_template}
+              >
                 Vorlage speichern
               </Button>
-              <p className="text-xs text-muted">Gilt für Dokumente ohne eigenen Speicherpfad. Speicherpfade (oben) legen für einzelne Absender oder Arten etwas anderes fest.</p>
+              <p className="text-xs text-muted">
+                Gilt für Dokumente ohne eigenen Speicherpfad. Speicherpfade
+                (oben) legen für einzelne Absender oder Arten etwas anderes
+                fest.
+              </p>
             </div>
             {status.ablage?.dir && (
               <p className="rounded-lg bg-surface-2 px-3 py-2 text-xs text-muted">
-                Ort auf dem Server: <span className="font-mono text-fg">{status.ablage.dir}/{space.name}</span> – nur zum Lesen gedacht; Änderungen dort nimmt NexoraVault nicht zurück. Freigabe im Netzwerk z. B. per Samba oder als Docker-Volume.
+                Ort auf dem Server:{" "}
+                <span className="font-mono text-fg">
+                  {status.ablage.dir}/{space.name}
+                </span>{" "}
+                – nur zum Lesen gedacht; Änderungen dort nimmt NexoraVault nicht
+                zurück. Freigabe im Netzwerk z. B. per Samba oder als
+                Docker-Volume.
               </p>
             )}
           </>
         )}
       </div>
     </Card>
-  )
+  );
 }
 
 // ---------------------------------------------------------------- Benutzerdefinierte Felder
 
 function FieldsCard({ space }: { space: Space }) {
-  const toast = useToast()
-  const { fields, reload } = useFields(space.id)
-  const [adding, setAdding] = useState(false)
-  const [editing, setEditing] = useState<CustomField | null>(null)
-  const canEdit = space.role !== 'viewer'
+  const toast = useToast();
+  const { fields, reload } = useFields(space.id);
+  const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<CustomField | null>(null);
+  const canEdit = space.role !== "viewer";
   const remove = async (f: CustomField) => {
-    if (!confirmAction(`Feld „${f.name}“ löschen? Die Werte bei allen Dokumenten gehen verloren.`)) return
+    if (
+      !confirmAction(
+        `Feld „${f.name}“ löschen? Die Werte bei allen Dokumenten gehen verloren.`,
+      )
+    )
+      return;
     try {
-      await api(`/spaces/${space.id}/fields/${f.id}`, { method: 'DELETE' })
-      reload()
+      await api(`/spaces/${space.id}/fields/${f.id}`, { method: "DELETE" });
+      reload();
     } catch (e) {
-      toast.error(e)
+      toast.error(e);
     }
-  }
+  };
   return (
     <Card>
       <CardHeader
@@ -1443,27 +2784,49 @@ function FieldsCard({ space }: { space: Space }) {
         subtitle="Eigene Angaben für Dokumente – z. B. Betrag, Garantie bis, Ordner-Nr., Status"
         actions={
           canEdit && (
-            <Button variant="secondary" icon={<Plus className="size-4" />} onClick={() => setAdding(true)}>
+            <Button
+              variant="secondary"
+              icon={<Plus className="size-4" />}
+              onClick={() => setAdding(true)}
+            >
               Feld
             </Button>
           )
         }
       />
       {fields.length === 0 ? (
-        <p className="px-5 py-4 text-sm text-muted">Noch keine Felder. Im Dokument über „Benutzerdefinierte Felder“ hinzufügen.</p>
+        <p className="px-5 py-4 text-sm text-muted">
+          Noch keine Felder. Im Dokument über „Benutzerdefinierte Felder“
+          hinzufügen.
+        </p>
       ) : (
         <ul className="divide-y divide-line">
           {fields.map((f) => (
-            <li key={f.id} className="flex items-center justify-between gap-3 px-5 py-2.5 text-sm">
+            <li
+              key={f.id}
+              className="flex items-center justify-between gap-3 px-5 py-2.5 text-sm"
+            >
               <span className="min-w-0 truncate">
-                {f.name} <span className="text-xs text-muted">· {FIELD_TYPES[f.data_type]}{f.data_type === 'select' ? ` (${f.options.length})` : ''}</span>
+                {f.name}{" "}
+                <span className="text-xs text-muted">
+                  · {FIELD_TYPES[f.data_type]}
+                  {f.data_type === "select" ? ` (${f.options.length})` : ""}
+                </span>
               </span>
               {canEdit && (
                 <span className="flex gap-1">
-                  <Button variant="ghost" onClick={() => setEditing(f)} className="px-2 py-1">
+                  <Button
+                    variant="ghost"
+                    onClick={() => setEditing(f)}
+                    className="px-2 py-1"
+                  >
                     Bearbeiten
                   </Button>
-                  <button onClick={() => remove(f)} className="rounded p-1.5 text-muted hover:text-bad" aria-label={`${f.name} löschen`}>
+                  <button
+                    onClick={() => remove(f)}
+                    className="rounded p-1.5 text-muted hover:text-bad"
+                    aria-label={`${f.name} löschen`}
+                  >
                     <Trash2 className="size-4" />
                   </button>
                 </span>
@@ -1472,33 +2835,62 @@ function FieldsCard({ space }: { space: Space }) {
           ))}
         </ul>
       )}
-      <NewFieldModal open={adding} onClose={() => setAdding(false)} spaceId={space.id} onCreated={() => reload()} />
-      <EditFieldModal field={editing} spaceId={space.id} onClose={() => setEditing(null)} onSaved={() => reload()} />
+      <NewFieldModal
+        open={adding}
+        onClose={() => setAdding(false)}
+        spaceId={space.id}
+        onCreated={() => reload()}
+      />
+      <EditFieldModal
+        field={editing}
+        spaceId={space.id}
+        onClose={() => setEditing(null)}
+        onSaved={() => reload()}
+      />
     </Card>
-  )
+  );
 }
 
-function EditFieldModal({ field, spaceId, onClose, onSaved }: { field: CustomField | null; spaceId: string; onClose: () => void; onSaved: () => void }) {
-  const toast = useToast()
-  const [name, setName] = useState('')
-  const [options, setOptions] = useState('')
+function EditFieldModal({
+  field,
+  spaceId,
+  onClose,
+  onSaved,
+}: {
+  field: CustomField | null;
+  spaceId: string;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const toast = useToast();
+  const [name, setName] = useState("");
+  const [options, setOptions] = useState("");
   useEffect(() => {
     if (field) {
-      setName(field.name)
-      setOptions(field.options.join('\n'))
+      setName(field.name);
+      setOptions(field.options.join("\n"));
     }
-  }, [field])
+  }, [field]);
   const save = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!field) return
+    e.preventDefault();
+    if (!field) return;
     try {
-      await api(`/spaces/${spaceId}/fields/${field.id}`, { method: 'PUT', body: { name, options: options.split('\n').map((o) => o.trim()).filter(Boolean) } })
-      onSaved()
-      onClose()
+      await api(`/spaces/${spaceId}/fields/${field.id}`, {
+        method: "PUT",
+        body: {
+          name,
+          options: options
+            .split("\n")
+            .map((o) => o.trim())
+            .filter(Boolean),
+        },
+      });
+      onSaved();
+      onClose();
     } catch (err) {
-      toast.error(err)
+      toast.error(err);
     }
-  }
+  };
   return (
     <Modal
       open={!!field}
@@ -1517,15 +2909,26 @@ function EditFieldModal({ field, spaceId, onClose, onSaved }: { field: CustomFie
     >
       <form id="edit-field" onSubmit={save} className="space-y-4">
         <Field label="Name">
-          <Input value={name} onChange={(e) => setName(e.target.value)} required />
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            required
+          />
         </Field>
-        {field?.data_type === 'select' && (
+        {field?.data_type === "select" && (
           <Field label="Auswahlmöglichkeiten" hint="Eine pro Zeile">
-            <Textarea rows={5} value={options} onChange={(e) => setOptions(e.target.value)} />
+            <Textarea
+              rows={5}
+              value={options}
+              onChange={(e) => setOptions(e.target.value)}
+            />
           </Field>
         )}
-        <p className="text-xs text-muted">Typ: {field ? FIELD_TYPES[field.data_type] : ''} (lässt sich nicht ändern)</p>
+        <p className="text-xs text-muted">
+          Typ: {field ? FIELD_TYPES[field.data_type] : ""} (lässt sich nicht
+          ändern)
+        </p>
       </form>
     </Modal>
-  )
+  );
 }

@@ -4,9 +4,11 @@ mod audit;
 mod auth;
 mod contracts;
 mod crypto;
+mod dates;
 mod db;
 mod encmode;
 mod deadlines;
+mod detect;
 mod docextra;
 mod documents;
 mod error;
@@ -25,6 +27,7 @@ mod process;
 mod smart;
 mod spaces;
 mod state;
+mod stats;
 mod storage;
 mod users;
 mod update;
@@ -250,6 +253,8 @@ async fn status(State(state): State<AppState>, mut parts: axum::http::request::P
         // Erinnerung „Notfall-Schlüssel sichern“ nur für Admins, nur bei Verschlüsselung
         "key_backup_needed": user.is_admin && encrypted && !keybackup::is_confirmed(&state).await,
         "mail": mail::configured(&state).await,
+        "timezone": features::timezone().0,
+        "timezone_set": features::timezone().1,
     }))
 }
 
@@ -273,6 +278,7 @@ fn router(state: AppState) -> Router {
         .route("/spaces/{id}/members/{user}", put(spaces::set_member).delete(spaces::remove_member))
         .route("/spaces/{id}/meta", get(spaces::meta_all))
         .route("/spaces/{id}/mirror", put(spaces::set_mirror))
+        .route("/spaces/{id}/auto", put(spaces::set_auto))
         .route("/path-preview", post(spaces::path_preview))
         .route("/views", get(views::list).post(views::create))
         .route("/views/{id}", put(views::update).delete(views::delete))
@@ -312,6 +318,7 @@ fn router(state: AppState) -> Router {
         .route("/deadlines/{id}", put(deadlines::update).delete(deadlines::delete))
         .route("/deadlines/{id}/ics", get(deadlines::ics_one))
         .route("/overview", get(deadlines::overview))
+        .route("/stats", get(stats::stats))
         .route("/settings/mail", get(mail::get_settings).put(mail::put_settings))
         .route("/settings/mail/test", post(mail::test))
         .route("/settings/features", get(features::get).put(features::put))

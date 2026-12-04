@@ -62,6 +62,9 @@ body { @apply bg-bg text-fg antialiased; font-feature-settings: "cv11"; -webkit-
 h1, h2, h3 { letter-spacing: -0.015em; }
 ::selection { background: color-mix(in srgb, var(--color-accent) 35%, transparent); }
 * { scrollbar-width: thin; scrollbar-color: var(--color-line) transparent; }
+/* Reiterleisten: wischen/scrollen geht, aber ohne Scrollbalken und Pfeile */
+.no-scrollbar { scrollbar-width: none; overflow-y: hidden; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
 mark { background: color-mix(in srgb, var(--color-accent) 30%, transparent); color: inherit; border-radius: 2px; padding: 0 1px; }
 
 .nv-safe-bottom { padding-bottom: env(safe-area-inset-bottom); }

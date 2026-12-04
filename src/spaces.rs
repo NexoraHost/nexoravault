@@ -22,13 +22,18 @@ pub struct SpaceRow {
     documents: i64,
     mirror: bool,
     mirror_template: String,
+    auto_tags: bool,
+    auto_correspondents: bool,
+    auto_types: bool,
+    auto_paths: bool,
 }
 
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Vec<SpaceRow>>> {
     let rows = sqlx::query_as(
         "SELECT s.id, s.name, m.role,
             (SELECT COUNT(*) FROM space_members x WHERE x.space_id = s.id) AS members,
-            (SELECT COUNT(*) FROM documents d WHERE d.space_id = s.id) AS documents, s.mirror, s.mirror_template
+            (SELECT COUNT(*) FROM documents d WHERE d.space_id = s.id) AS documents, s.mirror, s.mirror_template,
+            s.auto_tags, s.auto_correspondents, s.auto_types, s.auto_paths
          FROM spaces s JOIN space_members m ON m.space_id = s.id AND m.user_id = ?
          ORDER BY s.created_at",
     )
@@ -66,6 +71,39 @@ pub async fn rename(State(state): State<AppState>, user: CurrentUser, Path(id): 
     sqlx::query("UPDATE spaces SET name = ? WHERE id = ?").bind(clean_name(&b.name)?).bind(&id).execute(&state.db).await?;
     crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct AutoBody {
+    tags: bool,
+    correspondents: bool,
+    types: bool,
+    paths: bool,
+}
+
+/// Automatisch zuordnen oder nur von Hand – je Art (Schlagwörter, Absender, Arten, Speicherpfade).
+/// Wer Schlagwörter usw. bearbeiten darf, darf auch das einstellen.
+pub async fn set_auto(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<AutoBody>) -> ApiResult<Json<Value>> {
+    require_space(&state, &user, &id, Role::Editor).await?;
+    sqlx::query("UPDATE spaces SET auto_tags = ?, auto_correspondents = ?, auto_types = ?, auto_paths = ? WHERE id = ?")
+        .bind(b.tags)
+        .bind(b.correspondents)
+        .bind(b.types)
+        .bind(b.paths)
+        .bind(&id)
+        .execute(&state.db)
+        .await?;
+    let detail = format!("Schlagwörter {}, Absender {}, Arten {}, Speicherpfade {}", onoff(b.tags), onoff(b.correspondents), onoff(b.types), onoff(b.paths));
+    crate::audit::log(&state.db, Some(&user.id), Some(&id), "space.auto", &id, &detail).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+fn onoff(v: bool) -> &'static str {
+    if v {
+        "automatisch"
+    } else {
+        "manuell"
+    }
 }
 
 #[derive(Deserialize)]

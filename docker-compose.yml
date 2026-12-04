@@ -12,6 +12,8 @@ services:
       - "127.0.0.1:8090:8090"
     environment:
       NV_PUBLIC_URL: "http://localhost:8090"
+      # Zeitzone des Servers: Uhrzeiten, Fristen und der Nachtmodus richten sich danach
+      TZ: "Europe/Berlin"
       # Dokumente verschlüsselt speichern (Standard). "false" = unverschlüsselt wie Paperless.
       # Gilt nur beim ersten Start. Später umstellen: docker compose stop, dann
       #   docker compose run --rm nexoravault nexoravault encryption on   (bzw. off), dann docker compose up -d

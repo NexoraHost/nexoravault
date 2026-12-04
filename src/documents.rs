@@ -360,6 +360,10 @@ pub struct DocRow {
     storage_path_id: Option<String>,
     storage_path: Option<String>,
     notes: String,
+    /// Erkannte Zeichen
+    chars: i64,
+    /// Fertig, aber mit Hinweis (z. B. kein Text erkannt)
+    has_note: bool,
 }
 
 pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
@@ -381,7 +385,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
             "SELECT COUNT(*) FROM documents d"
         } else {
             "SELECT d.id, d.space_id, s.name AS space_name, d.title, d.correspondent_id, c.name AS correspondent, d.doc_type_id, t.name AS doc_type,
-                    d.doc_date, d.added_at, d.original_name, d.mime, d.size, d.has_thumb, d.status, d.storage_path_id, p.name AS storage_path, substr(d.notes, 1, 300) AS notes,
+                    d.doc_date, d.added_at, d.original_name, d.mime, d.size, d.has_thumb, d.status, d.storage_path_id, p.name AS storage_path, substr(d.notes, 1, 300) AS notes, d.chars, (d.status = 'done' AND d.error <> '') AS has_note,
                     (SELECT group_concat(tag_id) FROM document_tags x WHERE x.document_id = d.id) AS tag_ids, "
         });
         if !count {
@@ -480,6 +484,8 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
                 (Some("doc_type"), _) => format!(" ORDER BY t.name IS NULL, t.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
                 (Some("storage_path"), _) => format!(" ORDER BY p.name IS NULL, p.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
                 (Some("size"), _) => format!(" ORDER BY d.size {}", dir(true)),
+                (Some("chars"), _) => format!(" ORDER BY d.chars {}, d.added_at DESC", dir(true)),
+                (Some("mime"), _) => format!(" ORDER BY d.mime {}, d.added_at DESC", dir(false)),
                 (Some("date"), _) => format!(" ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) {0}, d.added_at {0}", dir(true)),
                 (None | Some(""), Some(t)) => format!(" ORDER BY bm25({t}, 0, 10.0, 1.0, 3.0, 5.0)"),
                 _ => format!(" ORDER BY d.added_at {}", dir(true)),
@@ -785,7 +791,7 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
 
 pub async fn reprocess(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
-    sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0 WHERE id = ?").bind(&id).execute(&state.db).await?;
+    sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1 WHERE id = ?").bind(&id).execute(&state.db).await?;
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.reprocess", &id, "").await;
     state.worker.notify_one();
     Ok(Json(json!({"ok": true})))
@@ -954,7 +960,7 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
                 sqlx::query(&format!("UPDATE documents SET {col} = ?, updated_at = ? WHERE id = ?")).bind(&value).bind(now()).bind(id).execute(&mut *tx).await?;
             }
             "reprocess" => {
-                sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0 WHERE id = ?").bind(id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1 WHERE id = ?").bind(id).execute(&mut *tx).await?;
             }
             "delete" => {
                 let (space, title): (String, String) = sqlx::query_as("SELECT space_id, title FROM documents WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;

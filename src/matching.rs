@@ -310,6 +310,11 @@ pub struct Prediction {
 impl Model {
     fn predict(&self, text: &str) -> Prediction {
         let feats: Vec<u32> = features(text).iter().filter_map(|w| self.vocab.get(w).copied()).collect();
+        // Zu wenig bekannte Wörter (kaum lesbarer Scan, leere Seite): nicht raten – sonst
+        // gewinnt einfach der häufigste Absender
+        if feats.len() < MIN_FEATURES {
+            return Prediction::default();
+        }
         let v = self.vocab.len().max(1);
         let pick = |nb: &Option<Nb>| nb.as_ref().and_then(|nb| nb.predict(&feats, v)).filter(|(c, p)| c != NONE && *p >= MIN_PROB).map(|(c, _)| c);
         Prediction {
@@ -325,6 +330,9 @@ fn cache() -> &'static Cache {
     static C: OnceLock<Cache> = OnceLock::new();
     C.get_or_init(Default::default)
 }
+
+/// So viele bekannte Wörter braucht ein Text mindestens für eine Vorhersage
+const MIN_FEATURES: usize = 3;
 
 /// Höchstens so oft neu lernen, wenn sich etwas geändert hat (schont große Importe).
 /// Dauert das Lernen lange (großes Archiv, kleines Gerät), wird entsprechend seltener gelernt.
@@ -390,7 +398,37 @@ pub struct Assignment {
 }
 
 /// Feste Regeln zuerst, dann der gelernte Vorschlag (nur für Einträge mit „automatisch“).
+/// Was in diesem Bereich automatisch zugeordnet werden darf: (Schlagwörter, Absender, Arten, Speicherpfade)
+pub async fn auto_flags(db: &SqlitePool, space: &str) -> (bool, bool, bool, bool) {
+    sqlx::query_as("SELECT auto_tags, auto_correspondents, auto_types, auto_paths FROM spaces WHERE id = ?")
+        .bind(space)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or((true, true, true, true))
+}
+
+/// Zuordnung nach Regeln und Gelerntem – nur für Arten, die im Bereich auf „automatisch“ stehen.
 pub async fn assign(db: &SqlitePool, space: &str, title: &str, content: &str) -> anyhow::Result<Assignment> {
+    let (tags, corr, types, paths) = auto_flags(db, space).await;
+    let mut out = assign_all(db, space, title, content).await?;
+    if !tags {
+        out.tags.clear();
+    }
+    if !corr {
+        out.correspondent = None;
+    }
+    if !types {
+        out.doc_type = None;
+    }
+    if !paths {
+        out.storage_path = None;
+    }
+    Ok(out)
+}
+
+async fn assign_all(db: &SqlitePool, space: &str, title: &str, content: &str) -> anyhow::Result<Assignment> {
     let text = format!("{title}\n{content}");
     let text: String = text.chars().take(200_000).collect();
     let corr_rules = rules(db, "correspondents", space).await?;
@@ -412,7 +450,10 @@ pub async fn assign(db: &SqlitePool, space: &str, title: &str, content: &str) ->
     .await?;
 
     let any_auto = corr_rules.iter().chain(&type_rules).chain(&tag_rules).any(|r| r.algo == "auto");
-    if any_auto {
+    // Kaum lesbarer Text (unter ~200 Buchstaben): das Gelernte nicht raten lassen – sonst
+    // gewinnt bei Zeichensalat einfach der häufigste Absender
+    let readable = content.chars().filter(|c| c.is_alphabetic()).count() >= 200;
+    if any_auto && readable {
         match predict(db, space, &text).await {
             Ok(p) => {
                 out.correspondent = out.correspondent.or(p.correspondent);
@@ -426,12 +467,18 @@ pub async fn assign(db: &SqlitePool, space: &str, title: &str, content: &str) ->
             Err(e) => tracing::warn!("Klassifikator {space}: {e:#}"),
         }
     }
-    // Noch nichts gelernt: Absender mit „automatisch“ werden am Namen erkannt.
+    // Noch nichts gelernt: Absender mit „automatisch“ werden am Namen erkannt – nur im
+    // Briefkopf und in der Fußzeile. Mitten im Text genannte Firmen („wie mit der Telekom
+    // vereinbart“) sind meist nicht der Absender.
     if out.correspondent.is_none() {
+        let chars: Vec<char> = text.chars().collect();
+        let head: String = chars.iter().take(1500).collect();
+        let tail: String = chars.iter().skip(chars.len().saturating_sub(800).max(1500)).collect();
+        let edges = format!("{head}\n{tail}");
         out.correspondent = corr_rules
             .iter()
             .filter(|r| r.algo == "auto" && r.name.chars().count() >= 3)
-            .filter(|r| word_regex(&r.name, true).is_some_and(|re| re.is_match(&text)))
+            .filter(|r| word_regex(&r.name, true).is_some_and(|re| re.is_match(&edges)))
             .max_by_key(|r| r.name.chars().count())
             .map(|r| r.id.clone());
     }

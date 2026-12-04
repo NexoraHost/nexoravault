@@ -15,7 +15,6 @@ use crate::{
     storage::{self, Variant},
 };
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::Serialize;
 use std::{path::Path, sync::OnceLock, time::Duration};
 use tokio::process::Command;
@@ -67,32 +66,46 @@ async fn worker(state: AppState, slot: usize) {
     loop {
         let f = crate::features::load(&state).await;
         if slot >= crate::features::workers(&f) {
-            let _ = tokio::time::timeout(Duration::from_secs(60), state.worker.notified()).await;
+            // Gerade nicht gebraucht: nicht auf das Signal „neues Dokument“ warten – sonst
+            // fängt dieser ruhende Arbeiter es ab und das Dokument liegt bis zu einer Minute,
+            // bis ein aktiver Arbeiter von selbst nachsieht.
+            tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
         // Atomar übernehmen: Kein Dokument wird von zwei Arbeitern gleichzeitig bearbeitet.
-        // Nachts zusätzlich: Dokumente, deren Texterkennung auf die Nacht verschoben wurde.
-        let night = f.ocr_night && crate::features::night_now();
-        let next: Option<String> = sqlx::query_scalar(
+        // Zusätzlich Dokumente, deren Texterkennung verschoben wurde – sobald sie laut
+        // Einstellung laufen darf (Zeitraum, wenig Last) oder spätestens nach der Wartezeit.
+        let allowed = crate::features::ocr_allowed_now(&f);
+        let cutoff = if f.ocr_max_wait_hours > 0 {
+            (chrono::Utc::now() - chrono::Duration::hours(f.ocr_max_wait_hours as i64)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        } else {
+            String::new()
+        };
+        let next: Option<(String, String, bool)> = sqlx::query_as(
             "UPDATE documents SET status = 'processing', attempts = attempts + 1, needs_ocr = 0
-             WHERE id = (SELECT id FROM documents WHERE status = 'pending' OR (? AND needs_ocr = 1 AND status = 'done') ORDER BY status = 'pending' DESC, added_at LIMIT 1)
-             RETURNING id",
+             WHERE id = (SELECT id FROM documents WHERE status = 'pending' OR (needs_ocr = 1 AND status = 'done' AND (? OR added_at < ? OR ocr_force = 1)) ORDER BY status = 'pending' DESC, added_at LIMIT 1)
+             RETURNING id, added_at, ocr_force",
         )
-        .bind(night)
+        .bind(allowed)
+        .bind(&cutoff)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
-        let Some(id) = next else {
-            let _ = tokio::time::timeout(Duration::from_secs(60), state.worker.notified()).await;
+        let Some((id, added_at, forced)) = next else {
+            // Warten Scans auf Zeitraum oder wenig Last, öfter nachsehen – sonst reicht das
+            // Signal „neues Dokument“ (und zur Sicherheit einmal pro Minute)
+            let check = if f.ocr_schedule == "always" { 60 } else { 15 };
+            let _ = tokio::time::timeout(Duration::from_secs(check), state.worker.notified()).await;
             continue;
         };
+        let ocr_now = allowed || forced || (!cutoff.is_empty() && added_at < cutoff);
         // Eigene Aufgabe: Eine Panik beim Lesen einer Datei trifft nur dieses Dokument.
         let task = tokio::spawn({
             let (state, id) = (state.clone(), id.clone());
-            async move { tokio::time::timeout(Duration::from_secs(1800), process(&state, &id)).await }
+            async move { tokio::time::timeout(Duration::from_secs(1800), process(&state, &id, ocr_now)).await }
         });
         let (status, error) = match task.await {
-            Ok(Ok(Ok(()))) => ("done", String::new()),
+            Ok(Ok(Ok(note))) => ("done", note),
             Ok(Ok(Err(e))) => {
                 tracing::warn!("Dokument {id}: {e:#}");
                 ("failed", format!("{e:#}"))
@@ -103,7 +116,7 @@ async fn worker(state: AppState, slot: usize) {
                 ("failed", "Datei konnte nicht gelesen werden (beschädigt oder ungewöhnliches Format)".to_string())
             }
         };
-        let _ = sqlx::query("UPDATE documents SET status = ?, error = ? WHERE id = ?").bind(status).bind(error.chars().take(500).collect::<String>()).bind(&id).execute(&state.db).await;
+        let _ = sqlx::query("UPDATE documents SET status = ?, error = ?, ocr_force = 0 WHERE id = ?").bind(status).bind(error.chars().take(500).collect::<String>()).bind(&id).execute(&state.db).await;
         // Weitere Arbeiter wecken, falls noch mehr wartet
         state.worker.notify_one();
     }
@@ -144,7 +157,10 @@ fn tool(name: &str, dir: &Path) -> Command {
     cmd
 }
 
-async fn process(state: &AppState, id: &str) -> Result<()> {
+/// Verarbeitet ein Dokument. Ergebnis ist ein Hinweis für den Nutzer (leer = alles gut),
+/// z. B. wenn die Texterkennung nichts lesen konnte – das Dokument ist trotzdem nutzbar.
+/// `ocr_now`: Texterkennung darf jetzt laufen (sonst wird sie laut Einstellung verschoben).
+async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     let (space, mime, name, content, has_archive, doc_date, title, matched): (String, String, String, String, bool, Option<String>, String, bool) =
         sqlx::query_as("SELECT space_id, mime, original_name, content, has_archive, doc_date, title, matched FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
     let mut data = storage::read(state, id, Variant::Original).await?;
@@ -177,9 +193,12 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
     // Kaum Text → Scan oder Foto: Texterkennung. PDFs, die schon Text enthalten (z. B.
     // Rechnungen per E-Mail), brauchen keine – das spart die meiste Rechenzeit.
     let mut deferred = false;
-    if (is_pdf || is_image) && meaningful(&text) < 40 && !has_archive {
-        if f.ocr_night && !crate::features::night_now() && (tools().ocrmypdf || tools().tesseract) {
-            // Sparmodus: Dokument ist sofort sichtbar, der Text kommt heute Nacht
+    let mut ocr_error: Option<String> = None;
+    let needs_ocr = (is_pdf || is_image) && meaningful(&text) < 40 && !has_archive;
+    if needs_ocr {
+        if !ocr_now && (tools().ocrmypdf || tools().tesseract) {
+            // Laut Einstellung später (Zeitraum / wenig Last): Dokument ist sofort sichtbar,
+            // der Text kommt, sobald die Texterkennung laufen darf
             deferred = true;
         } else if tools().ocrmypdf {
             // Vorschaubild schon vorher, damit das Dokument nicht minutenlang ohne Bild dasteht
@@ -190,16 +209,42 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
                     }
                 }
             }
-            match ocrmypdf(state, &input, dir.path(), is_image, ocr_jobs(&f, eco)).await {
-                Ok((pdf, sidecar)) => {
+            match ocrmypdf(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), false).await {
+                Ok((pdf, sidecar, pages)) => {
+                    // Schlecht gelesen (schief, unscharf, kleine Schrift)? Einmal gründlich
+                    // nachlesen: geradeziehen, höher aufgelöst, alle Seiten neu. Kostet nur bei
+                    // schlechten Scans Zeit – gute Dokumente bleiben schnell.
+                    let (mut pdf, mut sidecar, pages) = (pdf, sidecar, pages);
+                    let q = quality(&sidecar);
+                    // Auffällig wenig Text pro Seite (unter ~250 Zeichen) heißt bei einem Brief
+                    // meist: schief oder unscharf, und Teile fehlen
+                    let sparse = meaningful(&sidecar) < 250 * pages;
+                    if q < 0.62 || sparse {
+                        match ocrmypdf(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), true).await {
+                            // Besser = mehr brauchbarer Text (Menge × Qualität), mindestens 10 % mehr
+                            Ok((pdf2, text2, _)) if quality(&text2) >= 0.5 && meaningful(&text2) as f32 * quality(&text2) > meaningful(&sidecar) as f32 * q * 1.1 => {
+                                tracing::info!("Texterkennung {id}: gründlich nachgelesen, Qualität {:.0} % → {:.0} %", q * 100.0, quality(&text2) * 100.0);
+                                pdf = pdf2;
+                                sidecar = text2;
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::debug!("Texterkennung {id}, gründlich: {e:#}"),
+                        }
+                    }
                     if meaningful(&sidecar) > meaningful(&text) {
                         text = sidecar;
                     }
                     archive_pdf = Some(pdf);
                 }
-                Err(e) => tracing::warn!("Texterkennung {id}: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("Texterkennung {id}: {e:#} – versuche es direkt mit tesseract");
+                    ocr_error = Some(format!("{e:#}"));
+                }
             }
-        } else if tools().tesseract {
+        }
+        // Ohne ocrmypdf, wenn es gescheitert ist oder nichts geliefert hat (z. B. Scanner-PDF
+        // mit winziger Textschicht – die Seite überspringt ocrmypdf): direkt mit tesseract lesen
+        if !deferred && tools().tesseract && meaningful(&text) < 40 {
             let ocr = if is_image {
                 tesseract(state, &input).await
             } else if tools().pdftoppm {
@@ -210,7 +255,10 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
             match ocr {
                 Ok(t) if meaningful(&t) > meaningful(&text) => text = t,
                 Ok(_) => {}
-                Err(e) => tracing::warn!("Texterkennung {id}: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("Texterkennung {id}: {e:#}");
+                    ocr_error.get_or_insert(format!("{e:#}"));
+                }
             }
         }
     }
@@ -252,8 +300,9 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
     // Rechenarbeit (Datum, Angaben, Fingerabdruck) im Hintergrund-Thread, nicht im Webserver
     let (text, suggested_date, ex, hash) = {
         let (want_extract, want_similar) = (f.extract, f.similar);
+        let file_name = name.clone();
         tokio::task::spawn_blocking(move || {
-            let suggested_date = if doc_date.is_none() { find_date(&text) } else { doc_date };
+            let suggested_date = if doc_date.is_none() { crate::dates::issue_date(&text, &file_name) } else { doc_date };
             let ex = if want_extract { crate::extract::extract(&text, suggested_date.as_deref()) } else { Default::default() };
             let hash = if want_similar { crate::smart::simhash(&text) } else { None };
             (text, suggested_date, ex, hash)
@@ -278,15 +327,52 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
     // Wartet die Texterkennung auf die Nacht, wird erst danach zugeordnet (dann mit Text).
     // Erst berechnen (nur lesen), dann alles in einem Rutsch schreiben.
     let assign_now = !matched && !deferred;
-    let assignment = if assign_now {
+    let mut assignment = if assign_now {
         crate::matching::assign(&state.db, &space, &title, &text).await.map_err(|e| tracing::warn!("Zuordnung {id}: {e:#}")).ok()
     } else {
         None
+    };
+    let (_, auto_corr, auto_types, _) = crate::matching::auto_flags(&state.db, &space).await;
+    let detected = match &assignment {
+        Some(a) if f.auto_detect && ((auto_corr && a.correspondent.is_none()) || (auto_types && a.doc_type.is_none())) && meaningful(&text) >= 40 => {
+            let own = own_names(state, &space).await;
+            let (t, title2, kind) = (text.clone(), title.clone(), ex.kind.clone());
+            let (want_sender, want_type) = (auto_corr && a.correspondent.is_none(), auto_types && a.doc_type.is_none());
+            tokio::task::spawn_blocking(move || {
+                (want_sender.then(|| crate::detect::sender(&t, &own)).flatten(), want_type.then(|| crate::detect::doc_type(&title2, &t, &kind)).flatten())
+            })
+            .await
+            .unwrap_or((None, None))
+        }
+        _ => (None, None),
     };
 
     // Schreiben: eine Transaktion statt vieler einzelner Schritte, und nacheinander statt
     // gleichzeitig – das spart auf verschlüsselten Datenbanken viel Rechenzeit.
     let _write = state.write_lock.lock().await;
+    // Erkannte Absender/Arten anlegen (oder vorhandene gleichen Namens nehmen). Neu angelegte
+    // stehen auf „automatisch“: Künftige Briefe desselben Absenders werden am Namen erkannt.
+    if let Some(a) = assignment.as_mut() {
+        if let Some(name) = &detected.0 {
+            // Gibt es den Absender schon, nur anders geschrieben (mit/ohne GmbH)? Dann den nehmen.
+            let existing: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM correspondents WHERE space_id = ?").bind(&space).fetch_all(&state.db).await.unwrap_or_default();
+            let known = existing.into_iter().find(|(_, n)| crate::detect::same_company(n, name)).map(|(cid, _)| cid);
+            let found = match known {
+                Some(cid) => Ok((cid, false)),
+                None => crate::spaces::insert_meta_new(&state.db, &space, crate::spaces::Meta::Correspondents, name, None).await,
+            };
+            match found {
+                Ok((cid, _)) => a.correspondent = Some(cid),
+                Err(e) => tracing::warn!("Absender anlegen {id}: {e:?}"),
+            }
+        }
+        if let Some(name) = detected.1 {
+            match crate::spaces::insert_meta_new(&state.db, &space, crate::spaces::Meta::Types, name, None).await {
+                Ok((tid, _)) => a.doc_type = Some(tid),
+                Err(e) => tracing::warn!("Dokumentart anlegen {id}: {e:?}"),
+            }
+        }
+    }
     let mut tx = state.db.begin().await?;
     if let Some(other) = &mark_other {
         sqlx::query("UPDATE documents SET similar_to = ? WHERE id = ? AND similar_to IS NULL").bind(id).bind(other).execute(&mut *tx).await?;
@@ -320,11 +406,72 @@ async fn process(state: &AppState, id: &str) -> Result<()> {
     crate::documents::reindex_conn(&mut tx, id).await?;
     tx.commit().await?;
     crate::mirror::touch(state);
-    Ok(())
+
+    // Scan ohne lesbaren Text: sagen, warum – statt das Dokument stumm leer zu lassen
+    let note = if needs_ocr && !deferred && meaningful(&text) < 40 {
+        if !tools().ocrmypdf && !tools().tesseract {
+            "Kein Text erkannt: Die Texterkennung (ocrmypdf/tesseract) ist nicht installiert.".to_string()
+        } else if let Some(e) = ocr_error {
+            format!("Kein Text erkannt – die Texterkennung ist gescheitert: {}", e.chars().take(300).collect::<String>())
+        } else {
+            "Kein Text erkannt: Das Dokument enthält keine lesbare Schrift (leere Seite, Foto oder sehr unscharf).".to_string()
+        }
+    } else {
+        String::new()
+    };
+    Ok(note)
+}
+
+/// Namen, die in Briefen als Empfänger stehen (Bereich, Mitglieder) – nie als Absender anlegen.
+async fn own_names(state: &AppState, space: &str) -> Vec<String> {
+    let mut names: Vec<String> = sqlx::query_scalar("SELECT name FROM spaces WHERE id = ?").bind(space).fetch_all(&state.db).await.unwrap_or_default();
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT u.username, u.display_name, u.full_name FROM users u JOIN space_members m ON m.user_id = u.id WHERE m.space_id = ?",
+    )
+    .bind(space)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for (u, d, f) in rows {
+        names.extend([u, d, f].into_iter().filter(|n| n.trim().chars().count() >= 3));
+    }
+    names
 }
 
 fn meaningful(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
+}
+
+/// Wie gut ein erkannter Text aussieht (0–1): Anteil der Wörter, die nach echter Sprache
+/// aussehen (Buchstaben mit Vokal, oder Zahlen/Beträge/Daten), statt nach Zeichensalat wie
+/// „lI1|ii,;“. Ordentliche Scans liegen über 0,8, schiefe oder unscharfe deutlich darunter.
+pub fn quality(text: &str) -> f32 {
+    let mut good = 0usize;
+    let mut total = 0usize;
+    for w in text.split_whitespace().take(5000) {
+        let w = w.trim_matches(|c: char| ".,;:!?()[]{}\"'„“‚‘«»-–—/".contains(c));
+        if w.is_empty() {
+            continue;
+        }
+        total += 1;
+        let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+        let digits = w.chars().filter(|c| c.is_ascii_digit()).count();
+        let len = w.chars().count();
+        let vowel = w.chars().any(|c| "aeiouäöüyAEIOUÄÖÜY".contains(c));
+        let is_word = letters == len && (len == 1 && "aAI&".contains(w) || len >= 2 && vowel && len <= 40);
+        // Zahlen, Beträge, Daten, Nummern wie RE-2024-001 oder 12,50 €
+        let is_number = digits > 0 && w.chars().all(|c| c.is_alphanumeric() || ".,-/%€:".contains(c)) && digits * 2 >= len.saturating_sub(letters.min(4));
+        // Wörter mit Bindestrich oder Großbuchstaben-Kürzel (GmbH, IBAN, E-Mail)
+        let is_compound = letters >= 2 && vowel && w.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '@');
+        if is_word || is_number || is_compound {
+            good += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        good as f32 / total as f32
+    }
 }
 
 async fn pdftotext(pdf: &Path, dir: &Path) -> Result<String> {
@@ -344,20 +491,34 @@ async fn extract_pdf_text(data: Vec<u8>) -> String {
 /// (Sparmodus höchstens 2). Läuft mit niedriger Priorität, bremst also nichts anderes aus.
 fn ocr_jobs(f: &crate::features::Features, eco: bool) -> usize {
     let cpus = crate::features::machine().1.max(1);
-    if eco {
-        cpus.min(2)
-    } else {
-        (cpus / crate::features::workers(f).max(1)).clamp(1, 8)
-    }
+    let jobs = if eco { cpus.min(2) } else { (cpus / crate::features::workers(f).max(1)).clamp(1, 8) };
+    // Was andere Programme gerade brauchen, bleibt frei – so bleibt der Server auch unter Last
+    // flüssig, und bei wenig Last wird mit voller Kraft gelesen.
+    let busy = crate::features::cpu_busy() as usize;
+    let free = (cpus * (100 - busy.min(100))).div_ceil(100).max(1);
+    jobs.min(free).max(1)
 }
 
-async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize) -> Result<(Vec<u8>, String)> {
-    let out = dir.join("ocr.pdf");
-    let sidecar = dir.join("ocr.txt");
+/// `thorough`: zweiter Versuch für schlecht gelesene Scans – alle Seiten neu, geradegezogen
+/// und für die Erkennung höher aufgelöst.
+/// Ergebnis: (durchsuchbares PDF, Text, Seitenzahl)
+async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, thorough: bool) -> Result<(Vec<u8>, String, usize)> {
+    let suffix = if thorough { "2" } else { "" };
+    let out = dir.join(format!("ocr{suffix}.pdf"));
+    let sidecar = dir.join(format!("ocr{suffix}.txt"));
     let mut cmd = tool("ocrmypdf", dir);
-    // Bewusst ohne --deskew und --optimize: kosten je Seite mehrere Sekunden, machen die Datei
-    // bis zu dreimal so groß und bringen für die Suche nichts (gemessen mit ocrmypdf 14).
-    cmd.arg("-l").arg(&state.cfg.ocr_languages).args(["--rotate-pages", "--skip-text", "--output-type", "pdf", "--optimize", "0", "--quiet"]);
+    // Normalerweise ohne --deskew und --optimize: kosten je Seite mehrere Sekunden, machen die
+    // Datei bis zu dreimal so groß und bringen bei ordentlichen Scans nichts (gemessen mit
+    // ocrmypdf 14). Handyfotos sind dagegen fast immer schief – dort lohnt das Geradeziehen.
+    cmd.arg("-l").arg(&state.cfg.ocr_languages).args(["--rotate-pages", "--output-type", "pdf", "--optimize", "0", "--quiet"]);
+    if thorough {
+        cmd.args(["--force-ocr", "--deskew", "--oversample", "400"]);
+    } else {
+        cmd.arg("--skip-text");
+        if is_image {
+            cmd.arg("--deskew");
+        }
+    }
     if is_image {
         cmd.args(["--image-dpi", "300"]);
     }
@@ -368,14 +529,17 @@ async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jo
         anyhow::bail!("ocrmypdf: {}", String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("Fehler"));
     }
     let pdf = tokio::fs::read(&out).await?;
-    let text = tokio::fs::read_to_string(&sidecar).await.unwrap_or_default().replace("[OCR skipped on page(s) ", "").replace('\u{c}', "\n");
-    Ok((pdf, text))
+    let raw = tokio::fs::read_to_string(&sidecar).await.unwrap_or_default();
+    // Seiten sind im Text durch Seitenvorschub getrennt
+    let pages = raw.trim_end_matches('\u{c}').matches('\u{c}').count() + 1;
+    let text = raw.replace("[OCR skipped on page(s) ", "").replace('\u{c}', "\n");
+    Ok((pdf, text, pages))
 }
 
 async fn tesseract(state: &AppState, input: &Path) -> Result<String> {
     let dir = input.parent().unwrap_or(Path::new("/tmp"));
     let output = tool("tesseract", dir).arg(input).arg("stdout").arg("-l").arg(&state.cfg.ocr_languages).kill_on_drop(true).output().await?;
-    anyhow::ensure!(output.status.success(), "tesseract fehlgeschlagen");
+    anyhow::ensure!(output.status.success(), "tesseract: {}", String::from_utf8_lossy(&output.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("Fehler"));
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
@@ -412,65 +576,23 @@ async fn thumbnail(pdf: &Path, dir: &Path) -> Result<Vec<u8>> {
     Ok(tokio::fs::read(prefix.with_extension("png")).await?)
 }
 
-/// Erstes plausibles Datum im Text (31.12.2024, 31. Dezember 2024, 2024-12-31).
+/// Erstes Datum in einem kurzen Ausschnitt (z. B. direkt hinter „Vertragsbeginn“).
+/// Für das Datum eines ganzen Dokuments: [`crate::dates::issue_date`].
 pub fn find_date(text: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})|(\d{1,2})\.\s?(januar|februar|märz|maerz|april|mai|juni|juli|august|september|oktober|november|dezember)\s+(\d{4})|(\d{4})-(\d{2})-(\d{2}))\b").expect("Regex")
-    });
-    let max_year = chrono::Utc::now().year_ce().1 as i32 + 1;
-    // An einer Zeichengrenze abschneiden (Bytegrenze könnte mitten in einem Umlaut liegen)
-    let end = text.char_indices().nth(20_000).map_or(text.len(), |(i, _)| i);
-    for c in re.captures_iter(&text[..end]) {
-        let (d, m, y) = if let (Some(d), Some(m), Some(y)) = (c.get(1), c.get(2), c.get(3)) {
-            (d.as_str().parse().ok(), m.as_str().parse().ok(), y.as_str().parse().ok())
-        } else if let (Some(d), Some(m), Some(y)) = (c.get(4), c.get(5), c.get(6)) {
-            let month = match m.as_str().to_lowercase().as_str() {
-                "januar" => 1,
-                "februar" => 2,
-                "märz" | "maerz" => 3,
-                "april" => 4,
-                "mai" => 5,
-                "juni" => 6,
-                "juli" => 7,
-                "august" => 8,
-                "september" => 9,
-                "oktober" => 10,
-                "november" => 11,
-                _ => 12,
-            };
-            (d.as_str().parse().ok(), Some(month), y.as_str().parse().ok())
-        } else if let (Some(y), Some(m), Some(d)) = (c.get(7), c.get(8), c.get(9)) {
-            (d.as_str().parse().ok(), m.as_str().parse().ok(), y.as_str().parse().ok())
-        } else {
-            continue;
-        };
-        let (Some(d), Some(m), Some(y)) = (d, m, y) else { continue };
-        if !(1990..=max_year).contains(&y) {
-            continue;
-        }
-        if let Some(date) = chrono::NaiveDate::from_ymd_opt(y, m, d) {
-            return Some(date.format("%Y-%m-%d").to_string());
-        }
-    }
-    None
+    crate::dates::first(text)
 }
 
-use chrono::Datelike;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn dates() {
-        assert_eq!(find_date("Rechnung vom 03.11.2025, fällig 17.11.2025").as_deref(), Some("2025-11-03"));
-        assert_eq!(find_date("Berlin, 1. März 2024").as_deref(), Some("2024-03-01"));
-        // Umlaut genau an der Schnittgrenze darf nicht abstürzen
-        let tricky = format!("{}ä 01.02.2024", "x".repeat(19_999));
-        assert_eq!(find_date(&tricky), None);
-        assert_eq!(find_date("Stand 2023-07-15").as_deref(), Some("2023-07-15"));
-        assert_eq!(find_date("Kundennr. 12.34.5678 und 31.02.2024"), None);
-        assert_eq!(find_date("kein Datum"), None);
+    fn text_quality() {
+        let good = "Stadtwerke Musterstadt GmbH Rechnung Nr. RE-2024-00003 vom 25.01.2024 Gesamtbetrag 278,69 EUR Bitte überweisen Sie den Betrag bis zum 28.01.2024";
+        let bad = "lI1| ii,; :: rnrn ¦ll Il1 ~~ ^^ ;ii; |l| ff1l ,,, ■■ lll 1I1I ' ° rnm";
+        assert!(quality(good) > 0.85, "{}", quality(good));
+        assert!(quality(bad) < 0.4, "{}", quality(bad));
     }
+
 }

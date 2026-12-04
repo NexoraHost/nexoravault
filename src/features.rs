@@ -43,16 +43,53 @@ pub struct Features {
     /// Dokumente aus E-Mail-Postfächern abholen (IMAP, mit Regeln)
     #[serde(default = "yes")]
     pub mail_import: bool,
+    /// Absender und Dokumentart selbst aus dem Text erkennen und bei Bedarf neu anlegen
+    #[serde(default = "yes")]
+    pub auto_detect: bool,
     /// Regelmäßig auf GitHub nach einer neuen Version sehen (überträgt keine Daten)
     #[serde(default = "yes")]
     pub update_check: bool,
     /// Leistung: auto | eco | normal
     #[serde(default = "auto")]
     pub power: String,
-    /// Texterkennung (aufwendig) nur nachts zwischen 22 und 6 Uhr
-    #[serde(default)]
+    /// Alt (bis 0.2.1): Texterkennung nur nachts 22–6 Uhr. Wird beim Laden in
+    /// `ocr_schedule = "window"` umgewandelt.
+    #[serde(default, skip_serializing)]
     pub ocr_night: bool,
+    /// Wann gescannte Dokumente gelesen werden:
+    /// always (sofort) | window (im Zeitraum) | idle (bei wenig Last) | window_or_idle
+    #[serde(default = "always")]
+    pub ocr_schedule: String,
+    /// Zeitraum, volle Stunden in Server-Zeit (über Mitternacht möglich: 22 → 6)
+    #[serde(default = "h22")]
+    pub ocr_from: u32,
+    #[serde(default = "h6")]
+    pub ocr_to: u32,
+    /// „Wenig Last“: andere Programme brauchen weniger als so viel Prozent der Rechenleistung
+    #[serde(default = "p30")]
+    pub ocr_idle_percent: u32,
+    /// Spätestens nach so vielen Stunden wird trotzdem gelesen (0 = nie erzwingen)
+    #[serde(default = "h24")]
+    pub ocr_max_wait_hours: u32,
 }
+
+fn always() -> String {
+    "always".into()
+}
+fn h22() -> u32 {
+    22
+}
+fn h6() -> u32 {
+    6
+}
+fn p30() -> u32 {
+    30
+}
+fn h24() -> u32 {
+    24
+}
+
+pub const SCHEDULES: &[&str] = &["always", "window", "idle", "window_or_idle"];
 
 impl Default for Features {
     fn default() -> Self {
@@ -62,7 +99,13 @@ impl Default for Features {
 
 pub async fn load(state: &AppState) -> Features {
     let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'features'").fetch_optional(&state.db).await.ok().flatten();
-    raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default()
+    let mut f: Features = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+    // Alte Einstellung „nur nachts“ übernehmen
+    if f.ocr_night && f.ocr_schedule == "always" {
+        f.ocr_schedule = "window".into();
+        f.ocr_night = false;
+    }
+    f
 }
 
 /// Rechner-Ausstattung: Arbeitsspeicher (MB) und Prozessorkerne
@@ -105,11 +148,104 @@ pub fn workers(f: &Features) -> usize {
     }
 }
 
-/// Liegt jetzt im Nachtfenster (22–6 Uhr, Ortszeit)?
-pub fn night_now() -> bool {
+/// Zeitzone des Servers: Name (z. B. „Europe/Berlin“) und ob sie ausdrücklich gesetzt ist.
+/// Docker-Container ohne `TZ` laufen auf UTC – dann zeigt die Weboberfläche die Zeit des
+/// Browsers, statt alles eine Stunde daneben.
+pub fn timezone() -> (String, bool) {
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim_start_matches(':').trim().to_string();
+        if !tz.is_empty() {
+            return (tz.trim_start_matches("/usr/share/zoneinfo/").to_string(), true);
+        }
+    }
+    if let Ok(tz) = std::fs::read_to_string("/etc/timezone") {
+        let tz = tz.trim().to_string();
+        if !tz.is_empty() {
+            return (tz, true);
+        }
+    }
+    if let Ok(link) = std::fs::read_link("/etc/localtime") {
+        let link = link.display().to_string();
+        if let Some((_, name)) = link.split_once("zoneinfo/") {
+            return (name.to_string(), true);
+        }
+    }
+    ("UTC".to_string(), false)
+}
+
+/// Liegt die Stunde im Zeitraum? `from == to` heißt rund um die Uhr; über Mitternacht geht auch.
+pub fn hour_in(h: u32, from: u32, to: u32) -> bool {
+    if from == to {
+        true
+    } else if from < to {
+        (from..to).contains(&h)
+    } else {
+        h >= from || h < to
+    }
+}
+
+/// Liegt jetzt (Server-Zeit) im eingestellten Zeitraum?
+pub fn in_window(f: &Features) -> bool {
     use chrono::Timelike;
-    let h = chrono::Local::now().hour();
-    !(6..22).contains(&h)
+    hour_in(chrono::Local::now().hour(), f.ocr_from % 24, f.ocr_to % 24)
+}
+
+// ---------------------------------------------------------------- Auslastung
+
+/// Wie stark andere Programme den Prozessor gerade auslasten (0–100), gemessen über die
+/// letzten Sekunden aus /proc/stat. Zählt nicht mit: Leerlauf, Warten auf die Festplatte und
+/// Prozesse mit niedriger Priorität – also auch unsere eigene Texterkennung nicht. So sieht
+/// NexoraVault, ob *andere* den Server brauchen, und bremst sich nicht selbst aus.
+pub fn cpu_busy() -> u32 {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static LAST: Mutex<Option<(Instant, [u64; 2], u32)>> = Mutex::new(None);
+    let Some(now) = read_stat() else { return 0 };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        // Höchstens alle 2 Sekunden neu rechnen, sonst ist der Abstand zu kurz
+        Some((at, _, pct)) if at.elapsed().as_secs_f32() < 2.0 => pct,
+        Some((_, prev, _)) => {
+            let (busy, total) = (now[0].saturating_sub(prev[0]), now[1].saturating_sub(prev[1]));
+            let pct = if total == 0 { 0 } else { ((busy * 100) / total).min(100) as u32 };
+            *last = Some((Instant::now(), now, pct));
+            pct
+        }
+        None => {
+            // Erste Messung: kurz warten für einen Vergleichswert
+            drop(last);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let Some(next) = read_stat() else { return 0 };
+            let (busy, total) = (next[0].saturating_sub(now[0]), next[1].saturating_sub(now[1]));
+            let pct = if total == 0 { 0 } else { ((busy * 100) / total).min(100) as u32 };
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), next, pct));
+            pct
+        }
+    }
+}
+
+/// (beschäftigt, gesamt) in Ticks: beschäftigt = user + system + irq + softirq + steal
+fn read_stat() -> Option<[u64; 2]> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    if v.len() < 8 {
+        return None;
+    }
+    // user nice system idle iowait irq softirq steal
+    let busy = v[0] + v[2] + v[5] + v[6] + v[7];
+    let total: u64 = v[..8].iter().sum();
+    Some([busy, total])
+}
+
+/// Darf die (aufwendige) Texterkennung jetzt laufen?
+pub fn ocr_allowed_now(f: &Features) -> bool {
+    match f.ocr_schedule.as_str() {
+        "window" => in_window(f),
+        "idle" => cpu_busy() < f.ocr_idle_percent.clamp(5, 95),
+        "window_or_idle" => in_window(f) || cpu_busy() < f.ocr_idle_percent.clamp(5, 95),
+        _ => true,
+    }
 }
 
 pub async fn get(State(state): State<AppState>, _u: CurrentUser) -> ApiResult<Json<Value>> {
@@ -118,12 +254,30 @@ pub async fn get(State(state): State<AppState>, _u: CurrentUser) -> ApiResult<Js
     Ok(Json(json!({
         "features": f,
         "machine": {"memory_mb": mem, "cpus": cpus, "power": effective_power(&f), "workers": workers(&f)},
+        // Für die Anzeige „jetzt gerade“ in den Einstellungen
+        "ocr": {
+            "busy_percent": cpu_busy(),
+            "allowed_now": ocr_allowed_now(&f),
+            "waiting": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1").fetch_one(&state.db).await.unwrap_or(0),
+        },
     })))
 }
 
 pub async fn put(State(state): State<AppState>, _a: AdminUser, Json(f): Json<Features>) -> ApiResult<Json<Value>> {
     if !["auto", "eco", "normal"].contains(&f.power.as_str()) {
         return Err(bad("Unbekannter Leistungsmodus"));
+    }
+    if !SCHEDULES.contains(&f.ocr_schedule.as_str()) {
+        return Err(bad("Unbekannte Einstellung für die Texterkennung"));
+    }
+    if f.ocr_from > 23 || f.ocr_to > 23 {
+        return Err(bad("Zeitraum: Stunden von 0 bis 23"));
+    }
+    if !(5..=95).contains(&f.ocr_idle_percent) {
+        return Err(bad("Auslastung: 5 bis 95 %"));
+    }
+    if f.ocr_max_wait_hours > 24 * 14 {
+        return Err(bad("Höchstens 14 Tage warten"));
     }
     sqlx::query("INSERT INTO settings (key, value) VALUES ('features', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
         .bind(serde_json::to_string(&f).map_err(anyhow::Error::from)?)
@@ -132,4 +286,22 @@ pub async fn put(State(state): State<AppState>, _a: AdminUser, Json(f): Json<Fea
     // Verarbeitung aufwecken (Anzahl gleichzeitiger Dokumente, Nachtmodus)
     state.worker.notify_waiters();
     Ok(Json(json!({"ok": true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows() {
+        assert!(hour_in(23, 22, 6) && hour_in(3, 22, 6) && !hour_in(6, 22, 6) && !hour_in(12, 22, 6));
+        assert!(hour_in(13, 12, 14) && !hour_in(14, 12, 14));
+        assert!(hour_in(5, 8, 8));
+        // Alte Einstellung „nur nachts“ wird zum Zeitraum 22–6
+        let f: Features = serde_json::from_str(r#"{"ocr_night": true}"#).unwrap();
+        assert!(f.ocr_night && f.ocr_schedule == "always" && f.ocr_from == 22 && f.ocr_to == 6);
+        let out = serde_json::to_string(&f).unwrap();
+        assert!(!out.contains("ocr_night"));
+        assert!(cpu_busy() <= 100);
+    }
 }
