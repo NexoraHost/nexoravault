@@ -182,6 +182,14 @@ pub fn render(template: &str, d: &Doc) -> String {
         .join("/")
 }
 
+/// Ordner eines Dokuments ohne Dateinamen, z. B. `["Stadtwerke München", "2025"]` –
+/// für die Ordner-Ansicht in der Oberfläche (geht auch verschlüsselt, es sind nur Angaben).
+pub fn folders(template: &str, d: &Doc) -> Vec<String> {
+    let mut parts: Vec<String> = render(template, d).split('/').map(String::from).collect();
+    parts.pop();
+    parts
+}
+
 /// Beispiel für die Vorschau im Editor
 pub fn example(template: &str) -> Result<String, String> {
     validate(template)?;

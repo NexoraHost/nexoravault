@@ -25,20 +25,23 @@ export default function Manage() {
     next.set('kind', k)
     setParams(next, { replace: true })
   }
-  const current = KINDS.find((k) => k.id === kind)!
+  // Speicherpfade wirken nur auf den Ablage-Ordner – sonst gar nicht erst zeigen
+  const kinds = KINDS.filter((k) => k.id !== 'paths' || space.mirror || (meta?.paths.length ?? 0) > 0)
+  const current = kinds.find((k) => k.id === kind) ?? kinds[0]
+  const shown = current.id
   return (
     <>
-      <PageHeader title="Verwalten" subtitle="Tags, Absender, Dokumentarten und Speicherpfade – mit Regeln, wann sie automatisch vergeben werden." />
+      <PageHeader title="Verwalten" subtitle="Tags, Absender und Dokumentarten – und wann NexoraVault sie automatisch vergibt." />
       <div className="max-w-4xl space-y-4">
         {picker}
         <div className="grid grid-cols-2 gap-1 rounded-lg border border-line p-1 sm:flex">
-          {KINDS.map((k) => (
+          {kinds.map((k) => (
             <button
               key={k.id}
               onClick={() => go(k.id)}
               className={cx(
                 'flex shrink-0 items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium',
-                kind === k.id ? 'bg-surface-2 text-fg' : 'text-muted hover:text-fg',
+                shown === k.id ? 'bg-surface-2 text-fg' : 'text-muted hover:text-fg',
               )}
             >
               <k.icon className="size-4" />
@@ -51,27 +54,27 @@ export default function Manage() {
           <Loading />
         ) : (
           <MetaList
-            key={space.id + kind}
+            key={space.id + shown}
             tall
             title={current.label}
             subtitle={
-              kind === 'tags'
+              shown === 'tags'
                 ? space.role === 'owner'
                   ? 'Gelten in allen deinen Bereichen – einmal anlegen reicht'
                   : 'Gehören zu diesem geteilten Bereich'
-                : kind === 'paths'
-                  ? 'In welchem Ordner und unter welchem Namen Dokumente im Ablage-Ordner liegen'
+                : shown === 'paths'
+                  ? 'Nur für den Ablage-Ordner: abweichender Ordner für bestimmte Dokumente. Ohne Eintrag gilt der Ordner-Aufbau des Bereichs.'
                   : undefined
             }
             spaceId={space.id}
-            kind={kind}
-            items={meta[kind]}
+            kind={shown}
+            items={meta[shown]}
             onChange={() => {
-              if (kind === 'tags') invalidateMeta()
+              if (shown === 'tags') invalidateMeta()
               reload()
             }}
             canEdit={canEdit}
-            everywhere={kind === 'tags' && space.role === 'owner'}
+            everywhere={shown === 'tags' && space.role === 'owner'}
           />
         )}
       </div>

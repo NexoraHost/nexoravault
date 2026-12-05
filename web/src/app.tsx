@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
 import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2 } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
-import { Button, cx, Loading, Select, ToastProvider, useToast } from './ui'
+import { Button, cx, Loading, Modal, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
 import Overview from './pages/Overview'
 import Documents from './pages/Documents'
@@ -28,6 +28,8 @@ interface Ctx {
   reloadMe: () => Promise<void>
   /** Bereich für neue Einträge: der gewählte oder der erste bearbeitbare */
   targetSpace: Space | undefined
+  /** Beim Hochladen wird nach dem Bereich gefragt („Alle Bereiche“ gewählt) */
+  mustPick: boolean
   uploadFiles: (files: File[], spaceId?: string) => Promise<string[]>
   uploading: number | null
   /** Erhöht sich nach jedem Upload – Listen laden dann neu. */
@@ -171,9 +173,13 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
 
   const targetSpace = useMemo(() => spaces.find((s) => s.id === space && s.role !== 'viewer') ?? spaces.find((s) => s.role !== 'viewer'), [spaces, space])
 
-  const uploadFiles = useCallback(
-    async (files: File[], spaceId?: string) => {
-      const sid = spaceId ?? targetSpace?.id
+  const writable = useMemo(() => spaces.filter((s) => s.role !== 'viewer'), [spaces])
+  // „Alle Bereiche“ gewählt und mehrere möglich → vor dem Hochladen fragen, wohin
+  const mustPick = writable.length > 1 && !writable.some((s) => s.id === space)
+  const [ask, setAsk] = useState<{ files: File[]; done: (ids: string[]) => void } | null>(null)
+
+  const doUpload = useCallback(
+    async (files: File[], sid: string | undefined) => {
       if (!sid || files.length === 0) {
         toast.error('Kein Bereich mit Schreibrechten vorhanden')
         return []
@@ -183,7 +189,8 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
         const res = await upload(sid, files, setUploading)
         const dups = res.files.filter((f) => f.duplicate).length
         const created = res.files.length - dups
-        toast.ok(created === 1 ? 'Dokument hochgeladen – Text wird erkannt' : `${created} Dokumente hochgeladen${dups ? `, ${dups} waren schon vorhanden` : ''}`)
+        const into = spaces.length > 1 ? ` in „${spaces.find((s) => s.id === sid)?.name ?? ''}“` : ''
+        toast.ok(created === 1 ? `Dokument${into} hochgeladen – Text wird erkannt` : `${created} Dokumente${into} hochgeladen${dups ? `, ${dups} waren schon vorhanden` : ''}`)
         if (created === 0 && dups) toast.ok('Diese Datei ist schon vorhanden')
         setRevision((r) => r + 1)
         return res.files.map((f) => f.id)
@@ -194,8 +201,21 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
         setUploading(null)
       }
     },
-    [targetSpace, toast],
+    [spaces, toast],
   )
+  const uploadFiles = useCallback(
+    async (files: File[], spaceId?: string) => {
+      if (!spaceId && mustPick && files.length) return new Promise<string[]>((done) => setAsk({ files, done }))
+      return doUpload(files, spaceId ?? targetSpace?.id)
+    },
+    [mustPick, doUpload, targetSpace],
+  )
+  const closeAsk = useCallback(() => {
+    setAsk((a) => {
+      a?.done([])
+      return null
+    })
+  }, [])
 
   // Datei irgendwo ins Fenster ziehen
   useEffect(() => {
@@ -231,7 +251,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
     }
   }, [uploadFiles])
 
-  const ctx: Ctx = { me, status, spaces, space, setSpace, reloadSpaces, reloadMe, targetSpace, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
+  const ctx: Ctx = { me, status, spaces, space, setSpace, reloadSpaces, reloadMe, targetSpace, mustPick, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
 
   return (
     <AppCtx.Provider value={ctx}>
@@ -272,10 +292,30 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
           <div className="rounded-2xl border-2 border-dashed border-accent bg-surface px-10 py-8 text-center shadow-2xl">
             <UploadIcon className="mx-auto mb-3 size-8 text-accent" />
             <p className="font-semibold">Loslassen zum Hochladen</p>
-            <p className="mt-1 text-sm text-muted">in „{targetSpace?.name ?? '–'}“</p>
+            {!mustPick && spaces.length > 1 && <p className="mt-1 text-sm text-muted">in „{targetSpace?.name ?? '–'}“</p>}
           </div>
         </div>
       )}
+      <Modal open={!!ask} onClose={closeAsk} title={ask && ask.files.length > 1 ? `${ask.files.length} Dateien – in welchen Bereich?` : 'In welchen Bereich?'}>
+        <div className="space-y-2">
+          {writable.map((s) => (
+            <button
+              key={s.id}
+              onClick={() => {
+                const a = ask
+                setAsk(null)
+                if (a) doUpload(a.files, s.id).then(a.done)
+              }}
+              className="flex w-full items-center gap-3 rounded-lg border border-line px-4 py-3 text-left hover:border-accent hover:bg-surface-2"
+            >
+              <FolderLock className="size-4 shrink-0 text-accent" />
+              <span className="flex-1 font-medium">{s.name}</span>
+              <span className="text-xs text-muted">{s.members > 1 ? `geteilt · ` : ''}{s.documents} {s.documents === 1 ? 'Dokument' : 'Dokumente'}</span>
+            </button>
+          ))}
+        </div>
+        <p className="mt-3 text-xs text-muted">Tipp: Wählst du links einen Bereich aus, landet alles ohne Nachfrage direkt dort.</p>
+      </Modal>
       {uploading !== null && (
         <div className="fixed inset-x-0 top-0 z-[60] h-1 bg-surface-2">
           <div className="h-full bg-accent transition-all" style={{ width: `${Math.max(uploading, 5)}%` }} />
@@ -322,7 +362,7 @@ function SpacePicker({ className }: { className?: string }) {
 }
 
 function UploadButtons({ compact }: { compact?: boolean }) {
-  const { uploadFiles, uploading } = useApp()
+  const { uploadFiles, uploading, spaces, targetSpace, mustPick } = useApp()
   const nav = useNavigate()
   const fileRef = useRef<HTMLInputElement>(null)
   const pick = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -339,6 +379,9 @@ function UploadButtons({ compact }: { compact?: boolean }) {
       <Button variant="secondary" icon={<Camera className="size-4" />} onClick={() => nav('/scan')} className={cx(compact ? 'px-3' : 'w-full', 'md:hidden')} aria-label="Scannen">
         {compact ? <span className="hidden min-[400px]:inline">Scannen</span> : 'Scannen'}
       </Button>
+      {!compact && spaces.length > 1 && (
+        <p className="px-1 text-center text-[11px] text-muted">{mustPick ? 'Du wählst beim Hochladen den Bereich' : `landet in „${targetSpace?.name}“`}</p>
+      )}
     </div>
   )
 }
@@ -353,6 +396,8 @@ function SpaceList() {
     if (!['/contracts', '/deadlines'].some((p) => pathname.startsWith(p))) nav('/documents')
   }
   const item = (active: boolean) => cx('flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-sm transition-colors', active ? 'bg-surface-2 text-fg' : 'text-muted hover:bg-surface-2/60 hover:text-fg')
+  // Allein mit einem Bereich: nichts zu wählen – die Liste würde nur verwirren
+  if (spaces.length < 2 && spaces.every((s) => s.members <= 1)) return null
   return (
     <div>
       <div className="mb-1 flex items-center justify-between px-3 text-[11px] font-semibold uppercase tracking-wide text-muted">

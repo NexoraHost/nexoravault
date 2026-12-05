@@ -265,7 +265,7 @@ function AssignTab() {
       <Card>
         <CardHeader title="Automatisch oder von Hand" subtitle="Was NexoraVault bei neuen Dokumenten in diesem Bereich selbst zuordnen darf. Von Hand ändern geht immer." />
         <ul className="divide-y divide-line">
-          {AUTO_KINDS.map((k) => {
+          {AUTO_KINDS.filter((k) => k.key !== "paths" || space.mirror).map((k) => {
             const on = space[k.field] as boolean;
             return (
               <li key={k.key} className="flex flex-col gap-2 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
@@ -301,7 +301,7 @@ function AssignTab() {
         className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4 text-sm hover:border-accent/50"
       >
         <span>
-          <span className="block font-medium">Tags, Absender, Dokumentarten und Speicherpfade</span>
+          <span className="block font-medium">Tags, Absender und Dokumentarten</span>
           <span className="block text-xs text-muted">anlegen, umbenennen, Regeln festlegen – jetzt unter „Verwalten“</span>
         </span>
         <ArrowRight className="size-4 shrink-0 text-muted" />
@@ -674,9 +674,12 @@ function Spaces() {
           Neuer Bereich
         </Button>
         <p className="mt-3 text-xs text-muted">
-          Bereiche trennen Dokumente und Verträge – z. B. privat, gemeinsam mit
-          der Familie oder für die Firma. Jeder sieht nur die Bereiche, in die
-          er eingeladen wurde.
+          Ein Bereich ist eine eigene Ablage mit eigenen Dokumenten, Verträgen
+          und Fristen. Allein brauchst du nur einen. Weitere lohnen sich, wenn
+          du Dinge strikt trennen willst (z. B. privat und Firma) oder einen
+          Teil mit anderen teilen willst (z. B. „Haushalt“ mit der Familie) –
+          jeder sieht nur die Bereiche, in die er eingeladen wurde. Für Arten
+          wie „Rechnung“ besser Tags oder Dokumentarten nehmen.
         </p>
       </div>
       {current && <SpaceDetail key={current.id} space={current} />}
@@ -899,7 +902,7 @@ function SpaceDetail({ space }: { space: Space }) {
         <CardHeader title="Mehr zu diesem Bereich" />
         <div className="flex flex-wrap gap-2 px-5 py-4">
           <Link to={`/manage?space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
-            <Tags className="size-4 text-muted" /> Tags, Absender, Arten & Speicherpfade
+            <Tags className="size-4 text-muted" /> Tags, Absender & Dokumentarten
           </Link>
           <Link to={`/settings?tab=fields&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
             <FolderOpen className="size-4 text-muted" /> Eigene Felder & Ablage-Ordner
@@ -2687,12 +2690,15 @@ export function pathName(t: string): string {
 }
 
 /** Speicherpfad zusammenklicken: Ordner-Ebenen + Dateiname, mit Vorschau. Profis können die Vorlage direkt schreiben. */
-function PathTemplate({
+export function PathTemplate({
   value,
   onChange,
+  noFile,
 }: {
   value: string;
   onChange: (v: string) => void;
+  /** Nur Ordner wählen (Ordner-Ansicht) – der Dateiname zählt nur im Ablage-Ordner */
+  noFile?: boolean;
 }) {
   const parsed = parseTemplate(value);
   const [expert, setExpert] = useState(parsed === null);
@@ -2830,7 +2836,7 @@ function PathTemplate({
           )}
         </div>
       </Field>
-      <Field label="Dateiname">
+      {!noFile && (<Field label="Dateiname">
         <Select value={file} onChange={(e) => set(folders, e.target.value)}>
           {FILES.map(([v, l]) => (
             <option key={v} value={v}>
@@ -2838,7 +2844,7 @@ function PathTemplate({
             </option>
           ))}
         </Select>
-      </Field>
+      </Field>)}
       {previewBox}
       <button type="button" onClick={() => setExpert(true)} className="text-xs text-muted underline-offset-2 hover:text-fg hover:underline">
         Eigene Vorlage schreiben (für Profis)
@@ -2917,9 +2923,9 @@ function MirrorCard({ space }: { space: Space }) {
                 Vorlage speichern
               </Button>
               <p className="text-xs text-muted">
-                Gilt für Dokumente ohne eigenen Speicherpfad. Speicherpfade
-                (oben) legen für einzelne Absender oder Arten etwas anderes
-                fest.
+                So sind die Ordner aufgebaut. Sollen einzelne Absender oder
+                Arten woanders liegen, geht das unter „Verwalten“ →
+                Speicherpfade.
               </p>
             </div>
             {status.ablage?.dir && (

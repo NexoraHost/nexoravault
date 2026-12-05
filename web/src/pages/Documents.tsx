@@ -11,6 +11,7 @@ import {
   FileImage,
   FileText,
   FileWarning,
+  FolderClosed,
   FolderTree,
   LayoutGrid,
   List,
@@ -34,6 +35,7 @@ import {
   type SpaceMeta,
 } from "../api";
 import { useAllMeta, useApp, useViews } from "../app";
+import FolderView from "../components/FolderView";
 import { fileKind, fmtCount, fmtDate, fmtSize } from "../format";
 import {
   Badge,
@@ -769,6 +771,50 @@ export default function Documents() {
     return p.toString();
   };
 
+  // Liste oder Ordner (zuletzt gewählte Art merken)
+  const folderMode = params.has("ordner");
+  useEffect(() => {
+    if (params.toString() === "" && stored<string>("nv-docmode", "list") === "ordner")
+      setParams({ ordner: "" }, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const setMode = (m: "list" | "ordner") => {
+    store("nv-docmode", m);
+    const next = new URLSearchParams(params);
+    if (m === "ordner") next.set("ordner", "");
+    else next.delete("ordner");
+    setParams(next);
+  };
+  const modeSwitch = (
+    <div className="flex rounded-lg border border-line p-0.5 text-sm font-medium">
+      {(
+        [
+          ["list", "Liste", <List key="l" className="size-4" />],
+          ["ordner", "Ordner", <FolderClosed key="o" className="size-4" />],
+        ] as const
+      ).map(([m, label, icon]) => (
+        <button
+          key={m}
+          onClick={() => setMode(m)}
+          className={cx(
+            "flex items-center gap-1.5 rounded-md px-3 py-1.5",
+            (m === "ordner") === folderMode ? "bg-surface-2 text-fg" : "text-muted hover:text-fg",
+          )}
+        >
+          {icon}
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+  if (folderMode)
+    return (
+      <>
+        <PageHeader title="Dokumente" subtitle="Sortieren sich von selbst in Ordner" actions={modeSwitch} />
+        <FolderView />
+      </>
+    );
+
   return (
     <>
       {filters.more_like && (
@@ -785,13 +831,16 @@ export default function Documents() {
             : undefined
         }
         actions={
-          <Button
-            variant="secondary"
-            icon={<Save className="size-4" />}
-            onClick={() => setSaving(currentView ?? "new")}
-          >
-            {currentView ? "Ansicht bearbeiten" : "Als Ansicht speichern"}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {modeSwitch}
+            <Button
+              variant="secondary"
+              icon={<Save className="size-4" />}
+              onClick={() => setSaving(currentView ?? "new")}
+            >
+              {currentView ? "Ansicht bearbeiten" : "Als Ansicht speichern"}
+            </Button>
+          </div>
         }
       />
       {views.length > 0 && (

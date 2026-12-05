@@ -15,6 +15,7 @@ mod error;
 mod export;
 mod extract;
 mod features;
+mod folders;
 mod keybackup;
 mod mail;
 mod mailimport;
@@ -282,6 +283,8 @@ fn router(state: AppState) -> Router {
         .route("/spaces/{id}/members/{user}", put(spaces::set_member).delete(spaces::remove_member))
         .route("/spaces/{id}/meta", get(spaces::meta_all))
         .route("/spaces/{id}/mirror", put(spaces::set_mirror))
+        .route("/spaces/{id}/folders", put(folders::set_layout))
+        .route("/folders", get(folders::list))
         .route("/spaces/{id}/auto", put(spaces::set_auto))
         .route("/path-preview", post(spaces::path_preview))
         .route("/views", get(views::list).post(views::create))
