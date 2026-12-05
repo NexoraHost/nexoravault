@@ -1,5 +1,5 @@
 //! E-Mail-Import (wie in Paperless): Postfächer per IMAP abrufen und nach Regeln Anhänge
-//! oder die E-Mail selbst als Dokument ablegen – mit Bereich, Absender, Art, Schlagwörtern
+//! oder die E-Mail selbst als Dokument ablegen – mit Bereich, Absender, Art, Tags
 //! und Speicherpfad. Danach wird die E-Mail auf Wunsch gelesen markiert, verschoben oder gelöscht.
 //!
 //! Sparsam: keine Dauerverbindung, Abruf alle paar Minuten (im Sparmodus höchstens alle 15),
@@ -85,10 +85,14 @@ pub struct Rule {
     tag_ids: String,
     action: String,
     action_folder: String,
+    exclude_from: String,
+    exclude_subject: String,
+    file_types: String,
 }
 
 const RULE_COLS: &str = "id, account_id, name, position, enabled, folder, max_age_days, only_unseen, filter_from, filter_to, filter_subject, filter_body, filter_filename,
-     consume, space_id, title_from, correspondent_mode, correspondent_id, doc_type_id, storage_path_id, tag_ids, action, action_folder";
+     consume, space_id, title_from, correspondent_mode, correspondent_id, doc_type_id, storage_path_id, tag_ids, action, action_folder,
+     exclude_from, exclude_subject, file_types";
 
 // ---------------------------------------------------------------- API
 
@@ -258,6 +262,102 @@ pub async fn test_account(State(state): State<AppState>, user: CurrentUser, Path
     }
 }
 
+/// Vorschau: welche der neuesten E-Mails im Ordner würde die Regel übernehmen – und was genau?
+/// Liest nur (BODY.PEEK), markiert nichts, legt nichts ab.
+pub async fn preview_rule(State(state): State<AppState>, user: CurrentUser, Json(mut b): Json<RuleBody>) -> ApiResult<Json<Value>> {
+    require_enabled(&state).await?;
+    check_rule(&state, &user, &mut b).await?;
+    let acc = load_account(&state, &b.account_id).await?;
+    let rule = b.to_rule();
+    let result = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut s = connect(&state, &acc).await?;
+        let out = preview_in(&mut s, &rule).await;
+        let _ = s.logout().await;
+        out
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("Zeitüberschreitung")));
+    match result {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(bad(format!("Vorschau fehlgeschlagen: {e:#}"))),
+    }
+}
+
+const PREVIEW_MAILS: usize = 25;
+
+async fn preview_in(s: &mut Imap, rule: &Rule) -> anyhow::Result<Value> {
+    s.select(&rule.folder).await.with_context(|| format!("Ordner „{}“ nicht gefunden", rule.folder))?;
+    let mut query = Vec::new();
+    if rule.only_unseen {
+        query.push("UNSEEN".to_string());
+    }
+    if rule.max_age_days > 0 {
+        let since = chrono::Utc::now().date_naive() - chrono::Duration::days(rule.max_age_days);
+        query.push(format!("SINCE {}", imap_date(since)));
+    }
+    if query.is_empty() {
+        query.push("ALL".into());
+    }
+    let mut uids: Vec<u32> = s.uid_search(query.join(" ")).await.context("Suche im Postfach fehlgeschlagen")?.into_iter().collect();
+    let total = uids.len();
+    uids.sort_unstable_by(|a, b| b.cmp(a)); // neueste zuerst
+    uids.truncate(PREVIEW_MAILS);
+    let mut mails = Vec::new();
+    let (mut would, mut docs) = (0, 0);
+    for uid in uids {
+        let (header, size) = {
+            let mut stream = s.uid_fetch(uid.to_string(), "(UID RFC822.SIZE BODY.PEEK[HEADER])").await?;
+            let mut found = None;
+            while let Some(f) = stream.next().await {
+                let f = f?;
+                if f.uid == Some(uid) || found.is_none() {
+                    found = Some((f.header().map(<[u8]>::to_vec).unwrap_or_default(), f.size.unwrap_or(0)));
+                }
+            }
+            match found {
+                Some(x) => x,
+                None => continue,
+            }
+        };
+        let head = MessageParser::default().parse_headers(&header);
+        let subject = head.as_ref().and_then(|m| m.subject()).unwrap_or("(ohne Betreff)").to_string();
+        let from = addr_text(head.as_ref().and_then(|m| m.from()));
+        let to = format!("{} {}", addr_text(head.as_ref().and_then(|m| m.to())), addr_text(head.as_ref().and_then(|m| m.cc())));
+        let date = head.as_ref().and_then(|m| m.date()).map(|d| d.to_rfc3339()).unwrap_or_default();
+        let mut entry = json!({"subject": subject, "from": from, "date": date, "files": [], "reason": ""});
+        if let Some(r) = header_reason(rule, &from, &to, &subject) {
+            entry["reason"] = json!(r);
+        } else if size > MAX_MAIL_BYTES {
+            entry["reason"] = json!("größer als 50 MB");
+        } else {
+            let raw = {
+                let mut stream = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?;
+                let mut raw = None;
+                while let Some(f) = stream.next().await {
+                    let f = f?;
+                    if let Some(b) = f.body() {
+                        raw = Some(b.to_vec());
+                    }
+                }
+                raw.unwrap_or_default()
+            };
+            let r2 = rule.clone();
+            match tokio::task::spawn_blocking(move || parse_items(&r2, &raw)).await? {
+                Ok(None) => entry["reason"] = json!("Text passt nicht"),
+                Ok(Some((items, ..))) if items.is_empty() => entry["reason"] = json!("keine passenden Anhänge"),
+                Ok(Some((items, ..))) => {
+                    would += 1;
+                    docs += items.len();
+                    entry["files"] = json!(items.iter().map(|i| json!({"name": i.name, "title": i.title, "size": i.data.len()})).collect::<Vec<_>>());
+                }
+                Err(e) => entry["reason"] = json!(format!("{e:#}")),
+            }
+        }
+        mails.push(entry);
+    }
+    Ok(json!({"total": total, "shown": mails.len(), "would": would, "documents": docs, "mails": mails}))
+}
+
 /// Sofort abrufen (statt auf den nächsten Durchlauf zu warten)
 pub async fn run_now(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     require_enabled(&state).await?;
@@ -299,6 +399,50 @@ pub struct RuleBody {
     action: String,
     #[serde(default)]
     action_folder: String,
+    #[serde(default)]
+    exclude_from: String,
+    #[serde(default)]
+    exclude_subject: String,
+    #[serde(default = "all_types")]
+    file_types: String,
+}
+
+fn all_types() -> String {
+    "pdf,image,office".into()
+}
+
+impl RuleBody {
+    /// Für die Vorschau: Regel so, wie sie gespeichert würde
+    fn to_rule(&self) -> Rule {
+        Rule {
+            id: String::new(),
+            account_id: self.account_id.clone(),
+            name: self.name.clone(),
+            position: 0,
+            enabled: true,
+            folder: self.folder.trim().to_string(),
+            max_age_days: self.max_age_days,
+            only_unseen: self.only_unseen,
+            filter_from: self.filter_from.trim().to_string(),
+            filter_to: self.filter_to.trim().to_string(),
+            filter_subject: self.filter_subject.trim().to_string(),
+            filter_body: self.filter_body.trim().to_string(),
+            filter_filename: self.filter_filename.trim().to_string(),
+            consume: self.consume.clone(),
+            space_id: self.space_id.clone(),
+            title_from: self.title_from.clone(),
+            correspondent_mode: self.correspondent_mode.clone(),
+            correspondent_id: None,
+            doc_type_id: None,
+            storage_path_id: None,
+            tag_ids: String::new(),
+            action: "none".into(),
+            action_folder: String::new(),
+            exclude_from: self.exclude_from.trim().to_string(),
+            exclude_subject: self.exclude_subject.trim().to_string(),
+            file_types: self.file_types.clone(),
+        }
+    }
 }
 
 async fn check_rule(state: &AppState, user: &CurrentUser, b: &mut RuleBody) -> ApiResult<()> {
@@ -315,7 +459,15 @@ async fn check_rule(state: &AppState, user: &CurrentUser, b: &mut RuleBody) -> A
     if !(0..=3650).contains(&b.max_age_days) {
         return Err(bad("Alter: 0 bis 3650 Tage"));
     }
-    for f in [&b.filter_from, &b.filter_to, &b.filter_subject, &b.filter_body, &b.filter_filename] {
+    let types: Vec<&str> = b.file_types.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if types.iter().any(|t| !["pdf", "image", "office"].contains(t)) {
+        return Err(bad("Unbekannter Dateityp"));
+    }
+    if types.is_empty() && b.consume == "attachments" {
+        return Err(bad("Bitte mindestens einen Dateityp wählen"));
+    }
+    b.file_types = types.join(",");
+    for f in [&b.filter_from, &b.filter_to, &b.filter_subject, &b.filter_body, &b.filter_filename, &b.exclude_from, &b.exclude_subject] {
         if f.len() > 500 {
             return Err(bad("Filter zu lang"));
         }
@@ -351,7 +503,7 @@ async fn check_rule(state: &AppState, user: &CurrentUser, b: &mut RuleBody) -> A
         return Err(bad("Bitte einen Absender wählen"));
     }
     if b.tag_ids.len() > 20 {
-        return Err(bad("Höchstens 20 Schlagwörter"));
+        return Err(bad("Höchstens 20 Tags"));
     }
     for t in &b.tag_ids {
         belongs("tags", Some(t.clone())).await?;
@@ -383,7 +535,8 @@ pub async fn create_rule(State(state): State<AppState>, user: CurrentUser, Json(
 async fn save_rule(state: &AppState, id: &str, b: &RuleBody) -> ApiResult<()> {
     sqlx::query(
         "UPDATE mail_rules SET name = ?, enabled = ?, folder = ?, max_age_days = ?, only_unseen = ?, filter_from = ?, filter_to = ?, filter_subject = ?, filter_body = ?, filter_filename = ?,
-         consume = ?, space_id = ?, title_from = ?, correspondent_mode = ?, correspondent_id = ?, doc_type_id = ?, storage_path_id = ?, tag_ids = ?, action = ?, action_folder = ? WHERE id = ?",
+         consume = ?, space_id = ?, title_from = ?, correspondent_mode = ?, correspondent_id = ?, doc_type_id = ?, storage_path_id = ?, tag_ids = ?, action = ?, action_folder = ?,
+         exclude_from = ?, exclude_subject = ?, file_types = ? WHERE id = ?",
     )
     .bind(b.name.trim())
     .bind(b.enabled)
@@ -405,6 +558,9 @@ async fn save_rule(state: &AppState, id: &str, b: &RuleBody) -> ApiResult<()> {
     .bind(b.tag_ids.join(","))
     .bind(&b.action)
     .bind(b.action_folder.trim())
+    .bind(b.exclude_from.trim())
+    .bind(b.exclude_subject.trim())
+    .bind(&b.file_types)
     .bind(id)
     .execute(&state.db)
     .await?;
@@ -632,6 +788,40 @@ fn imap_date(d: chrono::NaiveDate) -> String {
     format!("{:02}-{}-{}", d.day(), M[d.month0() as usize], d.year())
 }
 
+/// Kopfzeilen gegen die Regel prüfen (Absender, Empfänger, Betreff, Ausschlüsse)
+fn header_matches(rule: &Rule, from: &str, to: &str, subject: &str) -> bool {
+    header_reason(rule, from, to, subject).is_none()
+}
+
+/// Warum eine E-Mail nicht passt (für die Vorschau); `None` = passt
+fn header_reason(rule: &Rule, from: &str, to: &str, subject: &str) -> Option<&'static str> {
+    if !matches_any(&rule.filter_from, from) {
+        Some("Absender passt nicht")
+    } else if !matches_any(&rule.filter_to, to) {
+        Some("Empfänger passt nicht")
+    } else if !matches_any(&rule.filter_subject, subject) {
+        Some("Betreff passt nicht")
+    } else if !rule.exclude_from.trim().is_empty() && matches_any(&rule.exclude_from, from) {
+        Some("Absender ausgeschlossen")
+    } else if !rule.exclude_subject.trim().is_empty() && matches_any(&rule.exclude_subject, subject) {
+        Some("Betreff ausgeschlossen")
+    } else {
+        None
+    }
+}
+
+/// Gehört der Anhang zu den gewählten Dateitypen? (pdf, image, office)
+fn type_allowed(types: &str, mime: &str) -> bool {
+    let kind = if mime == "application/pdf" {
+        "pdf"
+    } else if mime.starts_with("image/") {
+        "image"
+    } else {
+        "office"
+    };
+    types.split(',').any(|t| t.trim() == kind)
+}
+
 /// Filter: Komma-getrennte Alternativen, Groß-/Kleinschreibung egal. Leer = passt immer.
 fn matches_any(filter: &str, text: &str) -> bool {
     let f = filter.trim();
@@ -678,7 +868,7 @@ fn glob(pat: &str, s: &str) -> bool {
 }
 
 /// Dateitypen, die als Anhang übernommen werden
-fn consumable(mime: &str) -> bool {
+pub fn consumable(mime: &str) -> bool {
     matches!(
         mime,
         "application/pdf"
@@ -791,7 +981,7 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
         let subject = head.as_ref().and_then(|m| m.subject()).unwrap_or("(ohne Betreff)").to_string();
         let from = addr_text(head.as_ref().and_then(|m| m.from()));
         let to = format!("{} {}", addr_text(head.as_ref().and_then(|m| m.to())), addr_text(head.as_ref().and_then(|m| m.cc())));
-        if !(matches_any(&rule.filter_from, &from) && matches_any(&rule.filter_to, &to) && matches_any(&rule.filter_subject, &subject)) {
+        if !header_matches(rule, &from, &to, &subject) {
             record(state, &acc.id, &rule.id, &key, &subject, &from, "skipped", 0, "").await?;
             continue;
         }
@@ -836,63 +1026,68 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
     Ok(())
 }
 
+type Parsed = (Vec<Item>, String, String, Option<String>);
+
+/// E-Mail zerlegen und die Dokumente bestimmen, die nach der Regel entstehen (ohne etwas abzulegen).
+/// `None` = Textfilter passt nicht.
+fn parse_items(rule2: &Rule, raw: &[u8]) -> anyhow::Result<Option<Parsed>> {
+    let msg = MessageParser::default().parse(&raw).ok_or_else(|| anyhow!("E-Mail nicht lesbar"))?;
+    let subject = msg.subject().unwrap_or("(ohne Betreff)").trim().to_string();
+    let body = msg.body_text(0).map(|b| b.to_string()).unwrap_or_default();
+    if !matches_any(&rule2.filter_body, &body) {
+        return Ok(None);
+    }
+    let from = msg.from().and_then(|a| a.first());
+    let sender_name = from.and_then(|f| f.name().map(str::to_string).filter(|n| !n.trim().is_empty()).or_else(|| f.address().map(str::to_string)));
+    let from_text = addr_text(msg.from());
+    let date = msg.date().map(|d| d.to_rfc3339()).unwrap_or_default();
+    let mut items = Vec::new();
+    if rule2.consume != "mail" {
+        for part in msg.attachments() {
+            if part.is_message() {
+                continue;
+            }
+            let Some(name) = part.attachment_name().map(crate::documents::clean_filename) else { continue };
+            let data = part.contents();
+            let mime = guess_mime(&name, data);
+            let explicit = !rule2.filter_filename.trim().is_empty();
+            if !consumable(&mime) || !type_allowed(&rule2.file_types, &mime) || !glob_any(&rule2.filter_filename, &name) {
+                continue;
+            }
+            if mime.starts_with("image/") && data.len() < MIN_IMAGE_BYTES && !explicit {
+                continue; // Logo, Signatur
+            }
+            items.push(Item { name: name.clone(), data: data.to_vec(), title: String::new() });
+        }
+    }
+    if rule2.consume != "attachments" {
+        let text = format!("Von: {from_text}\nAn: {}\nDatum: {date}\nBetreff: {subject}\n\n{}", addr_text(msg.to()), body.chars().take(200_000).collect::<String>());
+        let name = format!("{}.pdf", crate::documents::clean_filename(&subject).chars().take(100).collect::<String>().replace(['/', '\\'], "_"));
+        items.push(Item { name, data: crate::pdf::text_pdf(&subject, &text), title: subject.clone() });
+    }
+    // Titel: Betreff (bei mehreren Anhängen mit Dateiname) oder Dateiname
+    let attachments = items.iter().filter(|i| i.title.is_empty()).count();
+    for it in items.iter_mut().filter(|i| i.title.is_empty()) {
+        let stem = std::path::Path::new(&it.name).file_stem().and_then(|s| s.to_str()).unwrap_or(&it.name).replace(['_', '-'], " ");
+        it.title = if rule2.title_from == "filename" || subject.is_empty() {
+            stem
+        } else if attachments > 1 {
+            format!("{subject} – {stem}")
+        } else {
+            subject.clone()
+        };
+        it.title = it.title.chars().take(200).collect();
+    }
+    let note = format!("Per E-Mail von {from_text}{}: „{subject}“", if date.is_empty() { String::new() } else { format!(" am {}", &date[..10.min(date.len())]) });
+    Ok(Some((items, note, from_text, sender_name)))
+}
+
 /// Dokumente aus der E-Mail ablegen. `None` = Textfilter passt nicht; sonst (Anzahl, Hinweis).
 async fn consume(state: &AppState, acc: &Account, rule: &Rule, tags: &[String], raw: &[u8]) -> anyhow::Result<Option<(i64, String)>> {
     let raw = raw.to_vec();
     let rule2 = rule.clone();
     // Zerlegen kostet bei großen E-Mails Rechenzeit → nicht im Async-Thread
-    let parsed = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Vec<Item>, String, String, Option<String>)>> {
-        let msg = MessageParser::default().parse(&raw).ok_or_else(|| anyhow!("E-Mail nicht lesbar"))?;
-        let subject = msg.subject().unwrap_or("(ohne Betreff)").trim().to_string();
-        let body = msg.body_text(0).map(|b| b.to_string()).unwrap_or_default();
-        if !matches_any(&rule2.filter_body, &body) {
-            return Ok(None);
-        }
-        let from = msg.from().and_then(|a| a.first());
-        let sender_name = from.and_then(|f| f.name().map(str::to_string).filter(|n| !n.trim().is_empty()).or_else(|| f.address().map(str::to_string)));
-        let from_text = addr_text(msg.from());
-        let date = msg.date().map(|d| d.to_rfc3339()).unwrap_or_default();
-        let mut items = Vec::new();
-        if rule2.consume != "mail" {
-            for part in msg.attachments() {
-                if part.is_message() {
-                    continue;
-                }
-                let Some(name) = part.attachment_name().map(crate::documents::clean_filename) else { continue };
-                let data = part.contents();
-                let mime = guess_mime(&name, data);
-                let explicit = !rule2.filter_filename.trim().is_empty();
-                if !consumable(&mime) || !glob_any(&rule2.filter_filename, &name) {
-                    continue;
-                }
-                if mime.starts_with("image/") && data.len() < MIN_IMAGE_BYTES && !explicit {
-                    continue; // Logo, Signatur
-                }
-                items.push(Item { name: name.clone(), data: data.to_vec(), title: String::new() });
-            }
-        }
-        if rule2.consume != "attachments" {
-            let text = format!("Von: {from_text}\nAn: {}\nDatum: {date}\nBetreff: {subject}\n\n{}", addr_text(msg.to()), body.chars().take(200_000).collect::<String>());
-            let name = format!("{}.pdf", crate::documents::clean_filename(&subject).chars().take(100).collect::<String>().replace(['/', '\\'], "_"));
-            items.push(Item { name, data: crate::pdf::text_pdf(&subject, &text), title: subject.clone() });
-        }
-        // Titel: Betreff (bei mehreren Anhängen mit Dateiname) oder Dateiname
-        let attachments = items.iter().filter(|i| i.title.is_empty()).count();
-        for it in items.iter_mut().filter(|i| i.title.is_empty()) {
-            let stem = std::path::Path::new(&it.name).file_stem().and_then(|s| s.to_str()).unwrap_or(&it.name).replace(['_', '-'], " ");
-            it.title = if rule2.title_from == "filename" || subject.is_empty() {
-                stem
-            } else if attachments > 1 {
-                format!("{subject} – {stem}")
-            } else {
-                subject.clone()
-            };
-            it.title = it.title.chars().take(200).collect();
-        }
-        let note = format!("Per E-Mail von {from_text}{}: „{subject}“", if date.is_empty() { String::new() } else { format!(" am {}", &date[..10.min(date.len())]) });
-        Ok(Some((items, note, from_text, sender_name)))
-    })
-    .await??;
+    let parsed = tokio::task::spawn_blocking(move || parse_items(&rule2, &raw)).await??;
     let Some((items, note, _from, sender_name)) = parsed else { return Ok(None) };
     if items.is_empty() {
         return Ok(Some((0, "Keine passenden Anhänge".into())));
@@ -1003,5 +1198,76 @@ mod tests {
         assert_eq!(att[0].attachment_name(), Some("rechnung.pdf"));
         assert!(att[0].contents().starts_with(b"%PDF"));
         assert!(msg.body_text(0).unwrap().contains("Anbei"));
+    }
+
+    fn rule() -> Rule {
+        RuleBody {
+            account_id: String::new(),
+            name: "t".into(),
+            position: 0,
+            enabled: true,
+            folder: "INBOX".into(),
+            max_age_days: 30,
+            only_unseen: false,
+            filter_from: String::new(),
+            filter_to: String::new(),
+            filter_subject: String::new(),
+            filter_body: String::new(),
+            filter_filename: String::new(),
+            consume: "attachments".into(),
+            space_id: String::new(),
+            title_from: "subject".into(),
+            correspondent_mode: "none".into(),
+            correspondent_id: None,
+            doc_type_id: None,
+            storage_path_id: None,
+            tag_ids: vec![],
+            action: "none".into(),
+            action_folder: String::new(),
+            exclude_from: String::new(),
+            exclude_subject: String::new(),
+            file_types: all_types(),
+        }
+        .to_rule()
+    }
+
+    #[test]
+    fn exclusions_and_types() {
+        let mut r = rule();
+        assert_eq!(header_reason(&r, "news@shop.de", "", "Angebote der Woche"), None);
+        r.exclude_from = "newsletter, news@".into();
+        r.exclude_subject = "angebot, werbung".into();
+        assert_eq!(header_reason(&r, "News@Shop.de", "", "Ihre Rechnung"), Some("Absender ausgeschlossen"));
+        assert_eq!(header_reason(&r, "rechnung@shop.de", "", "Tolle Angebote"), Some("Betreff ausgeschlossen"));
+        assert_eq!(header_reason(&r, "rechnung@shop.de", "", "Ihre Rechnung"), None);
+        r.filter_subject = "rechnung".into();
+        assert_eq!(header_reason(&r, "x@y.de", "", "Lieferung"), Some("Betreff passt nicht"));
+
+        assert!(type_allowed("pdf", "application/pdf"));
+        assert!(!type_allowed("pdf", "image/png"));
+        assert!(type_allowed("pdf,image", "image/jpeg"));
+        assert!(!type_allowed("pdf,image", "application/msword"));
+        assert!(type_allowed("office", "application/vnd.oasis.opendocument.text"));
+    }
+
+    #[test]
+    fn attachment_types() {
+        // PDF + großes Bild + Word-Datei
+        let img = "A".repeat(40_000);
+        let raw = format!(
+            "From: a@b.de\r\nSubject: Belege\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHallo\r\n\
+             --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"r.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQKJcOkw7zDtsOf\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"foto.png\"\r\n\r\n{img}\r\n\
+             --b\r\nContent-Type: application/msword\r\nContent-Disposition: attachment; filename=\"brief.doc\"\r\n\r\nDOC\r\n--b--\r\n"
+        );
+        let names = |types: &str| {
+            let mut r = rule();
+            r.file_types = types.into();
+            let (items, ..) = parse_items(&r, raw.as_bytes()).unwrap().unwrap();
+            items.into_iter().map(|i| i.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names("pdf,image,office"), ["r.pdf", "foto.png", "brief.doc"]);
+        assert_eq!(names("pdf"), ["r.pdf"]);
+        assert_eq!(names("image,office"), ["foto.png", "brief.doc"]);
     }
 }

@@ -324,6 +324,8 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     }
 
     // Neue Dokumente einmalig automatisch zuordnen (Regeln + Gelerntes); Vorhandenes bleibt.
+    // „Erneut lesen“ holt das nach (z. B. nach einem Update oder wenn erst jetzt Text da ist) –
+    // gesetzte Absender/Arten/Speicherpfade bleiben dabei unangetastet.
     // Wartet die Texterkennung auf die Nacht, wird erst danach zugeordnet (dann mit Text).
     // Erst berechnen (nur lesen), dann alles in einem Rutsch schreiben.
     let assign_now = !matched && !deferred;

@@ -136,7 +136,7 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
         sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(&id).bind(tag).execute(&mut *tx).await?;
     }
     if !imported {
-        // Posteingang-Schlagwörter: neue Dokumente sind „noch zu prüfen“
+        // Posteingang-Tags: neue Dokumente sind „noch zu prüfen“
         sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) SELECT ?, id FROM tags WHERE space_id = ? AND is_inbox = 1").bind(&id).bind(space).execute(&mut *tx).await?;
     }
     reindex_conn(&mut tx, &id).await?;
@@ -147,7 +147,7 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
     Ok(Ingested::Created(id))
 }
 
-/// SQL-Ausdruck für die Stammdaten eines Dokuments (Schlagwörter, Absender, Art) als Suchtext.
+/// SQL-Ausdruck für die Stammdaten eines Dokuments (Tags, Absender, Art) als Suchtext.
 const META_SQL: &str = "COALESCE((SELECT group_concat(t.name, ' ') FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id), '') || ' ' ||
      COALESCE((SELECT name FROM correspondents WHERE id = d.correspondent_id), '') || ' ' || COALESCE((SELECT name FROM doc_types WHERE id = d.doc_type_id), '')";
 
@@ -173,7 +173,7 @@ pub async fn reindex(db: &sqlx::SqlitePool, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Ganzen Bereich neu indizieren (nach Umbenennen eines Schlagworts o. Ä.); `None` = alles.
+/// Ganzen Bereich neu indizieren (nach Umbenennen eines Tags o. Ä.); `None` = alles.
 pub async fn reindex_space(db: &sqlx::SqlitePool, space: Option<&str>) -> ApiResult<()> {
     let mut tx = db.begin().await?;
     for table in ["documents_fts", "documents_tri"] {
@@ -272,10 +272,10 @@ pub fn parse_search(q: &str) -> Search {
 pub struct ListQuery {
     space: Option<String>,
     q: Option<String>,
-    /// Schlagwörter: `a,b;c` = (a oder b) und c – so lassen sich gleichnamige Schlagwörter
-    /// mehrerer Bereiche zusammen filtern. `none` = ohne Schlagwort.
+    /// Tags: `a,b;c` = (a oder b) und c – so lassen sich gleichnamige Tags
+    /// mehrerer Bereiche zusammen filtern. `none` = ohne Tag.
     tag: Option<String>,
-    /// Ohne diese Schlagwörter (Komma-Liste)
+    /// Ohne diese Tags (Komma-Liste)
     not_tag: Option<String>,
     /// Komma-Listen; `none` = nicht zugeordnet
     correspondent: Option<String>,
@@ -735,7 +735,7 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     let mut mapped = Vec::new();
     for t in &tags {
         if !belongs(&state.db, "tags", t, &space).await? {
-            return Err(bad("Schlagwort gehört nicht zu diesem Bereich"));
+            return Err(bad("Tag gehört nicht zu diesem Bereich"));
         }
         if target != space {
             let (name, color): (String, String) = sqlx::query_as("SELECT name, color FROM tags WHERE id = ?").bind(t).fetch_one(&state.db).await?;
@@ -791,7 +791,7 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
 
 pub async fn reprocess(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
-    sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1 WHERE id = ?").bind(&id).execute(&state.db).await?;
+    sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1, matched = 0 WHERE id = ?").bind(&id).execute(&state.db).await?;
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.reprocess", &id, "").await;
     state.worker.notify_one();
     Ok(Json(json!({"ok": true})))
@@ -898,7 +898,7 @@ pub struct BulkBody {
     ids: Vec<String>,
     /// add_tag | remove_tag | set_correspondent | set_doc_type | set_storage_path | reprocess | delete
     action: String,
-    /// ID des Schlagworts/Absenders/…; leer = Zuordnung entfernen
+    /// ID des Tags/Absenders/…; leer = Zuordnung entfernen
     #[serde(default)]
     value: Option<String>,
 }
@@ -930,7 +930,7 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
     if let Some(table) = table {
         let needs_value = matches!(b.action.as_str(), "add_tag" | "remove_tag");
         if needs_value && value.is_none() {
-            return Err(bad("Bitte ein Schlagwort wählen"));
+            return Err(bad("Bitte ein Tag wählen"));
         }
         if let Some(v) = &value {
             let item_space: Option<String> = sqlx::query_scalar(&format!("SELECT space_id FROM {table} WHERE id = ?")).bind(v).fetch_optional(&state.db).await?;
@@ -960,7 +960,7 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
                 sqlx::query(&format!("UPDATE documents SET {col} = ?, updated_at = ? WHERE id = ?")).bind(&value).bind(now()).bind(id).execute(&mut *tx).await?;
             }
             "reprocess" => {
-                sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1 WHERE id = ?").bind(id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1, matched = 0 WHERE id = ?").bind(id).execute(&mut *tx).await?;
             }
             "delete" => {
                 let (space, title): (String, String) = sqlx::query_as("SELECT space_id, title FROM documents WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;

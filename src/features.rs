@@ -31,7 +31,7 @@ pub struct Features {
     /// Ähnliche Dokumente erkennen (derselbe Brief zweimal gescannt)
     #[serde(default = "yes")]
     pub similar: bool,
-    /// Steuer-Export (alle Dokumente eines Jahres mit einem Schlagwort als ZIP)
+    /// Steuer-Export (alle Dokumente eines Jahres mit einem Tag als ZIP)
     #[serde(default = "yes")]
     pub tax: bool,
     /// Wochenüberblick per E-Mail (montags)
@@ -43,6 +43,12 @@ pub struct Features {
     /// Dokumente aus E-Mail-Postfächern abholen (IMAP, mit Regeln)
     #[serde(default = "yes")]
     pub mail_import: bool,
+    /// Scanner-Ordner: Dateien aus einem Ordner auf dem Server abholen (Netzwerkordner)
+    #[serde(default)]
+    pub scanner: bool,
+    /// „Zu erledigen“: Verträge, Kündigungen und Aufgaben in Dokumenten erkennen und vorschlagen
+    #[serde(default = "yes")]
+    pub suggest: bool,
     /// Absender und Dokumentart selbst aus dem Text erkennen und bei Bedarf neu anlegen
     #[serde(default = "yes")]
     pub auto_detect: bool,

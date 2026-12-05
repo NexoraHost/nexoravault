@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Inbox, Mail, Pencil, Play, Plus, Plug, Trash2 } from 'lucide-react'
-import { api, type MailAccount, type MailImport, type MailRule } from '../api'
+import { AlertTriangle, CheckCircle2, Eye, Inbox, Mail, Pencil, Play, Plus, Plug, Trash2, XCircle } from 'lucide-react'
+import { api, type MailAccount, type MailImport, type MailPreview, type MailRule } from '../api'
 import { useApp, useMeta } from '../app'
-import { fmtDateTime, fmtTime, relDays } from '../format'
+import { fmtDateTime, fmtSize, fmtTime, relDays } from '../format'
 import { TagPicker } from '../components/Pickers'
 import { Badge, Button, Card, CardHeader, confirmAction, cx, Empty, Field, Input, Loading, Modal, Select, useToast } from '../ui'
 
@@ -98,7 +98,7 @@ export default function MailImportTab() {
           <div className="flex-1 text-sm">
             <p className="font-medium">Rechnungen und Briefe automatisch aus dem Postfach holen</p>
             <p className="mt-0.5 text-muted">
-              Verbinde ein Postfach und lege Regeln fest, z. B. „PDF-Anhänge von <em>@stadtwerke.de</em> → Bereich Haus, Schlagwort Strom“. NexoraVault schaut alle paar Minuten nach – nur nach neuen E-Mails, ohne Dauerverbindung.
+              Verbinde ein Postfach und lege Regeln fest, z. B. „PDF-Anhänge von <em>@stadtwerke.de</em> → Bereich Haus, Tag Strom“. NexoraVault schaut alle paar Minuten nach – nur nach neuen E-Mails, ohne Dauerverbindung.
             </p>
           </div>
           <Button icon={<Plus className="size-4" />} onClick={() => setEditAccount('new')}>
@@ -366,7 +366,10 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
     filter_to: rule?.filter_to ?? '',
     filter_subject: rule?.filter_subject ?? '',
     filter_body: rule?.filter_body ?? '',
-    filter_filename: rule?.filter_filename ?? '*.pdf',
+    filter_filename: rule?.filter_filename ?? '',
+    exclude_from: rule?.exclude_from ?? '',
+    exclude_subject: rule?.exclude_subject ?? '',
+    file_types: (rule?.file_types ?? 'pdf').split(',').filter(Boolean),
     consume: rule?.consume ?? ('attachments' as MailRule['consume']),
     space_id: rule?.space_id ?? editable[0]?.id ?? '',
     title_from: rule?.title_from ?? ('subject' as MailRule['title_from']),
@@ -383,11 +386,25 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
   const { meta, reload } = useMeta(form.space_id)
   const set = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => setForm((f) => ({ ...f, [k]: v }))
   const changeSpace = (id: string) => setForm((f) => ({ ...f, space_id: id, correspondent_id: null, doc_type_id: null, storage_path_id: null, tag_ids: [], correspondent_mode: f.correspondent_mode === 'fixed' ? 'sender' : f.correspondent_mode }))
+  const [preview, setPreview] = useState<MailPreview | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+  const bodyOf = () => ({ ...form, file_types: form.file_types.join(','), account_id: account.id, position: rule?.position ?? 0 })
+  const runPreview = async () => {
+    setPreviewing(true)
+    try {
+      setPreview(await api<MailPreview>('/mail-import/rules/preview', { body: bodyOf() }))
+    } catch (err) {
+      toast.error(err)
+    } finally {
+      setPreviewing(false)
+    }
+  }
+  const toggleType = (t: string) => set('file_types', form.file_types.includes(t) ? form.file_types.filter((x) => x !== t) : [...form.file_types, t])
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
     setBusy(true)
     try {
-      const body = { ...form, account_id: account.id, position: rule?.position ?? 0 }
+      const body = bodyOf()
       if (rule) await api(`/mail-import/rules/${rule.id}`, { method: 'PUT', body })
       else await api('/mail-import/rules', { body })
       toast.ok('Regel gespeichert')
@@ -417,6 +434,9 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
       title={rule ? `Regel „${rule.name}“` : 'Neue Regel'}
       footer={
         <>
+          <Button variant="secondary" icon={<Eye className="size-4" />} onClick={runPreview} loading={previewing} className="mr-auto" title="Zeigt, welche E-Mails diese Regel übernehmen würde – importiert nichts">
+            Vorschau
+          </Button>
           <Button variant="ghost" onClick={onClose}>
             Abbrechen
           </Button>
@@ -427,6 +447,7 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
       }
     >
       <form id="mail-rule" onSubmit={save} className="space-y-5">
+        {preview && <PreviewResult p={preview} onClose={() => setPreview(null)} />}
         <Field label="Name der Regel">
           <Input value={form.name} onChange={(e) => set('name', e.target.value)} required maxLength={60} placeholder="z. B. Stromrechnungen" autoFocus />
         </Field>
@@ -451,6 +472,14 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
               <Input value={form.filter_subject} onChange={(e) => set('filter_subject', e.target.value)} placeholder="z. B. Rechnung" />
             </Field>
           </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Absender enthält nicht" hint="z. B. Newsletter ausschließen">
+              <Input value={form.exclude_from} onChange={(e) => set('exclude_from', e.target.value)} placeholder="z. B. newsletter, noreply@shop" />
+            </Field>
+            <Field label="Betreff enthält nicht">
+              <Input value={form.exclude_subject} onChange={(e) => set('exclude_subject', e.target.value)} placeholder="z. B. Angebot, Werbung" />
+            </Field>
+          </div>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={form.only_unseen} onChange={(e) => set('only_unseen', e.target.checked)} /> Nur ungelesene E-Mails
           </label>
@@ -472,6 +501,30 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
 
         <fieldset className="space-y-3 rounded-xl border border-line p-4">
           <legend className="px-1 text-sm font-semibold">Was wird übernommen?</legend>
+          {form.consume !== 'mail' && (
+            <div>
+              <p className="mb-1.5 text-sm font-medium">Welche Anhänge</p>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  ['pdf', 'PDF'],
+                  ['image', 'Bilder & Fotos'],
+                  ['office', 'Word, Excel & Co.'],
+                ].map(([k, l]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => toggleType(k)}
+                    className={cx('rounded-lg border px-3 py-1.5 text-sm', form.file_types.includes(k) ? 'border-accent bg-accent/10 text-fg' : 'border-line text-muted hover:text-fg')}
+                    aria-pressed={form.file_types.includes(k)}
+                  >
+                    {form.file_types.includes(k) ? '✓ ' : ''}
+                    {l}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1 text-xs text-muted">Logos und Signaturbilder (unter 20 KB) werden immer übersprungen. E-Mails ohne passenden Anhang werden nicht übernommen.</p>
+            </div>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Übernehmen">
               <Select value={form.consume} onChange={(e) => set('consume', e.target.value as MailRule['consume'])}>
@@ -481,8 +534,8 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
               </Select>
             </Field>
             {form.consume !== 'mail' && (
-              <Field label="Dateinamen" hint="Leer = alle. Logos und Signaturbilder werden übersprungen.">
-                <Input value={form.filter_filename} onChange={(e) => set('filter_filename', e.target.value)} placeholder="*.pdf" />
+              <Field label="Dateinamen" hint="Leer = alle. Mehrere mit Komma, * = beliebig.">
+                <Input value={form.filter_filename} onChange={(e) => set('filter_filename', e.target.value)} placeholder="z. B. rechnung*, *beleg*" />
               </Field>
             )}
             <Field label="Titel aus">
@@ -544,7 +597,7 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
               </Field>
             )}
           </div>
-          <Field label="Schlagwörter">
+          <Field label="Tags">
             <TagPicker spaceId={form.space_id} tags={meta?.tags ?? []} value={form.tag_ids} onChange={(v) => set('tag_ids', v)} onCreated={reload} />
           </Field>
           <p className="text-xs text-muted">Was hier nicht festgelegt ist, ordnet NexoraVault wie bei jedem anderen Dokument automatisch zu.</p>
@@ -567,5 +620,50 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
         </fieldset>
       </form>
     </Modal>
+  )
+}
+
+function PreviewResult({ p, onClose }: { p: MailPreview; onClose: () => void }) {
+  return (
+    <div className="rounded-xl border border-accent/30 bg-accent/5 p-4 text-sm">
+      <div className="mb-2 flex items-start justify-between gap-3">
+        <div>
+          <p className="font-medium">
+            Vorschau: {p.would} von {p.shown} E-Mails würden übernommen → {p.documents} {p.documents === 1 ? 'Dokument' : 'Dokumente'}
+          </p>
+          <p className="text-xs text-muted">
+            {p.total > p.shown ? `Die neuesten ${p.shown} von ${p.total} E-Mails im Ordner. ` : ''}Es wurde nichts importiert und nichts als gelesen markiert.
+          </p>
+        </div>
+        <button type="button" onClick={onClose} className="text-xs text-muted hover:text-fg">
+          Schließen
+        </button>
+      </div>
+      {p.mails.length === 0 ? (
+        <p className="text-muted">Keine E-Mails im Ordner, die zu Alter und „nur ungelesene“ passen.</p>
+      ) : (
+        <ul className="max-h-72 divide-y divide-line overflow-auto rounded-lg border border-line bg-surface">
+          {p.mails.map((m, i) => (
+            <li key={i} className="flex gap-2.5 px-3 py-2">
+              {m.files.length ? <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" /> : <XCircle className="mt-0.5 size-4 shrink-0 text-muted" />}
+              <div className="min-w-0 flex-1">
+                <p className={cx('truncate', !m.files.length && 'text-muted')}>{m.subject}</p>
+                <p className="truncate text-xs text-muted">
+                  {m.from}
+                  {m.date ? ` · ${fmtDateTime(m.date)}` : ''}
+                </p>
+                {m.files.length ? (
+                  <p className="mt-0.5 text-xs text-ok">
+                    → {m.files.map((f) => `${f.name} (${fmtSize(f.size)})`).join(', ')}
+                  </p>
+                ) : (
+                  <p className="mt-0.5 text-xs text-muted">übersprungen: {m.reason}</p>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   )
 }

@@ -41,6 +41,14 @@ const DUE: Record<string, { label: string; button: string; title: string; kind: 
   objection: { label: "Einspruch bis", button: "Einspruchsfrist eintragen", title: "Einspruch", kind: "tax" },
   reply: { label: "Frist bis", button: "Frist eintragen", title: "Frist", kind: "other" },
 };
+
+/** Was der Brief verlangt */
+const ACTION: Record<string, string> = {
+  appointment: "Termin",
+  sign: "Unterschreiben und zurücksenden",
+  submit: "Unterlagen einreichen",
+  reply: "Antworten",
+};
 import PdfView from "../components/PdfView";
 import { MetaSelect, TagPicker } from "../components/Pickers";
 import {
@@ -259,6 +267,8 @@ export default function DocumentView() {
     if (ex?.amount_cents)
       p.set("amount", (ex.amount_cents / 100).toFixed(2).replace(".", ","));
     if (ex?.contract_number) p.set("contract_number", ex.contract_number);
+    if (ex?.category) p.set("category", ex.category);
+    if (ex?.interval) p.set("interval", ex.interval);
     if (ex?.customer_number) p.set("customer_number", ex.customer_number);
     if (ex?.start_date) p.set("start_date", ex.start_date);
     if (ex?.term_months) p.set("term", String(ex.term_months));
@@ -637,7 +647,7 @@ export default function DocumentView() {
                     disabled={!canEdit}
                   />
                 </Field>
-                <Field label="Schlagwörter">
+                <Field label="Tags">
                   <TagPicker
                     spaceId={doc.space_id}
                     tags={meta?.tags ?? []}
@@ -881,6 +891,18 @@ export default function DocumentView() {
                 })
               }
               onContract={() => nav(contractUrl())}
+              onTask={() => {
+                const in14 = new Date(Date.now() + 14 * 864e5).toISOString().slice(0, 10);
+                setDeadline({
+                  space_id: doc.space_id,
+                  document_id: doc.id,
+                  title: `${ACTION[ex.action ?? "reply"]}: ${correspondentName || form.title}`,
+                  kind: "other",
+                  due_date: ex.action_date ?? ex.due_date ?? in14,
+                  remind_days: ex.action === "appointment" ? 1 : 5,
+                  notes: ex.action_hint ? `„${ex.action_hint}“` : "",
+                });
+              }}
             />
           )}
         </div>
@@ -936,17 +958,25 @@ function Recognized({
   canEdit,
   onDeadline,
   onContract,
+  onTask,
 }: {
   ex: Extracted;
   canEdit: boolean;
   onDeadline: () => void;
   onContract: () => void;
+  onTask: () => void;
 }) {
   const toast = useToast();
   const rows: [string, React.ReactNode][] = [];
+  if (ex.action)
+    rows.push([
+      "Zu tun",
+      `${ACTION[ex.action] ?? "Antworten"}${ex.action_date ? ` · ${fmtDate(ex.action_date)}` : ""}`,
+    ]);
   if (ex.amount_cents)
     rows.push([ex.amount_label || "Betrag", fmtMoney(ex.amount_cents)]);
   if (ex.due_date) rows.push([DUE[ex.due_kind ?? "payment"].label, fmtDate(ex.due_date)]);
+  if (ex.paid) rows.push(["Bezahlung", "bezahlt bzw. Lastschrift"]);
   if (ex.iban)
     rows.push([
       "IBAN",
@@ -976,6 +1006,7 @@ function Recognized({
   if (ex.renewal_months)
     rows.push(["Verlängerung", `um ${months(ex.renewal_months)}`]);
   else if (ex.renewal_open) rows.push(["Danach", "jederzeit kündbar"]);
+  if (ex.end_date) rows.push(["Vertragsende", fmtDate(ex.end_date)]);
   if (rows.length === 0) return null;
   const contractish = ex.kind === "contract";
   return (
@@ -996,9 +1027,18 @@ function Recognized({
           </div>
         ))}
       </dl>
-      {canEdit && (ex.due_date || contractish) && (
+      {canEdit && (ex.due_date || contractish || ex.action) && (
         <div className="flex flex-wrap gap-2 border-t border-line px-5 py-3">
-          {ex.due_date && (
+          {ex.action && (
+            <Button
+              variant="secondary"
+              icon={<CalendarPlus className="size-4" />}
+              onClick={onTask}
+            >
+              Als Aufgabe eintragen
+            </Button>
+          )}
+          {ex.due_date && !ex.action && (
             <Button
               variant="secondary"
               icon={<CalendarPlus className="size-4" />}

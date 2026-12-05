@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Plus } from 'lucide-react'
+import { invalidateMeta } from '../app'
 import { api, type MetaItem } from '../api'
 import { Select, TagChip, useToast } from '../ui'
 
@@ -61,10 +62,11 @@ export function TagPicker({ spaceId, tags, value, onChange, onCreated, disabled 
     setAdding(false)
     if (!v) return
     if (v !== NEW) return onChange([...value, v])
-    const name = window.prompt('Neues Schlagwort')?.trim()
+    const name = window.prompt('Neues Tag')?.trim()
     if (!name) return
     try {
       const { id } = await api<{ id: string }>(`/spaces/${spaceId}/tags`, { body: { name, color: COLORS[tags.length % COLORS.length] } })
+      invalidateMeta() // Tags gelten in allen eigenen Bereichen
       onCreated()
       onChange([...value, id])
     } catch (e) {
@@ -80,17 +82,17 @@ export function TagPicker({ spaceId, tags, value, onChange, onCreated, disabled 
       {!disabled &&
         (adding ? (
           <Select autoFocus defaultValue="" onChange={(e) => add(e.target.value)} onBlur={() => setAdding(false)} className="h-8 w-auto! py-1 text-xs">
-            <option value="">Schlagwort wählen …</option>
+            <option value="">Tag wählen …</option>
             {available.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name}
               </option>
             ))}
-            <option value={NEW}>+ Neues Schlagwort …</option>
+            <option value={NEW}>+ Neues Tag …</option>
           </Select>
         ) : (
           <button type="button" onClick={() => setAdding(true)} className="inline-flex items-center gap-1 rounded-full border border-dashed border-line px-2 py-0.5 text-xs text-muted hover:border-muted hover:text-fg">
-            <Plus className="size-3" /> Schlagwort
+            <Plus className="size-3" /> Tag
           </button>
         ))}
     </div>

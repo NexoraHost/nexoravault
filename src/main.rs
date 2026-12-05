@@ -27,8 +27,10 @@ mod process;
 mod smart;
 mod spaces;
 mod state;
+mod scanner;
 mod stats;
 mod storage;
+mod suggest;
 mod users;
 mod update;
 mod views;
@@ -171,6 +173,7 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(mirror::run(state.clone()));
     tokio::spawn(mailimport::run(state.clone()));
+    tokio::spawn(scanner::run(state.clone()));
     update::ensure_token(&state);
     tokio::spawn(update::run(state.clone()));
 
@@ -286,12 +289,14 @@ fn router(state: AppState) -> Router {
         .route("/update", get(update::get))
         .route("/update/check", post(update::check_now))
         .route("/update/install", post(update::install))
+        .route("/scanner", get(scanner::get).put(scanner::put))
         .route("/mail-import", get(mailimport::overview))
         .route("/mail-import/accounts", post(mailimport::create_account))
         .route("/mail-import/accounts/{id}", put(mailimport::update_account).delete(mailimport::delete_account))
         .route("/mail-import/accounts/{id}/test", post(mailimport::test_account))
         .route("/mail-import/accounts/{id}/run", post(mailimport::run_now))
         .route("/mail-import/rules", post(mailimport::create_rule))
+        .route("/mail-import/rules/preview", post(mailimport::preview_rule))
         .route("/mail-import/rules/{id}", put(mailimport::update_rule).delete(mailimport::delete_rule))
         .route("/spaces/{id}/audit", get(audit::list))
         .route("/spaces/{id}/match-test", post(spaces::meta_test))
@@ -318,12 +323,15 @@ fn router(state: AppState) -> Router {
         .route("/deadlines", get(deadlines::list).post(deadlines::create))
         .route("/deadlines/{id}", put(deadlines::update).delete(deadlines::delete))
         .route("/deadlines/{id}/ics", get(deadlines::ics_one))
+        .route("/deadlines/{id}/done", post(deadlines::done))
         .route("/overview", get(deadlines::overview))
         .route("/stats", get(stats::stats))
         .route("/settings/mail", get(mail::get_settings).put(mail::put_settings))
         .route("/settings/mail/test", post(mail::test))
         .route("/settings/features", get(features::get).put(features::put))
         .route("/notices", get(smart::list))
+        .route("/suggestions", get(suggest::list))
+        .route("/suggestions/accept", post(suggest::accept))
         .route("/notices/dismiss", post(smart::dismiss))
         .route("/import/paperless", post(paperless::start))
         .route("/import/jobs", get(paperless::jobs))

@@ -1,5 +1,5 @@
 //! Bereiche (Privat, Familie, Firma …), Mitglieder und die Stammdaten eines Bereichs:
-//! Schlagwörter, Absender und Dokumentarten.
+//! Tags, Absender und Dokumentarten.
 
 use crate::{
     auth::{require_space, CurrentUser, Role},
@@ -63,6 +63,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(b): J
     sqlx::query("INSERT INTO spaces (id, name, created_at) VALUES (?, ?, ?)").bind(&id).bind(&name).bind(now()).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'owner')").bind(&id).bind(&user.id).execute(&mut *tx).await?;
     tx.commit().await?;
+    copy_tags_into(&state.db, &user.id, &id).await?;
     Ok(Json(json!({"id": id})))
 }
 
@@ -81,8 +82,8 @@ pub struct AutoBody {
     paths: bool,
 }
 
-/// Automatisch zuordnen oder nur von Hand – je Art (Schlagwörter, Absender, Arten, Speicherpfade).
-/// Wer Schlagwörter usw. bearbeiten darf, darf auch das einstellen.
+/// Automatisch zuordnen oder nur von Hand – je Art (Tags, Absender, Arten, Speicherpfade).
+/// Wer Tags usw. bearbeiten darf, darf auch das einstellen.
 pub async fn set_auto(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<AutoBody>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &id, Role::Editor).await?;
     sqlx::query("UPDATE spaces SET auto_tags = ?, auto_correspondents = ?, auto_types = ?, auto_paths = ? WHERE id = ?")
@@ -93,7 +94,7 @@ pub async fn set_auto(State(state): State<AppState>, user: CurrentUser, Path(id)
         .bind(&id)
         .execute(&state.db)
         .await?;
-    let detail = format!("Schlagwörter {}, Absender {}, Arten {}, Speicherpfade {}", onoff(b.tags), onoff(b.correspondents), onoff(b.types), onoff(b.paths));
+    let detail = format!("Tags {}, Absender {}, Arten {}, Speicherpfade {}", onoff(b.tags), onoff(b.correspondents), onoff(b.types), onoff(b.paths));
     crate::audit::log(&state.db, Some(&user.id), Some(&id), "space.auto", &id, &detail).await;
     Ok(Json(json!({"ok": true})))
 }
@@ -222,7 +223,125 @@ pub async fn remove_member(State(state): State<AppState>, user: CurrentUser, Pat
     Ok(Json(json!({"ok": true})))
 }
 
-// ---------- Stammdaten: Schlagwörter, Absender, Dokumentarten ----------
+// ---------- Tags gelten in allen eigenen Bereichen ----------
+//
+// Tags werden weiter je Bereich gespeichert (so sieht niemand Tags aus Bereichen, die ihn nichts
+// angehen), aber über alle Bereiche, die einem gehören, gleich gehalten: Anlegen, Umbenennen,
+// Farbe, Regel und Löschen wirken in allen eigenen Bereichen. Bereiche anderer, in denen man nur
+// mitarbeitet, bekommen die eigenen Tags nicht.
+
+/// Die anderen Bereiche, die mit `space` gleiche Tags haben: alle, die `user` gehören – aber nur,
+/// wenn `space` selbst ihm gehört.
+pub async fn tag_siblings(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT m.space_id FROM space_members m
+         WHERE m.user_id = ?1 AND m.role = 'owner' AND m.space_id <> ?2
+           AND EXISTS (SELECT 1 FROM space_members o WHERE o.space_id = ?2 AND o.user_id = ?1 AND o.role = 'owner')",
+    )
+    .bind(user)
+    .bind(space)
+    .fetch_all(db)
+    .await?)
+}
+
+#[derive(sqlx::FromRow, Clone)]
+struct TagDef {
+    name: String,
+    color: String,
+    match_algo: String,
+    match_text: String,
+    match_insensitive: bool,
+    is_inbox: bool,
+}
+
+async fn tag_def(db: &sqlx::SqlitePool, id: &str) -> ApiResult<Option<TagDef>> {
+    Ok(sqlx::query_as("SELECT name, color, match_algo, match_text, match_insensitive, is_inbox FROM tags WHERE id = ?").bind(id).fetch_optional(db).await?)
+}
+
+/// Tag (nach dem Anlegen oder Ändern) in die anderen eigenen Bereiche übertragen.
+/// `old_name`: bisheriger Name, falls umbenannt wurde.
+pub async fn sync_tag(db: &sqlx::SqlitePool, user: &str, space: &str, tag_id: &str, old_name: Option<&str>) -> ApiResult<()> {
+    let Some(def) = tag_def(db, tag_id).await? else { return Ok(()) };
+    for other in tag_siblings(db, user, space).await? {
+        let find = |name: String| {
+            let other = other.clone();
+            async move { sqlx::query_scalar::<_, String>("SELECT id FROM tags WHERE space_id = ? AND name = ? COLLATE NOCASE").bind(&other).bind(name).fetch_optional(db).await }
+        };
+        let target = match find(old_name.unwrap_or(&def.name).to_string()).await? {
+            Some(id) => Some(id),
+            None => find(def.name.clone()).await?,
+        };
+        let id = match target {
+            Some(id) => {
+                // Umbenennen nur, wenn es den neuen Namen dort nicht schon gibt
+                let clash: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tags WHERE space_id = ? AND name = ? COLLATE NOCASE AND id <> ?)")
+                    .bind(&other)
+                    .bind(&def.name)
+                    .bind(&id)
+                    .fetch_one(db)
+                    .await?;
+                if !clash {
+                    sqlx::query("UPDATE tags SET name = ? WHERE id = ?").bind(&def.name).bind(&id).execute(db).await?;
+                }
+                id
+            }
+            None => insert_meta_new(db, &other, Meta::Tags, &def.name, Some(&def.color)).await?.0,
+        };
+        sqlx::query("UPDATE tags SET color = ?, match_algo = ?, match_text = ?, match_insensitive = ?, is_inbox = ? WHERE id = ?")
+            .bind(&def.color)
+            .bind(&def.match_algo)
+            .bind(&def.match_text)
+            .bind(def.match_insensitive)
+            .bind(def.is_inbox)
+            .bind(&id)
+            .execute(db)
+            .await?;
+        crate::matching::forget(&other);
+        if old_name.is_some() {
+            crate::documents::reindex_space(db, Some(&other)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Gleichnamige Tags in den anderen eigenen Bereichen löschen.
+async fn sync_tag_delete(db: &sqlx::SqlitePool, user: &str, space: &str, name: &str) -> ApiResult<()> {
+    for other in tag_siblings(db, user, space).await? {
+        sqlx::query("DELETE FROM tags WHERE space_id = ? AND name = ? COLLATE NOCASE").bind(&other).bind(name).execute(db).await?;
+        crate::matching::forget(&other);
+        crate::documents::reindex_space(db, Some(&other)).await?;
+    }
+    Ok(())
+}
+
+/// Neuer Bereich: alle Tags aus den anderen eigenen Bereichen übernehmen.
+async fn copy_tags_into(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiResult<()> {
+    let defs: Vec<TagDef> = sqlx::query_as(
+        "SELECT t.name, t.color, t.match_algo, t.match_text, t.match_insensitive, t.is_inbox FROM tags t
+         JOIN space_members m ON m.space_id = t.space_id AND m.user_id = ? AND m.role = 'owner'
+         WHERE t.space_id <> ? ORDER BY t.rowid",
+    )
+    .bind(user)
+    .bind(space)
+    .fetch_all(db)
+    .await?;
+    for d in defs {
+        let (id, created) = insert_meta_new(db, space, Meta::Tags, &d.name, Some(&d.color)).await?;
+        if created {
+            sqlx::query("UPDATE tags SET match_algo = ?, match_text = ?, match_insensitive = ?, is_inbox = ? WHERE id = ?")
+                .bind(&d.match_algo)
+                .bind(&d.match_text)
+                .bind(d.match_insensitive)
+                .bind(d.is_inbox)
+                .bind(&id)
+                .execute(db)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+// ---------- Stammdaten: Tags, Absender, Dokumentarten ----------
 
 #[derive(Clone, Copy)]
 pub enum Meta {
@@ -355,6 +474,9 @@ pub async fn meta_create(State(state): State<AppState>, user: CurrentUser, Path(
     if let (Some(p), true) = (path, created) {
         sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&new).execute(&state.db).await?;
     }
+    if let Meta::Tags = meta {
+        sync_tag(&state.db, &user.id, &id, &new, None).await?;
+    }
     Ok(Json(json!({"id": new})))
 }
 
@@ -417,6 +539,7 @@ pub async fn meta_update(
         crate::matching::validate(&rule.match_algo, &rule.match_text).map_err(bad)?;
     }
     let path = check_path(meta, b.path.as_deref())?;
+    let old_name: Option<String> = sqlx::query_scalar(&format!("SELECT name FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).fetch_optional(&state.db).await?;
     let n = match (meta, b.color.as_deref().filter(|c| valid_color(c))) {
         (Meta::Tags, Some(color)) => sqlx::query("UPDATE tags SET name = ?, color = ? WHERE id = ? AND space_id = ?").bind(&name).bind(color).bind(&item).bind(&id).execute(&state.db).await?,
         _ => sqlx::query(&format!("UPDATE {} SET name = ? WHERE id = ? AND space_id = ?", meta.table())).bind(&name).bind(&item).bind(&id).execute(&state.db).await?,
@@ -431,6 +554,9 @@ pub async fn meta_update(
     if let Some(p) = path {
         sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&item).execute(&state.db).await?;
     }
+    if let Meta::Tags = meta {
+        sync_tag(&state.db, &user.id, &id, &item, old_name.as_deref()).await?;
+    }
     crate::matching::forget(&id);
     crate::documents::reindex_space(&state.db, Some(&id)).await?;
     crate::mirror::touch(&state);
@@ -440,7 +566,11 @@ pub async fn meta_update(
 pub async fn meta_delete(State(state): State<AppState>, user: CurrentUser, Path((id, kind, item)): Path<(String, String, String)>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &id, Role::Editor).await?;
     let meta = Meta::from_path(&kind)?;
+    let name: Option<String> = sqlx::query_scalar(&format!("SELECT name FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).fetch_optional(&state.db).await?;
     sqlx::query(&format!("DELETE FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).execute(&state.db).await?;
+    if let (Meta::Tags, Some(name)) = (meta, name) {
+        sync_tag_delete(&state.db, &user.id, &id, &name).await?;
+    }
     crate::matching::forget(&id);
     crate::documents::reindex_space(&state.db, Some(&id)).await?;
     crate::mirror::touch(&state);

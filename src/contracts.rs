@@ -17,6 +17,57 @@ pub const CATEGORIES: &[&str] = &[
     "strom-gas", "internet-telefon", "mobilfunk", "versicherung", "streaming", "software", "fitness", "miete", "kredit", "auto", "zeitung", "verein", "sonstiges",
 ];
 
+/// Anzeigename einer Kategorie (wie in der Oberfläche)
+pub fn category_label(c: &str) -> &'static str {
+    match c {
+        "strom-gas" => "Strom & Gas",
+        "internet-telefon" => "Internet",
+        "mobilfunk" => "Mobilfunk",
+        "versicherung" => "Versicherung",
+        "streaming" => "Streaming",
+        "software" => "Software",
+        "fitness" => "Fitness",
+        "miete" => "Miete",
+        "kredit" => "Kredit",
+        "auto" => "Auto",
+        "zeitung" => "Abo",
+        "verein" => "Mitgliedschaft",
+        _ => "Vertrag",
+    }
+}
+
+/// Kategorie aus Anbieter, Titel und Dokumentart raten („Allianz Versicherungs-AG“ → versicherung)
+pub fn guess_category(text: &str) -> &'static str {
+    const WORDS: &[(&str, &[&str])] = &[
+        ("versicherung", &["versicherung", "police", "allianz", "huk", "ergo", "axa", "generali", "debeka", "devk", "signal iduna", "r+v", "haftpflicht", "hausrat", "krankenkasse", "aok", "barmer", "techniker"]),
+        ("mobilfunk", &["mobilfunk", "handy", "sim", "o2", "congstar", "1&1 mobil", "aldi talk", "fraenk"]),
+        ("internet-telefon", &["internet", "dsl", "glasfaser", "festnetz", "kabel", "telekom", "vodafone", "1&1", "o2 my home", "pyur", "netcologne", "m-net"]),
+        ("strom-gas", &["strom", "gas", "energie", "stadtwerke", "e.on", "eon", "vattenfall", "enbw", "yello", "tibber", "eprimo", "lichtblick", "rwe", "fernwärme", "wärme"]),
+        ("streaming", &["netflix", "spotify", "disney", "dazn", "sky", "prime video", "apple tv", "youtube premium", "rtl+", "joyn", "waipu"]),
+        ("software", &["software", "lizenz", "microsoft 365", "office 365", "adobe", "cloud", "hosting", "domain", "hetzner", "ionos", "strato"]),
+        ("fitness", &["fitness", "studio", "mcfit", "fitx", "urban sports", "clever fit", "gym"]),
+        ("miete", &["miete", "mietvertrag", "vermieter", "hausverwaltung", "wohnungsbau", "wohnungsgenossenschaft"]),
+        ("kredit", &["kredit", "darlehen", "finanzierung", "ratenkauf"]),
+        ("auto", &["kfz", "leasing", "auto", "fahrzeug", "adac", "werkstatt"]),
+        ("zeitung", &["zeitung", "zeitschrift", "abo", "magazin", "spiegel", "zeit verlag"]),
+        ("verein", &["verein", "mitglied", "e.v.", "e. v.", "gewerkschaft", "club"]),
+    ];
+    let t = format!(" {} ", text.to_lowercase());
+    for (cat, words) in WORDS {
+        // Ganze Wörter bzw. Wortanfänge – „sim“ nicht in „simon“, „gas“ nicht in „gasse“
+        if words.iter().any(|w| {
+            t.match_indices(w).any(|(i, _)| {
+                let before = t[..i].chars().last().is_none_or(|c| !c.is_alphanumeric());
+                let after = t[i + w.len()..].chars().next();
+                before && (w.len() >= 5 || after.is_none_or(|c| !c.is_alphanumeric()))
+            })
+        }) {
+            return cat;
+        }
+    }
+    "sonstiges"
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
     Days,

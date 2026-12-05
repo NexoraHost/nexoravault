@@ -60,6 +60,10 @@ export default function ContractEdit() {
         return Number.isFinite(v) && v > 0 ? v : null
       }
       f.amount = params.get('amount') ?? ''
+      const cat = params.get('category')
+      if (cat && cat in CATEGORIES) f.category = cat
+      const iv = params.get('interval')
+      if (iv === 'monthly' || iv === 'quarterly' || iv === 'halfyearly' || iv === 'yearly') f.billing_interval = iv
       f.contract_number = params.get('contract_number') ?? ''
       f.customer_number = params.get('customer_number') ?? ''
       f.start_date = params.get('start_date') ?? ''

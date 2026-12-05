@@ -269,7 +269,7 @@ pub struct ExportQuery {
     space_id: Option<String>,
     /// Steuer-Export: nur Dokumente dieses Jahres …
     year: Option<i32>,
-    /// … mit diesem Schlagwort (z. B. „Steuer“)
+    /// … mit diesem Tag (z. B. „Steuer“)
     tag_id: Option<String>,
 }
 
@@ -362,7 +362,7 @@ pub async fn export(State(state): State<AppState>, user: CurrentUser, Query(q): 
     }
 
     // Tabellen und JSON
-    let mut doc_rows = vec![["Bereich", "Datei", "Original", "Titel", "Datum", "Absender", "Dokumentart", "Schlagwörter", "Betrag (erkannt)", "Notizen", "Hinzugefügt", "Ursprünglicher Dateiname", "ID"]
+    let mut doc_rows = vec![["Bereich", "Datei", "Original", "Titel", "Datum", "Absender", "Dokumentart", "Tags", "Betrag (erkannt)", "Notizen", "Hinzugefügt", "Ursprünglicher Dateiname", "ID"]
         .map(String::from)
         .to_vec()];
     let mut doc_json = Vec::new();
@@ -509,7 +509,7 @@ pub async fn export(State(state): State<AppState>, user: CurrentUser, Query(q): 
         let readme = format!(
             "NexoraVault – Steuer-Export {}\r\n\r\nAlle Dokumente des Jahres{}, sortiert nach Bereich und Absender.\r\n\r\ndokumente.csv   Übersicht mit erkanntem Betrag\r\nsummen.csv      Summen je Absender\r\n\r\nDie Beträge wurden automatisch aus dem Text erkannt – bitte vor der Steuererklärung prüfen.\r\n",
             q.year.unwrap_or_default(),
-            if q.tag_id.is_some() { " mit dem gewählten Schlagwort" } else { "" }
+            if q.tag_id.is_some() { " mit dem gewählten Tag" } else { "" }
         );
         vec![
             ("LIESMICH.txt".into(), readme.into_bytes()),

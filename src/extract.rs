@@ -44,6 +44,26 @@ pub struct Extracted {
     /// Nach der Mindestlaufzeit jederzeit/monatlich kündbar
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renewal_open: bool,
+    /// Zahlweise des Betrags bei Verträgen: monthly | quarterly | halfyearly | yearly
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interval: String,
+    /// Vertragsart (Kategorie wie bei Verträgen), nur bei Verträgen
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    /// Vertragsende, z. B. aus einer Kündigungsbestätigung („zum 31.03.2027“)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+    /// Rechnung ist schon bezahlt bzw. wird abgebucht – nichts zu tun
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paid: bool,
+    /// Was der Brief von einem will: sign | submit | reply | appointment
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_date: Option<String>,
+    /// Die Stelle im Brief, gekürzt (zum Wiedererkennen)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action_hint: String,
 }
 
 impl Extracted {
@@ -266,6 +286,31 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
     let open = re(&OPEN, r"(?i)auf\s+unbestimmte\s+zeit|monatlich\s+k[üu]ndbar|jederzeit\s+k[üu]ndbar");
     e.renewal_open = e.renewal_months.is_none() && open.is_match(text);
 
+    if let Some(label) = e.amount_cents.map(|_| e.amount_label.to_lowercase()) {
+        static IV: OnceLock<Regex> = OnceLock::new();
+        let iv = re(&IV, r"(?i)(monat|vierteljahr|quartal|halbjahr|jahr|jährlich|monatlich)");
+        let near = text.find(&e.amount_label).map(|i| {
+            let rest = &text[i..];
+            rest.char_indices().nth(120).map_or(rest, |(j, _)| &rest[..j]).to_lowercase()
+        });
+        let hay = format!("{label} {}", near.unwrap_or_default());
+        e.interval = match iv.find(&hay).map(|m| m.as_str().to_lowercase()) {
+            Some(w) if w.starts_with("monat") => "monthly",
+            Some(w) if w.starts_with("viertel") || w.starts_with("quartal") => "quarterly",
+            Some(w) if w.starts_with("halb") => "halfyearly",
+            Some(w) if w.starts_with("jahr") || w.starts_with("jähr") => "yearly",
+            _ => "",
+        }
+        .to_string();
+    }
+    e.end_date = end_date(text);
+    e.paid = is_paid(text);
+    if let Some(a) = action(text, doc_date) {
+        e.action = a.kind.to_string();
+        e.action_date = a.date;
+        e.action_hint = a.hint;
+    }
+
     let head: String = text.chars().take(3000).collect::<String>().to_lowercase();
     e.kind = if e.notice_value.is_some() || e.term_months.is_some() || e.renewal_months.is_some() {
         "contract".into()
@@ -274,12 +319,152 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
     } else {
         String::new()
     };
+    if e.kind == "contract" {
+        let head: String = text.chars().take(1500).collect();
+        e.category = Some(crate::contracts::guess_category(&head)).filter(|c| *c != "sonstiges").unwrap_or_default().to_string();
+    }
     e
+}
+
+/// Vertragsende in Kündigungsbestätigungen: „zum 31.03.2027“, „endet am …“, „Vertragsende: …“
+fn end_date(text: &str) -> Option<String> {
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    static END: OnceLock<Regex> = OnceLock::new();
+    let head: String = text.chars().take(4000).collect::<String>();
+    if !re(&HEAD, r"(?i)k[üu]ndigung|vertragsende|beendigung|vertrag\s+endet|endet\s+am").is_match(&head) {
+        return None;
+    }
+    let end = re(&END, r"(?i)(?:vertragsende|vertrag\s+endet(?:\s+(?:am|zum))?|endet\s+(?:am|zum|mit\s+ablauf\s+des)|beendet\s+(?:am|zum)|wirksam\s+zum|k[üu]ndigung\s+zum|gek[üu]ndigt\s+zum|l[äa]uft\s+(?:noch\s+)?bis(?:\s+zum)?|zum\s+(?:ablauf\s+des\s+)?)\s*[:.]?\s*(?:den\s+)?");
+    for m in end.find_iter(&head) {
+        let rest = &head[m.end()..];
+        let cut = rest.char_indices().nth(14).map_or(rest.len(), |(i, _)| i);
+        // Datum muss direkt folgen
+        if let Some(s) = crate::dates::spans(&rest[..cut]).into_iter().find(|s| s.start <= 1) {
+            return Some(s.date.format("%Y-%m-%d").to_string());
+        }
+    }
+    None
+}
+
+/// Schon bezahlt oder per Lastschrift – dann ist bei der Rechnung nichts zu tun
+fn is_paid(text: &str) -> bool {
+    static PAID: OnceLock<Regex> = OnceLock::new();
+    re(
+        &PAID,
+        r"(?ix)
+        bereits\s+(?:bezahlt|beglichen|abgebucht|eingezogen|erhalten)
+        | (?:betrag|rechnungsbetrag|summe)\s+(?:wurde|wird)\s+(?:bereits\s+)?(?:von\s+ihrem\s+konto\s+|per\s+lastschrift\s+|[^.\n]{0,40}?)(?:abgebucht|eingezogen|beglichen|belastet)
+        | wird\s+(?:in\s+den\s+nächsten\s+tagen\s+)?(?:von\s+ihrem\s+konto\s+)?(?:per\s+(?:sepa-)?lastschrift\s+)?(?:abgebucht|eingezogen)
+        | (?:bezahlt|beglichen)\s+(?:am|per|mit|via|über)\b
+        | zahlung\s+(?:dankend\s+)?(?:erhalten|eingegangen)
+        | zahlungsart\s*:?\s*(?:paypal|kreditkarte|sepa-lastschrift|lastschrift|bar|ec-karte|girocard|sofortüberweisung|klarna)
+        | sepa-lastschrift(?:mandat|verfahren)?|lastschrifteinzug|lastschriftverfahren
+        | bitte\s+nicht\s+überweisen|kein\s+handlungsbedarf|nicht\s+zu\s+überweisen
+        | rechnung\s+ist\s+(?:bereits\s+)?bezahlt",
+    )
+    .is_match(text)
+}
+
+pub struct Action {
+    pub kind: &'static str,
+    pub date: Option<String>,
+    pub hint: String,
+}
+
+/// Was will der Brief von mir? Unterschreiben, Unterlagen einreichen, antworten, Termin wahrnehmen.
+/// Nur ausdrückliche Aufforderungen zählen – Werbung („melden Sie sich gern“) nicht.
+pub fn action(text: &str, doc_date: Option<&str>) -> Option<Action> {
+    const KINDS: &[(&str, &str)] = &[
+        (
+            "appointment",
+            r"(?:ihr(?:en)?|der|den|einen|zum|zu\s+einem)\s+(?:untersuchungs|vorstellungs|beratungs|besprechungs|behandlungs|anhörungs|gesprächs)?termin\b|laden\s+(?:wir\s+)?sie[^.\n]{0,80}?\bein\b|einladung\s+zu[mr]?\b|vorladung|bitte\s+erscheinen\s+sie",
+        ),
+        (
+            "sign",
+            r"unterschrieben\s+(?:an\s+uns\s+)?zur[üu]ck|unterzeichnet\s+(?:an\s+uns\s+)?zur[üu]ck|bitte\s+(?:unterschreiben|unterzeichnen)|unterschreiben\s+sie\b|mit\s+ihrer\s+unterschrift\s+(?:versehen|zur[üu]ck)|gegengezeichnet",
+        ),
+        (
+            "submit",
+            r"(?:reichen\s+sie|senden\s+sie\s+uns|schicken\s+sie\s+uns|lassen\s+sie\s+uns|bitte\s+(?:senden|schicken|reichen|übersenden|übermitteln))[^.\n]{0,120}?(?:unterlagen|nachweis|bescheinigung|kopie|belege?|formular|antrag|dokumente|fragebogen|zählerstand)|(?:unterlagen|nachweise?|belege|bescheinigung|fragebogen)[^.\n]{0,60}?(?:nachreichen|einreichen|zukommen\s+zu\s+lassen|vorzulegen|vorlegen|zurückzusenden)|benötigen\s+(?:wir\s+)?(?:noch\s+)?(?:folgende|die\s+folgenden|weitere)\s+(?:unterlagen|angaben|nachweise)",
+        ),
+        (
+            "reply",
+            r"bitte\s+(?:teilen\s+sie\s+uns|antworten\s+sie|geben\s+sie\s+uns[^.\n]{0,40}?(?:bescheid|rückmeldung|mitteilung)|nehmen\s+sie[^.\n]{0,30}?stellung)|um\s+(?:ihre\s+)?(?:antwort|rückmeldung|stellungnahme|mitteilung)\s+(?:bis|innerhalb|binnen)|wir\s+bitten\s+(?:sie\s+)?um\s+(?:ihre\s+)?(?:antwort|rückmeldung|stellungnahme)",
+        ),
+    ];
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let res = RES.get_or_init(|| KINDS.iter().map(|(k, p)| (*k, Regex::new(&format!("(?i){p}")).expect("Regex"))).collect());
+    let end = text.char_indices().nth(30_000).map_or(text.len(), |(i, _)| i);
+    let text = &text[..end];
+    let issue = doc_date.and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+    let floor = |i: usize| (0..=i).rev().find(|j| text.is_char_boundary(*j)).unwrap_or(0);
+    let ceil = |i: usize| (i.min(text.len())..=text.len()).find(|j| text.is_char_boundary(*j)).unwrap_or(text.len());
+    for (kind, r) in res {
+        for m in r.find_iter(text) {
+            // Umgebung: kurz davor bis etwas dahinter, nicht über Absätze hinweg
+            let mut a = floor(m.start().saturating_sub(100));
+            let mut b = ceil(m.end() + 180);
+            if let Some(p) = text[a..m.start()].rfind("\n\n") {
+                a += p + 2;
+            }
+            if let Some(p) = text[m.end()..b].find("\n\n") {
+                b = m.end() + p;
+            }
+            let window = &text[a..b];
+            // Datum in der Nähe, das nach dem Briefdatum liegt (keine Zeiträume in der Vergangenheit)
+            let date = crate::dates::spans(window).into_iter().map(|s| s.date).find(|d| issue.is_none_or(|i| *d > i));
+            if *kind == "appointment" && date.is_none() {
+                continue;
+            }
+            // Fundstelle als Hinweis: der Satz um den Treffer
+            // Satzgrenzen: Punkt mit Leerzeichen/Zeilenende (nicht in Daten wie 15.01.2027), ! ? oder Absatz
+            let pre = &text[a..m.start()];
+            let s0 = ["\n\n", ". ", ".\n", "! ", "? ", ":\n"].iter().filter_map(|p| pre.rfind(p).map(|i| i + p.len())).max().map_or(a, |i| a + i);
+            let post = &text[m.end()..b];
+            let s1 = [".\n", ". ", "\n\n", "!", "?"].iter().filter_map(|p| post.find(p).map(|i| i + 1)).min().map_or(b, |i| m.end() + i);
+            let hint: String = text[s0..s1].split_whitespace().collect::<Vec<_>>().join(" ");
+            let hint = if hint.chars().count() > 160 { format!("{}…", hint.chars().take(159).collect::<String>()) } else { hint };
+            return Some(Action { kind, date: date.map(|d| d.format("%Y-%m-%d").to_string()), hint });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions() {
+        let a = action("Sehr geehrter Herr Muster,\nbitte senden Sie uns die Unterlagen (Gehaltsnachweis, Kopie des Ausweises) bis zum 15.01.2027 zurück.\nMit freundlichen Grüßen", Some("2026-12-01")).unwrap();
+        assert_eq!((a.kind, a.date.as_deref()), ("submit", Some("2027-01-15")));
+        assert!(a.hint.contains("Unterlagen"));
+        // Gescannt: Zeilenumbrüche mitten im Satz
+        let a = action("für die Prüfung benötigen wir noch\nUnterlagen. Bitte senden Sie uns die Unterlagen\n(Gehaltsnachweise, Kopie\ndes Ausweises) bis zum 15.01.2027 zu.\n\nMit freundlichen Grüßen", Some("2026-12-01")).unwrap();
+        assert_eq!(a.hint, "Bitte senden Sie uns die Unterlagen (Gehaltsnachweise, Kopie des Ausweises) bis zum 15.01.2027 zu.");
+        let a = action("Bitte unterschreiben Sie beide Exemplare und senden Sie eines an uns zurück.", Some("2026-12-01")).unwrap();
+        assert_eq!((a.kind, a.date), ("sign", None));
+        let a = action("Praxis Dr. Beispiel\nIhr Termin am 12.01.2027 um 10:30 Uhr\nBitte bringen Sie Ihre Versichertenkarte mit.", Some("2026-12-01")).unwrap();
+        assert_eq!((a.kind, a.date.as_deref()), ("appointment", Some("2027-01-12")));
+        // Termin ohne Datum ist kein Termin
+        assert!(action("Vereinbaren Sie Ihren Termin online.", None).is_none());
+        // Werbung ist keine Aufforderung
+        assert!(action("Melden Sie sich gern bei Fragen. Wir freuen uns auf Sie!", None).is_none());
+        let a = action("Wir bitten um Ihre Stellungnahme bis zum 20.01.2027.", Some("2026-12-10")).unwrap();
+        assert_eq!((a.kind, a.date.as_deref()), ("reply", Some("2027-01-20")));
+    }
+
+    #[test]
+    fn paid_and_end() {
+        assert!(is_paid("Rechnung\nGesamtbetrag 12,99 €\nDer Betrag wird von Ihrem Konto abgebucht."));
+        assert!(is_paid("Zahlungsart: PayPal"));
+        assert!(!is_paid("Rechnung\nBitte überweisen Sie 12,99 € bis zum 15.01.2027."));
+        assert_eq!(end_date("Kündigungsbestätigung\nwir bestätigen Ihre Kündigung zum 31.03.2027."), Some("2027-03-31".into()));
+        assert_eq!(end_date("Ihr Vertrag endet am 30.06.2027"), Some("2027-06-30".into()));
+        assert_eq!(end_date("Rechnung zum 31.03.2027"), None);
+        let e = extract("Ihr Vertrag\nMonatsbeitrag 29,99 € monatlich\nMindestlaufzeit 24 Monate", None);
+        assert_eq!(e.interval, "monthly");
+    }
 
     #[test]
     fn amounts() {

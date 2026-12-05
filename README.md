@@ -16,16 +16,19 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - Hochladen per Drag & drop, Handy-Kamera („Scannen“) oder „Teilen → NexoraVault“ auf Android
 - Texterkennung (OCR) für Scans und Fotos – jedes Dokument wird durchsuchbar, auf Wunsch als durchsuchbares PDF
 - **Suchleiste immer oben** (Strg+K): Treffer mit Vorschau schon beim Tippen
-- Volltextsuche, die auch **Wortteile** findet („versicherung“ → „Hausratversicherung“), mit „genauer Phrase“, `-ausschließen` und Treffer-Ausschnitten – durchsucht Text, Titel, Notizen, Schlagwörter, Absender und Art
-- **Automatische Zuordnung wie in Paperless:** Schlagwörter, Absender und Dokumentart per Regel (eines der Wörter, alle Wörter, exakt, regulärer Ausdruck, ungefähr) oder **selbstlernend** aus deinen bereits geprüften Dokumenten; Regeln lassen sich direkt an Beispieltext testen
-- Posteingang-Schlagwort für alles, was noch geprüft werden muss; Dokumentdatum wird automatisch erkannt
-- Dokumentenliste wie in Paperless: Liste oder Kacheln, Spalten wählbar, Sortieren per Klick, Mehrfach-Filter (Schlagwörter mit „und/oder/ohne“, Absender, Art, Speicherpfad, Datum, hinzugefügt)
+- Volltextsuche, die auch **Wortteile** findet („versicherung“ → „Hausratversicherung“), mit „genauer Phrase“, `-ausschließen` und Treffer-Ausschnitten – durchsucht Text, Titel, Notizen, Tags, Absender und Art
+- **Automatische Zuordnung wie in Paperless:** Tags, Absender und Dokumentart per Regel (eines der Wörter, alle Wörter, exakt, regulärer Ausdruck, ungefähr) oder **selbstlernend** aus deinen bereits geprüften Dokumenten; Regeln lassen sich direkt an Beispieltext testen
+- Posteingang-Tag für alles, was noch geprüft werden muss; Dokumentdatum wird automatisch erkannt
+- Dokumentenliste wie in Paperless: Liste oder Kacheln, Spalten wählbar, Sortieren per Klick, Mehrfach-Filter (Tags mit „und/oder/ohne“, Absender, Art, Speicherpfad, Datum, hinzugefügt)
 - **Gespeicherte Ansichten** in der Seitenleiste und auf der Übersicht („Offene Rechnungen“, „Steuer 2026“ …)
 - **Dokument-Ansicht wie in Paperless:** Reiter für Details, Inhalt, Metadaten, Notizen, Verlauf (wer hat wann was gemacht) und Berechtigungen; Herunterladen (Original oder durchsuchbares PDF), Drucken, Ähnliche Dokumente, **PDF bearbeiten** (Seiten drehen und löschen), **per E-Mail senden**
 - **Benutzerdefinierte Felder** je Bereich: Text, Zahl, Geldbetrag, Datum, Ja/Nein, Link, Auswahl
-- **Massenbearbeitung:** mehrere Dokumente auswählen und Schlagwörter, Absender, Art oder Speicherpfad setzen, neu verarbeiten oder löschen
+- **Massenbearbeitung:** mehrere Dokumente auswählen und Tags, Absender, Art oder Speicherpfad setzen, neu verarbeiten oder löschen
 - **Speicherpfade** (`{correspondent}/{created_year}/{title}`) und ein lesbarer **Ablage-Ordner**: bei unverschlüsselter Speicherung liegen die Dateien zusätzlich sortiert wie im Explorer – ideal für die NAS-Freigabe
-- **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Schlagwörter festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
+- **Handy als Scanner:** Brief fotografieren – das Blatt wird erkannt, gerade gezogen und aufgehellt (Dokument, Farbe, Schwarz-weiß); mehrere Seiten werden ein PDF. Alles passiert auf dem Handy, hochgeladen wird nur das fertige PDF
+- **Zu erledigen:** NexoraVault findet in Briefen, was zu tun ist – bezahlen (nicht bei Lastschrift), unterschreiben, Unterlagen einreichen, antworten, Termine – und erkennt Verträge, neue Briefe zu bestehenden Verträgen und Kündigungsbestätigungen. Auf der Übersicht mit einem Klick eintragen, vorher anpassen oder ausblenden
+- **Scanner-Ordner:** Scanner speichert in einen Netzwerkordner, NexoraVault holt die Dateien ab – jede Person mit eigenem Unterordner und eigenem Ziel-Bereich; in den Einstellungen ein- und ausschaltbar
+- **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Tags festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
 - Vorschau direkt im Browser, auch am Handy
 
 **Verträge & Kosten**
@@ -45,7 +48,7 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - Protokoll, wer wann welches Dokument geöffnet hat
 
 **Umzug aus Paperless-ngx**
-- Adresse und API-Token eingeben – Dokumente, erkannter Text, Schlagwörter (mit Farben), Absender, Dokumentarten, **Zuordnungsregeln**, Posteingang und Notizen werden übernommen
+- Adresse und API-Token eingeben – Dokumente, erkannter Text, Tags (mit Farben), Absender, Dokumentarten, **Zuordnungsregeln**, Posteingang und Notizen werden übernommen
 - Wiederholbar: schon übernommene Dokumente werden übersprungen, Paperless wird nicht verändert
 
 **Sicherheit & Datenschutz**
@@ -86,6 +89,22 @@ docker run -d --name nexoravault -p 8090:8090 \
 Update: per Knopfdruck in der Weboberfläche (Einstellungen → Über & Update). Das erledigt der Dienst `updater` aus der [`docker-compose.yml`](docker-compose.yml) (Watchtower, nur für NexoraVault und nur auf Klick); den geheimen Token legt NexoraVault selbst an. Ohne ihn: `docker compose pull && docker compose up -d`.
 
 Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem Internet einen Reverse-Proxy mit HTTPS davorsetzen und `NV_PUBLIC_URL` setzen.
+
+## Scanner-Ordner
+
+Einschalten unter *Einstellungen → Funktionen*, dann wählt jede Person unter *Einstellungen → Scanner-Ordner* ihren Bereich. Jede Person bekommt einen eigenen Unterordner (`scanner/<Benutzername>`); Dateien direkt im Hauptordner gehören der Person, die das als Administrator für sich eingestellt hat. Abgeholt wird, sobald eine Datei fertig geschrieben ist; danach ist sie aus dem Ordner weg. Was nicht übernommen werden kann, landet in `fehler/` mit einer Erklärung.
+
+**Als Windows-Netzwerkordner freigeben (Server im Heimnetz):**
+
+```bash
+curl -fsSL https://github.com/nexorahost/nexoravault/releases/latest/download/install.sh | sudo bash -s -- --scanner-share
+```
+
+Richtet Samba ein (nur aus privaten Netzen erreichbar), zeigt Benutzer und Passwort und speichert beides in `/etc/nexoravault/scanner-share.txt`. Im Scanner als Ziel: `\\<Server>\scanner\<Unterordner>`. Entfernen: `--scanner-share-off`.
+
+**Docker:** Der Ordner liegt unter `./data/scanner`. Freigeben z. B. über die Freigabe des NAS/Hosts; Dateien müssen für den Benutzer mit der ID 10001 les- und löschbar sein.
+
+**Server im Internet:** Netzwerkordner gehören nicht ins Internet – dort lieber „Scan an E-Mail“ und den E-Mail-Import nutzen.
 
 ## Verschlüsselung
 
@@ -154,6 +173,7 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
 | `NV_WATCHTOWER_URL` | – | Docker: Update-Knopf über den Dienst `updater` (siehe docker-compose.yml). Token automatisch in `data/update-token`, oder selbst per `NV_WATCHTOWER_TOKEN` |
 | `TZ` | Docker: `Europe/Berlin` | Zeitzone für Uhrzeiten, Fristen und den Nachtmodus (nativ gilt die des Systems) |
+| `NV_SCANNER_DIR` | `<Datenverzeichnis>/scanner` | Scanner-Ordner (Docker: `./data/scanner`) |
 | `NV_MAIL_CA_FILE` | – | Zusätzliche CA (PEM) für eigene Mailserver mit selbst signiertem Zertifikat |
 
 E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail-Versand*, Postfächer für den Import unter *Einstellungen → E-Mail-Import*. Bei Gmail, GMX, iCloud & Co. brauchst du dafür ein **App-Passwort**.

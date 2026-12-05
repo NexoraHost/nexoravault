@@ -468,7 +468,7 @@ function DateFilter({
 const COLUMNS = [
   { key: "correspondent", label: "Absender", sort: "correspondent" },
   { key: "doc_type", label: "Art", sort: "doc_type" },
-  { key: "tags", label: "Schlagwörter", sort: "" },
+  { key: "tags", label: "Tags", sort: "" },
   { key: "storage_path", label: "Speicherpfad", sort: "storage_path" },
   { key: "doc_date", label: "Datum", sort: "date" },
   { key: "added_at", label: "Hinzugefügt", sort: "added" },
@@ -819,7 +819,7 @@ export default function Documents() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Suchen – auch Wortteile, „genaue Phrase“, -ausschließen"
-            title="Findet auch Wortteile (versicherung → Hausratversicherung). „In Anführungszeichen“ = genaue Phrase, -wort = ohne dieses Wort. Durchsucht Titel, Text, Notizen, Schlagwörter, Absender und Art."
+            title="Findet auch Wortteile (versicherung → Hausratversicherung). „In Anführungszeichen“ = genaue Phrase, -wort = ohne dieses Wort. Durchsucht Titel, Text, Notizen, Tags, Absender und Art."
             className="h-11 pl-10 text-base sm:text-sm"
             type="search"
           />
@@ -827,8 +827,8 @@ export default function Documents() {
         <div className="flex flex-wrap items-center gap-2">
           <MultiFilter
             icon={<Tag className="size-4" />}
-            label="Schlagwörter"
-            noneLabel="Ohne Schlagwort"
+            label="Tags"
+            noneLabel="Ohne Tag"
             options={options.tags}
             selected={idsToNames(filters.tag)}
             none={filters.tag === "none"}
@@ -1436,8 +1436,8 @@ function BulkBar({
   return (
     <div className="sticky top-14 z-30 mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-accent/40 bg-surface px-3 py-2 shadow-xl md:top-2">
       <span className="mr-1 text-sm font-medium">{ids.length} ausgewählt</span>
-      {pick("add_tag", meta?.tags ?? [], "+ Schlagwort")}
-      {pick("remove_tag", meta?.tags ?? [], "− Schlagwort")}
+      {pick("add_tag", meta?.tags ?? [], "+ Tag")}
+      {pick("remove_tag", meta?.tags ?? [], "− Tag")}
       {pick(
         "set_correspondent",
         meta?.correspondents ?? [],
@@ -1504,7 +1504,7 @@ function BulkBar({
       </button>
       {spaceIds.size > 1 && (
         <p className="w-full text-xs text-muted">
-          Schlagwörter, Absender und Art lassen sich nur ändern, wenn alle
+          Tags, Absender und Art lassen sich nur ändern, wenn alle
           ausgewählten Dokumente im selben Bereich liegen.
         </p>
       )}

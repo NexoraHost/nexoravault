@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CalendarClock,
+  Check,
   FileText,
   Handshake,
   Loader2,
@@ -44,13 +45,15 @@ import {
   useToast,
 } from "../ui";
 import { DocThumb, Popover } from "./Documents";
+import Todo from "../components/Todo";
 
 // ---------------------------------------------------------------- Anpassen
 // Welche Bereiche die Übersicht zeigt, merkt sich der Browser (pro Gerät).
 const SECTIONS = [
   { key: "kpis", label: "Kennzahlen" },
+  { key: "todo", label: "Zu erledigen (aus Dokumenten)" },
   { key: "stats", label: "Statistik" },
-  { key: "notices", label: "Hinweise" },
+    { key: "notices", label: "Hinweise" },
   { key: "views", label: "Gespeicherte Ansichten" },
   { key: "next", label: "Als Nächstes (Fristen)" },
   { key: "costs", label: "Wofür das Geld geht" },
@@ -100,6 +103,15 @@ export default function Overview() {
   }, [space, revision]);
 
   if (!data) return <Loading />;
+  const markDone = async (id: string) => {
+    try {
+      await api(`/deadlines/${id}/done`, { body: { done: true } });
+      setData((d) => d && { ...d, upcoming: d.upcoming.filter((x) => !(x.kind === "deadline" && x.id === id)) });
+      toast.ok("Erledigt");
+    } catch (e) {
+      toast.error(e);
+    }
+  };
   const name = me.display_name || me.username;
   const hour = nowHour();
   const greeting =
@@ -194,6 +206,7 @@ export default function Overview() {
         </div>
       )}
 
+      {show("todo") && <Todo />}
       {show("stats") && (
         <StatsCard
           space={space}
@@ -230,14 +243,25 @@ export default function Overview() {
                   {data.upcoming.slice(0, 8).map((u) => {
                     const d = daysUntil(u.date);
                     return (
-                      <li key={u.kind + u.id}>
+                      <li key={u.kind + u.id} className="flex items-center">
+                        {u.kind === "deadline" && (
+                          <button
+                            type="button"
+                            title="Erledigt"
+                            aria-label="Als erledigt abhaken"
+                            onClick={() => markDone(u.id)}
+                            className="ml-3 flex size-6 shrink-0 items-center justify-center rounded-full border border-line text-transparent hover:border-ok hover:text-ok"
+                          >
+                            <Check className="size-3.5" />
+                          </button>
+                        )}
                         <Link
                           to={
                             u.kind === "contract"
                               ? `/contracts/${u.id}`
                               : `/deadlines/${u.id}`
                           }
-                          className="flex items-center gap-4 px-5 py-3 hover:bg-surface-2/50"
+                          className={cx("flex min-w-0 flex-1 items-center gap-4 py-3 pr-5 hover:bg-surface-2/50", u.kind === "deadline" ? "pl-3" : "pl-5")}
                         >
                           <DateTile date={u.date} urgent={d <= 7} />
                           <div className="min-w-0 flex-1">
@@ -710,13 +734,20 @@ function StatsCard({
             value={s.with_sender}
             total={s.total}
             pct={pct(s.with_sender)}
+            missing={{ to: "/documents?correspondent=none", label: "ohne Absender" }}
           />
           <Progress
             label="mit Dokumentart"
             value={s.with_type}
             total={s.total}
             pct={pct(s.with_type)}
+            missing={{ to: "/documents?doc_type=none", label: "ohne Art" }}
           />
+          {s.total > 0 && (s.with_sender < s.total || s.with_type < s.total) && (
+            <p className="text-xs text-muted">
+              Fehlt etwas, dort alle markieren und „Erneut lesen“ – oder Absender/Art einmal von Hand setzen, NexoraVault lernt daraus.
+            </p>
+          )}
           {(s.pending > 0 || s.failed > 0) && (
             <p className="pt-1 text-xs text-muted">
               {s.pending > 0 && `${s.pending} werden gerade gelesen`}
@@ -824,18 +855,30 @@ function Progress({
   value,
   total,
   pct,
+  missing,
 }: {
   label: string;
   value: number;
   total: number;
   pct: string;
+  /** Link zu den Dokumenten, denen das noch fehlt */
+  missing?: { to: string; label: string };
 }) {
+  const open = total - value;
   return (
     <div>
-      <div className="mb-0.5 flex justify-between text-sm">
+      <div className="mb-0.5 flex justify-between gap-2 text-sm">
         <span>{label}</span>
         <span className="tabular-nums text-muted">
-          {value} von {total} · {pct}
+          {missing && open > 0 ? (
+            <Link to={missing.to} className="text-warn hover:underline" title="Diese Dokumente anzeigen">
+              {open} {missing.label} →
+            </Link>
+          ) : (
+            <>
+              {value} von {total} · {pct}
+            </>
+          )}
         </span>
       </div>
       <div className="h-1.5 overflow-hidden rounded-full bg-surface-2">

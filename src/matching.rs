@@ -1,4 +1,4 @@
-//! Automatische Zuordnung von Schlagwörtern, Absendern und Dokumentarten – wie in Paperless-ngx.
+//! Automatische Zuordnung von Tags, Absendern und Dokumentarten – wie in Paperless-ngx.
 //!
 //! Jeder Eintrag hat eine Regel:
 //! * `none`     – nie automatisch
@@ -398,7 +398,7 @@ pub struct Assignment {
 }
 
 /// Feste Regeln zuerst, dann der gelernte Vorschlag (nur für Einträge mit „automatisch“).
-/// Was in diesem Bereich automatisch zugeordnet werden darf: (Schlagwörter, Absender, Arten, Speicherpfade)
+/// Was in diesem Bereich automatisch zugeordnet werden darf: (Tags, Absender, Arten, Speicherpfade)
 pub async fn auto_flags(db: &SqlitePool, space: &str) -> (bool, bool, bool, bool) {
     sqlx::query_as("SELECT auto_tags, auto_correspondents, auto_types, auto_paths FROM spaces WHERE id = ?")
         .bind(space)

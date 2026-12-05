@@ -290,7 +290,7 @@ pub struct DismissBody {
 
 pub async fn dismiss(State(state): State<AppState>, user: CurrentUser, Json(b): Json<DismissBody>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &b.space_id, Role::Editor).await?;
-    if b.key.len() > 200 || !["missing:", "price:", "similar:"].iter().any(|p| b.key.starts_with(p)) {
+    if b.key.len() > 200 || !["missing:", "price:", "similar:", "contract:", "task:"].iter().any(|p| b.key.starts_with(p)) {
         return Err(bad("Unbekannter Hinweis"));
     }
     // „Doppelt?“ wegklicken heißt: ist kein Duplikat → Verknüpfung lösen (nur im eigenen Bereich)

@@ -141,7 +141,7 @@ fn value(d: &Doc, field: &str) -> String {
         "added_year" => part(&d.added_at, 0, 4),
         "added_month" => part(&d.added_at, 5, 7),
         "added_day" => part(&d.added_at, 8, 10),
-        "tag_list" => d.tags.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Ohne Schlagwort".into()),
+        "tag_list" => d.tags.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Ohne Tag".into()),
         "original_name" => Path::new(&d.original_name).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string(),
         "space" => d.space.clone(),
         _ => String::new(),

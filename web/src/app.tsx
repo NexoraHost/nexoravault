@@ -11,6 +11,7 @@ import Contracts from './pages/Contracts'
 import ContractEdit from './pages/ContractEdit'
 import Deadlines from './pages/Deadlines'
 import Settings from './pages/Settings'
+import Scan from './pages/Scan'
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
@@ -38,7 +39,7 @@ interface Ctx {
 const AppCtx = createContext<Ctx>(null as never)
 export const useApp = () => useContext(AppCtx)
 
-/** Stammdaten (Schlagwörter, Absender, Arten) eines Bereichs, mit Zwischenspeicher. */
+/** Stammdaten (Tags, Absender, Arten) eines Bereichs, mit Zwischenspeicher. */
 const metaCache = new Map<string, Promise<SpaceMeta>>()
 export function useMeta(spaceId: string | null | undefined) {
   const [meta, setMeta] = useState<SpaceMeta | null>(null)
@@ -256,6 +257,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <Route path="/contracts/:id" element={<ContractEdit />} />
               <Route path="/deadlines" element={<Deadlines />} />
               <Route path="/deadlines/:id" element={<Deadlines />} />
+              <Route path="/scan" element={<Scan />} />
               <Route path="/settings/*" element={<Settings />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
@@ -318,24 +320,20 @@ function SpacePicker({ className }: { className?: string }) {
 
 function UploadButtons({ compact }: { compact?: boolean }) {
   const { uploadFiles, uploading } = useApp()
+  const nav = useNavigate()
   const fileRef = useRef<HTMLInputElement>(null)
-  const camRef = useRef<HTMLInputElement>(null)
-  const pick = (e: React.ChangeEvent<HTMLInputElement>, scan: boolean) => {
-    const files = Array.from(e.target.files ?? []).map((f) =>
-      // Handyfotos heißen oft nur „image.jpg“ – als Scan mit Zeitstempel benennen
-      scan ? new File([f], `scan-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.${f.name.split('.').pop() || 'jpg'}`, { type: f.type }) : f,
-    )
+  const pick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? [])
     e.target.value = ''
     if (files.length) uploadFiles(files)
   }
   return (
     <div className={cx('flex gap-2', compact ? '' : 'flex-col')}>
-      <input ref={fileRef} type="file" multiple hidden accept="application/pdf,image/*,.txt,.doc,.docx,.odt,.xls,.xlsx,.eml" onChange={(e) => pick(e, false)} />
-      <input ref={camRef} type="file" hidden accept="image/*" capture="environment" onChange={(e) => pick(e, true)} />
+      <input ref={fileRef} type="file" multiple hidden accept="application/pdf,image/*,.txt,.doc,.docx,.odt,.xls,.xlsx,.eml" onChange={pick} />
       <Button icon={<UploadIcon className="size-4" />} onClick={() => fileRef.current?.click()} loading={uploading !== null} className={compact ? 'px-3' : 'w-full'} aria-label="Hochladen">
         {compact ? <span className="hidden min-[400px]:inline">Hochladen</span> : 'Hochladen'}
       </Button>
-      <Button variant="secondary" icon={<Camera className="size-4" />} onClick={() => camRef.current?.click()} className={cx(compact ? 'px-3' : 'w-full', 'md:hidden')} aria-label="Scannen">
+      <Button variant="secondary" icon={<Camera className="size-4" />} onClick={() => nav('/scan')} className={cx(compact ? 'px-3' : 'w-full', 'md:hidden')} aria-label="Scannen">
         {compact ? <span className="hidden min-[400px]:inline">Scannen</span> : 'Scannen'}
       </Button>
     </div>

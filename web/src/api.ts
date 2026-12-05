@@ -311,6 +311,27 @@ export interface Extracted {
   notice_unit?: 'days' | 'weeks' | 'months'
   renewal_months?: number
   renewal_open?: boolean
+  interval?: 'monthly' | 'quarterly' | 'halfyearly' | 'yearly'
+  category?: string
+  end_date?: string
+  paid?: boolean
+  action?: 'sign' | 'submit' | 'reply' | 'appointment'
+  action_date?: string
+  action_hint?: string
+}
+
+export interface Suggestion {
+  key: string
+  kind: 'contract' | 'contract_link' | 'contract_cancel' | 'task'
+  space_id: string
+  document_id: string
+  document_title: string
+  title: string
+  detail: string
+  date: string | null
+  contract_id?: string
+  more_documents: number
+  draft: Record<string, unknown>
 }
 
 export interface Notice {
@@ -332,6 +353,8 @@ export interface Features {
   digest: boolean
   letter_pdf: boolean
   mail_import: boolean
+  scanner: boolean
+  suggest: boolean
   update_check: boolean
   auto_detect: boolean
   power: 'auto' | 'eco' | 'normal'
@@ -434,6 +457,19 @@ export interface MailRule {
   tag_ids: string
   action: 'none' | 'seen' | 'flag' | 'move' | 'delete'
   action_folder: string
+  /** Ausschlüsse, Komma = oder */
+  exclude_from: string
+  exclude_subject: string
+  /** pdf,image,office */
+  file_types: string
+}
+
+export interface MailPreview {
+  total: number
+  shown: number
+  would: number
+  documents: number
+  mails: { subject: string; from: string; date: string; reason: string; files: { name: string; title: string; size: number }[] }[]
 }
 
 export interface MailAccount {

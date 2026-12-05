@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import {
   Info,
+  ScanLine,
   Share2,
   Tags,
   UserRound,
@@ -42,6 +43,7 @@ import {
 } from "../api";
 import { NewFieldModal, useFields } from "../components/DocTools";
 import MailImportTab from "./MailImport";
+import ScannerTab from "./Scanner";
 import UpdateCard from "../components/UpdateCard";
 import { useFeatures } from "../features";
 import { invalidateMeta, useApp, useMeta } from "../app";
@@ -66,6 +68,7 @@ import {
 type TabId =
   | "account"
   | "mailimport"
+  | "scanner"
   | "spaces"
   | "assign"
   | "fields"
@@ -84,6 +87,7 @@ const GROUPS: { title: string; admin?: boolean; tabs: { id: TabId; label: string
     tabs: [
       { id: "account", label: "Mein Konto", icon: <UserRound className="size-4" /> },
       { id: "mailimport", label: "E-Mail-Import", icon: <Inbox className="size-4" /> },
+      { id: "scanner", label: "Scanner-Ordner", icon: <ScanLine className="size-4" /> },
     ],
   },
   {
@@ -168,6 +172,7 @@ export default function Settings() {
           <h2 className="mb-4 hidden text-lg font-semibold lg:block">{current.label}</h2>
           {tab === "account" && <Account />}
           {tab === "mailimport" && <MailImportTab />}
+          {tab === "scanner" && <ScannerTab />}
           {tab === "spaces" && <Spaces />}
           {tab === "assign" && <AssignTab />}
           {tab === "fields" && <SpaceFieldsTab />}
@@ -224,7 +229,7 @@ function useSpacePick(): [Space | undefined, React.ReactNode] {
 // ---------------------------------------------------------------- Zuordnung
 
 const AUTO_KINDS: { key: "tags" | "correspondents" | "types" | "paths"; field: keyof Space; label: string; hint: string }[] = [
-  { key: "tags", field: "auto_tags", label: "Schlagwörter", hint: "nach Regeln und Gelerntem vergeben" },
+  { key: "tags", field: "auto_tags", label: "Tags", hint: "nach Regeln und Gelerntem vergeben" },
   { key: "correspondents", field: "auto_correspondents", label: "Absender", hint: "aus Briefkopf, Firmenname und Gelerntem – neue werden angelegt" },
   { key: "types", field: "auto_types", label: "Dokumentarten", hint: "Rechnung, Mahnung, Vertrag, Bescheid … – neue werden angelegt" },
   { key: "paths", field: "auto_paths", label: "Speicherpfade (Ablage-Ordner)", hint: "Dokumente nach Regeln in Ordner einsortieren" },
@@ -291,7 +296,19 @@ function AssignTab() {
       </Card>
       {meta && (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-          <MetaList title="Schlagwörter" spaceId={space.id} kind="tags" items={meta.tags} onChange={reload} canEdit={canEdit} />
+          <MetaList
+            title="Tags"
+            subtitle={space.role === "owner" ? "Gelten in allen deinen Bereichen – einmal anlegen reicht" : "Gehören zu diesem geteilten Bereich"}
+            spaceId={space.id}
+            kind="tags"
+            items={meta.tags}
+            onChange={() => {
+              invalidateMeta();
+              reload();
+            }}
+            canEdit={canEdit}
+            everywhere={space.role === "owner"}
+          />
           <MetaList title="Absender" spaceId={space.id} kind="correspondents" items={meta.correspondents} onChange={reload} canEdit={canEdit} />
           <MetaList title="Dokumentarten" spaceId={space.id} kind="types" items={meta.types} onChange={reload} canEdit={canEdit} />
           <MetaList title="Speicherpfade" spaceId={space.id} kind="paths" items={meta.paths} onChange={reload} canEdit={canEdit} />
@@ -890,7 +907,7 @@ function SpaceDetail({ space }: { space: Space }) {
         <CardHeader title="Mehr zu diesem Bereich" />
         <div className="flex flex-wrap gap-2 px-5 py-4">
           <Link to={`/settings?tab=assign&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
-            <Tags className="size-4 text-muted" /> Schlagwörter, Absender, Arten & Speicherpfade
+            <Tags className="size-4 text-muted" /> Tags, Absender, Arten & Speicherpfade
           </Link>
           <Link to={`/settings?tab=fields&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
             <FolderOpen className="size-4 text-muted" /> Eigene Felder & Ablage-Ordner
@@ -1207,10 +1224,10 @@ function MetaEditor({
               className="mt-1"
             />
             <span>
-              Posteingang-Schlagwort
+              Posteingang-Tag
               <span className="block text-xs text-muted">
                 Jedes neue Dokument bekommt es, bis du es geprüft und das
-                Schlagwort entfernt hast.
+                Tag entfernt hast.
               </span>
             </span>
           </label>
@@ -1222,13 +1239,18 @@ function MetaEditor({
 
 function MetaList({
   title,
+  subtitle,
   spaceId,
   kind,
   items,
   onChange,
   canEdit,
+  everywhere,
 }: {
   title: string;
+  subtitle?: string;
+  /** Tags in einem eigenen Bereich: Änderungen gelten in allen eigenen Bereichen */
+  everywhere?: boolean;
   spaceId: string;
   kind: string;
   items: MetaItem[];
@@ -1240,7 +1262,9 @@ function MetaList({
   const remove = async (i: MetaItem) => {
     if (
       !confirmAction(
-        `„${i.name}“ löschen? Die ${i.documents} Dokumente bleiben erhalten.`,
+        everywhere
+          ? `Tag „${i.name}“ in allen deinen Bereichen löschen? Die Dokumente bleiben erhalten, nur das Tag fällt weg.`
+          : `„${i.name}“ löschen? Die ${i.documents} Dokumente bleiben erhalten.`,
       )
     )
       return;
@@ -1253,6 +1277,7 @@ function MetaList({
     <Card>
       <CardHeader
         title={title}
+        subtitle={subtitle}
         actions={
           canEdit && (
             <Button
@@ -1389,7 +1414,7 @@ function Import() {
       <Card>
         <CardHeader
           title="Umzug aus Paperless-ngx"
-          subtitle="Übernimmt Dokumente, erkannten Text, Schlagwörter, Absender, Dokumentarten und Notizen."
+          subtitle="Übernimmt Dokumente, erkannten Text, Tags, Absender, Dokumentarten und Notizen."
         />
         <form onSubmit={start} className="space-y-4 px-5 py-4">
           <Field
@@ -1936,7 +1961,7 @@ function Export() {
           </li>
           <li className="flex gap-2">
             <Sheet className="mt-0.5 size-4 shrink-0 text-accent" />
-            Tabellen für Excel: Dokumente mit Schlagwörtern, Verträge, Fristen –
+            Tabellen für Excel: Dokumente mit Tags, Verträge, Fristen –
             dazu eine JSON-Datei mit allen Angaben und dem erkannten Text
           </li>
         </ul>
@@ -2240,6 +2265,11 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
     text: "Betrag, Fälligkeit, IBAN, Rechnungs-, Kunden- und Vertragsnummer, Laufzeit und Kündigungsfrist – mit Vorschlag per Klick (Frist eintragen, Vertrag anlegen).",
   },
   {
+    key: "suggest",
+    title: "Zu erledigen: Verträge und Aufgaben vorschlagen",
+    text: "Findet in Briefen, was zu tun ist (bezahlen, unterschreiben, Unterlagen einreichen, antworten, Termine), erkennt Verträge und Kündigungsbestätigungen und schlägt sie auf der Übersicht vor – ein Klick trägt sie ein. Braucht „Angaben automatisch erkennen“.",
+  },
+  {
     key: "missing",
     title: "Fehlende Dokumente melden",
     text: "Kommt von einem Absender sonst regelmäßig etwas (monatlich, vierteljährlich, jährlich), meldet NexoraVault, wenn es ausbleibt.",
@@ -2257,7 +2287,7 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
   {
     key: "tax",
     title: "Steuer-Export",
-    text: "Alle Dokumente eines Jahres mit einem Schlagwort als ZIP – mit Summen je Absender.",
+    text: "Alle Dokumente eines Jahres mit einem Tag als ZIP – mit Summen je Absender.",
   },
   {
     key: "digest",
@@ -2273,6 +2303,11 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
     key: "update_check",
     title: "Nach Updates suchen",
     text: "Zweimal am Tag bei GitHub nachsehen, ob es eine neue Version gibt (nur Administratoren sehen den Hinweis). Es werden keine Daten übertragen.",
+  },
+  {
+    key: "scanner",
+    title: "Scanner-Ordner",
+    text: "Scanner speichern in einen Netzwerkordner, NexoraVault holt die Dateien ab. Jede Person hat ihren eigenen Unterordner und wählt ihren Bereich (Einstellungen → Scanner-Ordner).",
   },
   {
     key: "mail_import",
@@ -2514,7 +2549,7 @@ function TaxExport() {
   const [tag, setTag] = useState("");
   const { meta } = useMeta(space || null);
   useEffect(() => {
-    // Schlagwort „Steuer“ vorschlagen, falls vorhanden
+    // Tag „Steuer“ vorschlagen, falls vorhanden
     setTag(
       meta?.tags.find((t) => t.name.toLowerCase().includes("steuer"))?.id ?? "",
     );
@@ -2554,7 +2589,7 @@ function TaxExport() {
               ))}
             </Select>
           </Field>
-          <Field label="Schlagwort">
+          <Field label="Tag">
             <Select value={tag} onChange={(e) => setTag(e.target.value)}>
               <option value="">Alle Dokumente des Jahres</option>
               {meta?.tags.map((t) => (
@@ -2574,7 +2609,7 @@ function TaxExport() {
         </a>
         <p className="text-xs text-muted">
           Enthält die Dokumente, eine Übersicht mit den erkannten Beträgen und
-          Summen je Absender. Tipp: Gib steuerrelevanten Belegen das Schlagwort
+          Summen je Absender. Tipp: Gib steuerrelevanten Belegen das Tag
           „Steuer“ – oder lege eine Regel an, die das automatisch tut.
         </p>
       </div>
@@ -2589,7 +2624,7 @@ const PLACEHOLDERS: [string, string][] = [
   ["{created_year}", "Jahr"],
   ["{created_month}", "Monat"],
   ["{created}", "Datum"],
-  ["{tag_list}", "Schlagwörter"],
+  ["{tag_list}", "Tags"],
   ["{original_name}", "Dateiname"],
 ];
 

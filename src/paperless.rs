@@ -1,7 +1,7 @@
 //! Umzug aus Paperless-ngx über dessen REST-API.
 //!
 //! Übernommen werden: Originaldatei, durchsuchbare Archivversion, Titel, Datum, erkannter Text,
-//! Schlagwörter (mit Farbe), Korrespondenten, Dokumentarten und Notizen. Doppelte Dokumente
+//! Tags (mit Farbe), Korrespondenten, Dokumentarten und Notizen. Doppelte Dokumente
 //! (gleiche Datei oder schon importiert) werden übersprungen – der Import lässt sich also
 //! gefahrlos wiederholen, z. B. nach einem Abbruch.
 //!
@@ -168,7 +168,7 @@ fn paperless_rule(item: &Value) -> Option<MatchRule> {
     })
 }
 
-async fn map_meta(state: &AppState, client: &Client, space: &str, path: &str, meta: Meta) -> anyhow::Result<(HashMap<i64, String>, usize)> {
+async fn map_meta(state: &AppState, client: &Client, space: &str, user: &str, path: &str, meta: Meta) -> anyhow::Result<(HashMap<i64, String>, usize)> {
     let mut map = HashMap::new();
     let mut new = 0;
     for item in client.all(path).await? {
@@ -200,6 +200,11 @@ async fn map_meta(state: &AppState, client: &Client, space: &str, path: &str, me
                     tracing::warn!("Regel für {name} nicht übernommen: {e}");
                 }
             }
+            if let Meta::Tags = meta {
+                if let Err(e) = crate::spaces::sync_tag(&state.db, user, space, &ours, None).await {
+                    tracing::warn!("Tag {name} nicht in die anderen Bereiche übernommen: {e:?}");
+                }
+            }
         }
         map.insert(pid, ours);
     }
@@ -211,13 +216,13 @@ async fn bump(state: &AppState, job: &str, col: &str) {
 }
 
 async fn run(state: &AppState, job: &str, space: &str, user: &str, client: Client) -> anyhow::Result<()> {
-    let (tags, nt) = map_meta(state, &client, space, "/api/tags/", Meta::Tags).await?;
-    let (correspondents, nc) = map_meta(state, &client, space, "/api/correspondents/", Meta::Correspondents).await?;
-    let (types, ny) = map_meta(state, &client, space, "/api/document_types/", Meta::Types).await?;
+    let (tags, nt) = map_meta(state, &client, space, user, "/api/tags/", Meta::Tags).await?;
+    let (correspondents, nc) = map_meta(state, &client, space, user, "/api/correspondents/", Meta::Correspondents).await?;
+    let (types, ny) = map_meta(state, &client, space, user, "/api/document_types/", Meta::Types).await?;
     // Ältere Paperless-Versionen kennen keine Speicherpfade
-    let (paths, np) = map_meta(state, &client, space, "/api/storage_paths/", Meta::Paths).await.unwrap_or_default();
+    let (paths, np) = map_meta(state, &client, space, user, "/api/storage_paths/", Meta::Paths).await.unwrap_or_default();
     let summary = format!(
-        "Zugeordnet: {} Schlagwörter ({nt} neu), {} Absender ({nc} neu), {} Dokumentarten ({ny} neu), {} Speicherpfade ({np} neu)",
+        "Zugeordnet: {} Tags ({nt} neu), {} Absender ({nc} neu), {} Dokumentarten ({ny} neu), {} Speicherpfade ({np} neu)",
         tags.len(),
         correspondents.len(),
         types.len(),

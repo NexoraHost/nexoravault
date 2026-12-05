@@ -163,6 +163,19 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+pub struct DoneBody {
+    done: bool,
+}
+
+/// Abhaken (oder wieder öffnen) – ohne das ganze Formular zu schicken
+pub async fn done(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<DoneBody>) -> ApiResult<Json<Value>> {
+    let space = space_of(&state, &id).await?;
+    require_space(&state, &user, &space, Role::Editor).await?;
+    sqlx::query("UPDATE deadlines SET done_at = CASE WHEN ? THEN COALESCE(done_at, ?) ELSE NULL END WHERE id = ?").bind(b.done).bind(now()).bind(&id).execute(&state.db).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
 pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let space = space_of(&state, &id).await?;
     require_space(&state, &user, &space, Role::Editor).await?;
