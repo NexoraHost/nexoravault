@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
-import { ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2 } from 'lucide-react'
+import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2 } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
@@ -12,6 +12,7 @@ import ContractEdit from './pages/ContractEdit'
 import Deadlines from './pages/Deadlines'
 import Settings from './pages/Settings'
 import Scan from './pages/Scan'
+import Manage from './pages/Manage'
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
@@ -258,6 +259,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <Route path="/deadlines" element={<Deadlines />} />
               <Route path="/deadlines/:id" element={<Deadlines />} />
               <Route path="/scan" element={<Scan />} />
+              <Route path="/manage" element={<Manage />} />
               <Route path="/settings/*" element={<Settings />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
@@ -288,6 +290,7 @@ const NAV = [
   { to: '/documents', label: 'Dokumente', icon: FileText },
   { to: '/contracts', label: 'Verträge', icon: Handshake },
   { to: '/deadlines', label: 'Fristen', icon: CalendarClock },
+  { to: '/manage', label: 'Verwalten', icon: Tags },
   { to: '/settings', label: 'Einstellungen', icon: SettingsIcon },
 ]
 
@@ -476,7 +479,7 @@ function TopBar() {
 
 function BottomNav() {
   return (
-    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-line bg-surface/95 backdrop-blur md:hidden">
+    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-6 border-t border-line bg-surface/95 backdrop-blur md:hidden">
       {NAV.map((n) => (
         <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => cx('flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium', isActive ? 'text-accent' : 'text-muted')}>
           <n.icon className="size-5" />

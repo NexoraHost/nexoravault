@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import {
+  ArrowRight,
+  FileText,
+  X,
   Info,
   ScanLine,
   Share2,
@@ -198,7 +201,7 @@ export default function Settings() {
 // ---------------------------------------------------------------- Bereich wählen
 
 /** Für Seiten, die sich auf einen Bereich beziehen (Zuordnung, Felder): gemerkte Auswahl */
-function useSpacePick(): [Space | undefined, React.ReactNode] {
+export function useSpacePick(): [Space | undefined, React.ReactNode] {
   const { spaces, space: active } = useApp();
   const [params, setParams] = useSearchParams();
   const id = params.get("space") ?? active ?? spaces[0]?.id;
@@ -239,7 +242,6 @@ function AssignTab() {
   const [space, picker] = useSpacePick();
   const { reloadSpaces } = useApp();
   const toast = useToast();
-  const { meta, reload } = useMeta(space?.id ?? null);
   if (!space) return null;
   const canEdit = space.role !== "viewer";
   const setAuto = async (key: (typeof AUTO_KINDS)[number]["key"], on: boolean) => {
@@ -294,26 +296,16 @@ function AssignTab() {
           Steht eine Art auf „automatisch“, lässt sich bei jedem einzelnen Eintrag (unten) noch festlegen, wie er erkannt wird – oder dass er nie automatisch vergeben wird („Zuordnung: keine“).
         </p>
       </Card>
-      {meta && (
-        <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-          <MetaList
-            title="Tags"
-            subtitle={space.role === "owner" ? "Gelten in allen deinen Bereichen – einmal anlegen reicht" : "Gehören zu diesem geteilten Bereich"}
-            spaceId={space.id}
-            kind="tags"
-            items={meta.tags}
-            onChange={() => {
-              invalidateMeta();
-              reload();
-            }}
-            canEdit={canEdit}
-            everywhere={space.role === "owner"}
-          />
-          <MetaList title="Absender" spaceId={space.id} kind="correspondents" items={meta.correspondents} onChange={reload} canEdit={canEdit} />
-          <MetaList title="Dokumentarten" spaceId={space.id} kind="types" items={meta.types} onChange={reload} canEdit={canEdit} />
-          <MetaList title="Speicherpfade" spaceId={space.id} kind="paths" items={meta.paths} onChange={reload} canEdit={canEdit} />
-        </div>
-      )}
+      <Link
+        to={`/manage?space=${space.id}`}
+        className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4 text-sm hover:border-accent/50"
+      >
+        <span>
+          <span className="block font-medium">Tags, Absender, Dokumentarten und Speicherpfade</span>
+          <span className="block text-xs text-muted">anlegen, umbenennen, Regeln festlegen – jetzt unter „Verwalten“</span>
+        </span>
+        <ArrowRight className="size-4 shrink-0 text-muted" />
+      </Link>
     </div>
   );
 }
@@ -906,7 +898,7 @@ function SpaceDetail({ space }: { space: Space }) {
       <Card>
         <CardHeader title="Mehr zu diesem Bereich" />
         <div className="flex flex-wrap gap-2 px-5 py-4">
-          <Link to={`/settings?tab=assign&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
+          <Link to={`/manage?space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
             <Tags className="size-4 text-muted" /> Tags, Absender, Arten & Speicherpfade
           </Link>
           <Link to={`/settings?tab=fields&space=${space.id}`} className="inline-flex items-center gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-2">
@@ -1065,7 +1057,7 @@ function MetaEditor({
     setBusy(true);
     try {
       const body = {
-        name: name.trim(),
+        name: name.trim() || (isPath ? pathName(path) || "Speicherpfad" : ""),
         color: kind === "tags" ? color : null,
         ...(isPath ? { path: path.trim() } : {}),
         ...rule,
@@ -1112,13 +1104,14 @@ function MetaEditor({
       }
     >
       <form id="meta-edit" onSubmit={save} className="space-y-4">
-        <Field label="Name">
+        <Field label={isPath ? "Name (optional)" : "Name"}>
           <Input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            required
+            required={!isPath}
             maxLength={60}
-            autoFocus
+            autoFocus={!isPath}
+            placeholder={isPath ? pathName(path) || "Speicherpfad" : undefined}
           />
         </Field>
         {kind === "tags" && (
@@ -1142,7 +1135,7 @@ function MetaEditor({
         )}
         {isPath && <PathTemplate value={path} onChange={setPath} />}
         <Field
-          label="Automatisch zuordnen"
+          label={isPath ? "Wann wird dieser Speicherpfad verwendet?" : "Automatisch zuordnen"}
           hint={ALGOS.find((a) => a.id === algo)?.hint}
         >
           <Select
@@ -1237,7 +1230,7 @@ function MetaEditor({
   );
 }
 
-function MetaList({
+export function MetaList({
   title,
   subtitle,
   spaceId,
@@ -1246,9 +1239,12 @@ function MetaList({
   onChange,
   canEdit,
   everywhere,
+  tall,
 }: {
   title: string;
   subtitle?: string;
+  /** Ganze Seite (Verwalten): ohne feste Höhe, mit Suche */
+  tall?: boolean;
   /** Tags in einem eigenen Bereich: Änderungen gelten in allen eigenen Bereichen */
   everywhere?: boolean;
   spaceId: string;
@@ -1259,6 +1255,10 @@ function MetaList({
 }) {
   const toast = useToast();
   const [editing, setEditing] = useState<MetaItem | "new" | null>(null);
+  const [q, setQ] = useState("");
+  const shown = q.trim()
+    ? items.filter((i) => i.name.toLowerCase().includes(q.trim().toLowerCase()))
+    : items;
   const remove = async (i: MetaItem) => {
     if (
       !confirmAction(
@@ -1279,7 +1279,12 @@ function MetaList({
         title={title}
         subtitle={subtitle}
         actions={
-          canEdit && (
+          canEdit &&
+          (tall ? (
+            <Button icon={<Plus className="size-4" />} onClick={() => setEditing("new")}>
+              Neu
+            </Button>
+          ) : (
             <Button
               variant="ghost"
               icon={<Plus className="size-4" />}
@@ -1288,14 +1293,25 @@ function MetaList({
               title="Hinzufügen"
               className="px-2"
             />
-          )
+          ))
         }
       />
-      <div className="max-h-80 divide-y divide-line overflow-y-auto">
+      {tall && items.length > 8 && (
+        <div className="border-b border-line px-5 py-3">
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Suchen …" />
+        </div>
+      )}
+      <div className={cx("divide-y divide-line", !tall && "max-h-80 overflow-y-auto")}>
         {items.length === 0 && (
-          <p className="px-5 py-4 text-sm text-muted">Noch keine</p>
+          <p className="px-5 py-4 text-sm text-muted">
+            {tall && kind === "types"
+              ? "Noch keine. NexoraVault legt Dokumentarten (Rechnung, Vertrag, Bescheid …) beim Einlesen neuer Dokumente selbst an – oder du legst sie hier an."
+              : tall && kind === "paths"
+                ? "Noch keine. Ein Speicherpfad legt fest, in welchem Ordner und unter welchem Namen ein Dokument im Ablage-Ordner liegt – z. B. Absender / Jahr / Titel."
+                : "Noch keine"}
+          </p>
         )}
-        {items.map((i) => (
+        {shown.map((i) => (
           <div
             key={i.id}
             className="group flex items-center gap-2 px-5 py-2 text-sm"
@@ -2628,7 +2644,49 @@ const PLACEHOLDERS: [string, string][] = [
   ["{original_name}", "Dateiname"],
 ];
 
-/** Vorlage für Speicherpfade mit Live-Vorschau */
+/** Ordner-Ebenen zum Auswählen (Baukasten) */
+const FOLDERS: [string, string][] = [
+  ["{correspondent}", "Absender"],
+  ["{created_year}", "Jahr"],
+  ["{created_month}", "Monat"],
+  ["{document_type}", "Dokumentart"],
+  ["{tag_list}", "Tags"],
+];
+const FILES: [string, string][] = [
+  ["{title}", "Titel"],
+  ["{created} {title}", "Datum + Titel"],
+  ["{correspondent} {created} {title}", "Absender + Datum + Titel"],
+  ["{original_name}", "Ursprünglicher Dateiname"],
+];
+type Level = { kind: "token"; value: string } | { kind: "text"; value: string };
+
+/** Vorlage in Ordner + Dateiname zerlegen – oder null, wenn sie nicht in den Baukasten passt */
+function parseTemplate(t: string): { folders: Level[]; file: string } | null {
+  const parts = t.split("/").map((p) => p.trim());
+  const file = parts.pop() ?? "";
+  if (!FILES.some(([v]) => v === file) || parts.length > 5) return null;
+  const folders: Level[] = [];
+  for (const p of parts) {
+    if (FOLDERS.some(([v]) => v === p)) folders.push({ kind: "token", value: p });
+    // Leerer fester Name ist erlaubt, solange er noch eingetippt wird
+    else if (!/[{}]/.test(p)) folders.push({ kind: "text", value: p });
+    else return null;
+  }
+  return { folders, file };
+}
+
+const buildTemplate = (folders: Level[], file: string) =>
+  [...folders.map((f) => f.value.trim()), file].join("/");
+
+/** Name aus dem Aufbau: „Absender / Jahr“ */
+export function pathName(t: string): string {
+  const p = parseTemplate(t);
+  if (!p) return "";
+  const names = p.folders.map((f) => (f.kind === "text" ? f.value : (FOLDERS.find(([v]) => v === f.value)?.[1] ?? "")));
+  return names.length ? names.join(" / ") : "Ohne Unterordner";
+}
+
+/** Speicherpfad zusammenklicken: Ordner-Ebenen + Dateiname, mit Vorschau. Profis können die Vorlage direkt schreiben. */
 function PathTemplate({
   value,
   onChange,
@@ -2636,6 +2694,8 @@ function PathTemplate({
   value: string;
   onChange: (v: string) => void;
 }) {
+  const parsed = parseTemplate(value);
+  const [expert, setExpert] = useState(parsed === null);
   const [preview, setPreview] = useState<{
     ok: boolean;
     example?: string;
@@ -2651,49 +2711,139 @@ function PathTemplate({
     }, 250);
     return () => clearTimeout(t);
   }, [value]);
-  return (
-    <Field
-      label="Vorlage"
-      hint="Ordner mit / trennen. Die Dateiendung (.pdf) kommt automatisch dazu."
-    >
-      <Input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        required
-        maxLength={300}
-        className="font-mono text-sm"
-      />
-      <div className="mt-2 flex flex-wrap gap-1">
-        {PLACEHOLDERS.map(([p, l]) => (
-          <button
-            key={p}
-            type="button"
-            onClick={() => onChange(value + p)}
-            className="rounded-md border border-line px-1.5 py-0.5 text-xs text-muted hover:border-accent hover:text-fg"
-            title={p}
-          >
-            + {l}
-          </button>
-        ))}
-      </div>
-      {preview && (
-        <p
-          className={cx(
-            "mt-2 break-all rounded-lg px-3 py-2 text-xs",
-            preview.ok ? "bg-surface-2 text-muted" : "bg-bad/10 text-bad",
-          )}
-        >
-          {preview.ok ? (
-            <>
-              Beispiel:{" "}
-              <span className="font-mono text-fg">{preview.example}</span>
-            </>
-          ) : (
-            preview.error
-          )}
-        </p>
+  const folders = parsed?.folders ?? [];
+  const file = parsed?.file ?? "{title}";
+  const set = (f: Level[], name = file) => onChange(buildTemplate(f, name));
+  const used = new Set(folders.filter((f) => f.kind === "token").map((f) => f.value));
+
+  const example = preview?.ok && preview.example ? preview.example.split("/") : null;
+  const previewBox = preview && (
+    <div className={cx("rounded-lg px-3 py-2.5 text-xs", preview.ok ? "bg-surface-2" : "bg-bad/10 text-bad")}>
+      {preview.ok && example ? (
+        <>
+          <p className="mb-1.5 text-muted">So sieht das zum Beispiel aus:</p>
+          <div className="space-y-0.5 font-mono">
+            {example.map((part, i) => (
+              <div key={i} className="flex items-center gap-1.5 text-fg" style={{ paddingLeft: i * 14 }}>
+                {i < example.length - 1 ? <FolderOpen className="size-3.5 shrink-0 text-accent" /> : <FileText className="size-3.5 shrink-0 text-muted" />}
+                <span className="truncate">{part}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      ) : (
+        preview.error
       )}
-    </Field>
+    </div>
+  );
+
+  if (expert || !parsed)
+    return (
+      <Field label="Vorlage" hint="Ordner mit / trennen. Die Dateiendung (.pdf) kommt automatisch dazu.">
+        <Input value={value} onChange={(e) => onChange(e.target.value)} required maxLength={300} className="font-mono text-sm" />
+        <div className="mt-2 flex flex-wrap gap-1">
+          {PLACEHOLDERS.map(([p, l]) => (
+            <button
+              key={p}
+              type="button"
+              onClick={() => onChange(value + p)}
+              className="rounded-md border border-line px-1.5 py-0.5 text-xs text-muted hover:border-accent hover:text-fg"
+              title={p}
+            >
+              + {l}
+            </button>
+          ))}
+        </div>
+        <div className="mt-2">{previewBox}</div>
+        <button
+          type="button"
+          onClick={() => {
+            if (!parseTemplate(value)) onChange("{correspondent}/{created_year}/{title}");
+            setExpert(false);
+          }}
+          className="mt-2 text-xs text-muted underline-offset-2 hover:text-fg hover:underline"
+        >
+          Zurück zum einfachen Aufbau
+        </button>
+      </Field>
+    );
+
+  return (
+    <div className="space-y-4">
+      <Field label="Ordner">
+        <div className="space-y-2">
+          {folders.length === 0 && <p className="text-sm text-muted">Keine Unterordner – alle Dateien liegen direkt im Bereich.</p>}
+          {folders.map((f, i) => (
+            <div key={i} className="flex items-center gap-2">
+              <FolderOpen className="size-4 shrink-0 text-accent" style={{ marginLeft: i * 12 }} />
+              <Select
+                value={f.kind === "text" ? "text" : f.value}
+                onChange={(e) => {
+                  const n = [...folders];
+                  n[i] = e.target.value === "text" ? { kind: "text", value: "" } : { kind: "token", value: e.target.value };
+                  set(n);
+                }}
+                className="min-w-0 flex-1"
+              >
+                {FOLDERS.filter(([v]) => v === f.value || !used.has(v)).map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
+                  </option>
+                ))}
+                <option value="text">Fester Name …</option>
+              </Select>
+              {f.kind === "text" && (
+                <Input
+                  value={f.value}
+                  onChange={(e) => {
+                    const n = [...folders];
+                    n[i] = { kind: "text", value: e.target.value.replace(/[/{}]/g, "") };
+                    set(n);
+                  }}
+                  placeholder="z. B. Steuer"
+                  className="min-w-0 flex-1"
+                  autoFocus
+                  required
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => set(folders.filter((_, j) => j !== i))}
+                className="rounded p-1.5 text-muted hover:bg-surface-2 hover:text-bad"
+                aria-label="Ordner entfernen"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+          ))}
+          {folders.length < 5 && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = FOLDERS.find(([v]) => !used.has(v));
+                set([...folders, next ? { kind: "token", value: next[0] } : { kind: "text", value: "" }]);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-line px-3 py-1.5 text-sm text-muted hover:border-accent hover:text-fg"
+            >
+              <Plus className="size-4" /> Ordner-Ebene
+            </button>
+          )}
+        </div>
+      </Field>
+      <Field label="Dateiname">
+        <Select value={file} onChange={(e) => set(folders, e.target.value)}>
+          {FILES.map(([v, l]) => (
+            <option key={v} value={v}>
+              {l}
+            </option>
+          ))}
+        </Select>
+      </Field>
+      {previewBox}
+      <button type="button" onClick={() => setExpert(true)} className="text-xs text-muted underline-offset-2 hover:text-fg hover:underline">
+        Eigene Vorlage schreiben (für Profis)
+      </button>
+    </div>
   );
 }
 
