@@ -113,6 +113,9 @@ impl Client {
 
 /// Verbindung prüfen, Job anlegen und Import im Hintergrund starten.
 pub async fn start(State(state): State<AppState>, user: CurrentUser, Json(b): Json<StartBody>) -> ApiResult<Json<Value>> {
+    if b.space_id.trim().is_empty() {
+        return Err(bad("Bitte einen Bereich auswählen"));
+    }
     require_space(&state, &user, &b.space_id, Role::Owner).await?;
     let running: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM import_jobs WHERE space_id = ? AND status = 'running')").bind(&b.space_id).fetch_one(&state.db).await?;
     if running {

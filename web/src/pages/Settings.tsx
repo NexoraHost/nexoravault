@@ -1386,11 +1386,11 @@ function Import() {
   const { spaces, bump } = useApp();
   const toast = useToast();
   const owned = spaces.filter((s) => s.role === "owner");
-  const [form, setForm] = useState({
-    space_id: owned[0]?.id ?? "",
-    url: "",
-    token: "",
-  });
+  const [form, setForm] = useState({ space_id: "", url: "", token: "" });
+  // Bereiche kommen evtl. erst nach dem ersten Anzeigen – dann gilt der erste, den die Auswahl zeigt
+  const spaceId = owned.some((s) => s.id === form.space_id)
+    ? form.space_id
+    : (owned[0]?.id ?? "");
   const [jobs, setJobs] = useState<Job[]>([]);
   const [busy, setBusy] = useState(false);
   const load = () =>
@@ -1414,11 +1414,11 @@ function Import() {
     setBusy(true);
     try {
       const r = await api<{ total: number }>("/import/paperless", {
-        body: form,
+        body: { ...form, space_id: spaceId },
       });
       toast.ok(`Verbunden – ${r.total} Dokumente werden übernommen`);
       setForm({ ...form, token: "" });
-      invalidateMeta(form.space_id);
+      invalidateMeta(spaceId);
       load();
     } catch (err) {
       toast.error(err);
@@ -1459,7 +1459,7 @@ function Import() {
           </Field>
           <Field label="In Bereich">
             <Select
-              value={form.space_id}
+              value={spaceId}
               onChange={(e) => setForm({ ...form, space_id: e.target.value })}
             >
               {owned.map((s) => (
@@ -2565,7 +2565,8 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
 function TaxExport() {
   const { spaces } = useApp();
   const feats = useFeatures();
-  const [space, setSpace] = useState(spaces[0]?.id ?? "");
+  const [picked, setSpace] = useState("");
+  const space = spaces.some((s) => s.id === picked) ? picked : (spaces[0]?.id ?? "");
   const year0 = new Date().getFullYear() - 1;
   const [year, setYear] = useState(year0);
   const [tag, setTag] = useState("");
