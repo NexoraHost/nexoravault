@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { Handshake, Plus } from 'lucide-react'
 import { api, type Contract } from '../api'
 import { useApp } from '../app'
@@ -24,6 +24,14 @@ export default function Contracts() {
   const { space, revision, targetSpace } = useApp()
   const [list, setList] = useState<Contract[] | null>(null)
   const [showEnded, setShowEnded] = useState(false)
+  const [params, setParams] = useSearchParams()
+  const art = (['versicherung', 'andere'] as const).find((a) => a === params.get('art')) ?? 'alle'
+  const setArt = (a: string) => {
+    const next = new URLSearchParams(params)
+    if (a === 'alle') next.delete('art')
+    else next.set('art', a)
+    setParams(next, { replace: true })
+  }
   const toast = useToast()
 
   useEffect(() => {
@@ -33,13 +41,19 @@ export default function Contracts() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [space, revision])
 
+  const counts = useMemo(() => {
+    const live = (list ?? []).filter((c) => c.status.state !== 'ended')
+    const ins = live.filter((c) => c.category === 'versicherung').length
+    return { alle: live.length, versicherung: ins, andere: live.length - ins }
+  }, [list])
+
   const { active, ended, monthly } = useMemo(() => {
-    const all = list ?? []
+    const all = (list ?? []).filter((c) => (art === 'alle' ? true : art === 'versicherung' ? c.category === 'versicherung' : c.category !== 'versicherung'))
     const active = all.filter((c) => c.status.state !== 'ended')
     // Dringende Kündigungsfristen zuerst
     active.sort((a, b) => (a.status.anytime || !a.status.cancel_by ? '9' : a.status.cancel_by).localeCompare(b.status.anytime || !b.status.cancel_by ? '9' : b.status.cancel_by) || a.title.localeCompare(b.title))
     return { active, ended: all.filter((c) => c.status.state === 'ended'), monthly: active.reduce((s, c) => s + c.monthly_cents, 0) }
-  }, [list])
+  }, [list, art])
 
   if (!list) return <Loading />
   return (
@@ -70,7 +84,29 @@ export default function Contracts() {
         </Card>
       ) : (
         <>
-          <ContractList items={active} />
+          {counts.versicherung > 0 && counts.andere > 0 && (
+            <div className="mb-4 inline-flex gap-1 rounded-lg border border-line p-1">
+              {(
+                [
+                  ['alle', 'Alle'],
+                  ['versicherung', 'Versicherungen'],
+                  ['andere', 'Andere Verträge'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  onClick={() => setArt(k)}
+                  className={cx('rounded-md px-3 py-1.5 text-sm font-medium', art === k ? 'bg-surface-2 text-fg' : 'text-muted hover:text-fg')}
+                >
+                  {label} <span className="text-xs font-normal text-muted tabular-nums">{counts[k]}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {art === 'versicherung' && active.length > 0 && (
+            <p className="mb-3 text-sm text-muted">Versicherungen verlängern sich jedes Jahr – NexoraVault erinnert dich rechtzeitig vor jeder Kündigungsfrist, damit du Beiträge vergleichen kannst.</p>
+          )}
+          {active.length > 0 ? <ContractList items={active} /> : <Card className="px-5 py-6 text-sm text-muted">Keine laufenden Verträge in dieser Auswahl.</Card>}
           {ended.length > 0 && (
             <div className="mt-6">
               <button onClick={() => setShowEnded(!showEnded)} className="text-sm text-muted hover:text-fg">
@@ -98,7 +134,9 @@ function ContractList({ items }: { items: Contract[] }) {
           <Link key={c.id} to={`/contracts/${c.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 py-3.5 hover:bg-surface-2/50">
             <div className="min-w-0 flex-1 basis-60">
               <div className="truncate font-medium">{c.title}</div>
-              <div className="truncate text-sm text-muted">{[c.provider, CATEGORIES[c.category]].filter(Boolean).join(' · ')}</div>
+              <div className="truncate text-sm text-muted">
+                {[c.provider, CATEGORIES[c.category], c.renewal_mode === 'renew' && c.status.state === 'active' && (c.renewal_months === 12 ? 'verlängert sich jährlich' : `verlängert sich um ${c.renewal_months} Monate`)].filter(Boolean).join(' · ')}
+              </div>
             </div>
             <Badge tone={s.tone}>{s.text}</Badge>
             <div className={cx('w-32 text-right tabular-nums', c.amount_cents === 0 && 'text-muted')}>

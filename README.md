@@ -27,13 +27,15 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - **Speicherpfade** (`{correspondent}/{created_year}/{title}`) und ein lesbarer **Ablage-Ordner**: bei unverschlüsselter Speicherung liegen die Dateien zusätzlich sortiert wie im Explorer – ideal für die NAS-Freigabe
 - **Handy als Scanner:** Brief fotografieren – das Blatt wird erkannt, gerade gezogen und aufgehellt (Dokument, Farbe, Schwarz-weiß); mehrere Seiten werden ein PDF. Alles passiert auf dem Handy, hochgeladen wird nur das fertige PDF
 - **Zu erledigen:** NexoraVault findet in Briefen, was zu tun ist – bezahlen (nicht bei Lastschrift), unterschreiben, Unterlagen einreichen, antworten, Termine – und erkennt Verträge, neue Briefe zu bestehenden Verträgen und Kündigungsbestätigungen. Auf der Übersicht mit einem Klick eintragen, vorher anpassen oder ausblenden
-- **Scanner-Ordner:** Scanner speichert in einen Netzwerkordner, NexoraVault holt die Dateien ab – jede Person mit eigenem Unterordner und eigenem Ziel-Bereich; in den Einstellungen ein- und ausschaltbar
+- **Weniger Papier:** Übersicht zeigt, was per Post kam und was digital (mit Verlauf), schlägt Absender vor, die dir regelmäßig Papier schicken, damit du im Kundenportal auf Online-Post umstellst, und sagt je gescanntem Dokument, ob das Papier weg kann oder das Original aufgehoben werden sollte (Urkunden, Zeugnisse, Fahrzeugbrief …). Auch im Wochenüberblick
+- **Tags und Absender in allen eigenen Bereichen** – einmal anlegen reicht; Dokumentarten lassen sich unter *Funktionen* ganz abschalten
 - **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Tags festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
 - Vorschau direkt im Browser, auch am Handy
 
 **Verträge & Kosten**
 - Laufzeit, Verlängerung und Kündigungsfrist eintragen – NexoraVault rechnet aus, **bis wann du kündigen musst**
 - Fixkosten pro Monat und Jahr, aufgeteilt nach Kategorie
+- **Versicherungen erkannt:** Beitragsrechnung oder Versicherungsschein wird als Versicherung vorgeschlagen – verlängert sich jährlich zur Hauptfälligkeit, Kündigung 3 Monate vorher (gesetzliche Krankenkassen: unbefristet, 2 Monate). Eigener Filter „Versicherungen | Andere Verträge“
 - **Kündigungsschreiben** auf Knopfdruck, fertig zum Drucken oder Mailen
 - Vertrag, AGB und Rechnungen mit dem Vertrag verknüpfen
 
@@ -90,21 +92,11 @@ Update: per Knopfdruck in der Weboberfläche (Einstellungen → Über & Update).
 
 Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem Internet einen Reverse-Proxy mit HTTPS davorsetzen und `NV_PUBLIC_URL` setzen.
 
-## Scanner-Ordner
+## Scanner im Netzwerk
 
-Einschalten unter *Einstellungen → Funktionen*, dann wählt jede Person unter *Einstellungen → Scanner-Ordner* ihren Bereich. Jede Person bekommt einen eigenen Unterordner (`scanner/<Benutzername>`); Dateien direkt im Hauptordner gehören der Person, die das als Administrator für sich eingestellt hat. Abgeholt wird, sobald eine Datei fertig geschrieben ist; danach ist sie aus dem Ordner weg. Was nicht übernommen werden kann, landet in `fehler/` mit einer Erklärung.
+Einen Netzwerkordner für Scanner gibt es bewusst nicht (bis 0.2.5 gab es den Scanner-Ordner; er wurde aus Sicherheitsgründen entfernt). Stattdessen: im Scanner **„Scan an E-Mail“** einrichten und das Postfach unter *Einstellungen → E-Mail-Import* verbinden – oder mit dem Handy scannen.
 
-**Als Windows-Netzwerkordner freigeben (Server im Heimnetz):**
-
-```bash
-curl -fsSL https://github.com/nexorahost/nexoravault/releases/latest/download/install.sh | sudo bash -s -- --scanner-share
-```
-
-Richtet Samba ein (nur aus privaten Netzen erreichbar), zeigt Benutzer und Passwort und speichert beides in `/etc/nexoravault/scanner-share.txt`. Im Scanner als Ziel: `\\<Server>\scanner\<Unterordner>`. Entfernen: `--scanner-share-off`.
-
-**Docker:** Der Ordner liegt unter `./data/scanner`. Freigeben z. B. über die Freigabe des NAS/Hosts; Dateien müssen für den Benutzer mit der ID 10001 les- und löschbar sein.
-
-**Server im Internet:** Netzwerkordner gehören nicht ins Internet – dort lieber „Scan an E-Mail“ und den E-Mail-Import nutzen.
+Wer früher `--scanner-share` benutzt hat: Das Installationsskript entfernt die Samba-Freigabe beim nächsten Update automatisch. Übrige Dateien in `/var/lib/nexoravault/scanner` (Docker: `./data/scanner`) werden nicht mehr abgeholt und können gelöscht werden.
 
 ## Verschlüsselung
 
@@ -173,7 +165,6 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
 | `NV_WATCHTOWER_URL` | – | Docker: Update-Knopf über den Dienst `updater` (siehe docker-compose.yml). Token automatisch in `data/update-token`, oder selbst per `NV_WATCHTOWER_TOKEN` |
 | `TZ` | Docker: `Europe/Berlin` | Zeitzone für Uhrzeiten, Fristen und den Nachtmodus (nativ gilt die des Systems) |
-| `NV_SCANNER_DIR` | `<Datenverzeichnis>/scanner` | Scanner-Ordner (Docker: `./data/scanner`) |
 | `NV_MAIL_CA_FILE` | – | Zusätzliche CA (PEM) für eigene Mailserver mit selbst signiertem Zertifikat |
 
 E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail-Versand*, Postfächer für den Import unter *Einstellungen → E-Mail-Import*. Bei Gmail, GMX, iCloud & Co. brauchst du dafür ein **App-Passwort**.

@@ -400,7 +400,12 @@ pub struct Assignment {
 /// Feste Regeln zuerst, dann der gelernte Vorschlag (nur für Einträge mit „automatisch“).
 /// Was in diesem Bereich automatisch zugeordnet werden darf: (Tags, Absender, Arten, Speicherpfade)
 pub async fn auto_flags(db: &SqlitePool, space: &str) -> (bool, bool, bool, bool) {
-    sqlx::query_as("SELECT auto_tags, auto_correspondents, auto_types, auto_paths FROM spaces WHERE id = ?")
+    // Dokumentarten ganz ausgeschaltet (Einstellungen → Funktionen)? Dann auch nie automatisch.
+    sqlx::query_as(
+        "SELECT auto_tags, auto_correspondents,
+                auto_types AND COALESCE((SELECT json_extract(value, '$.doc_types') FROM settings WHERE key = 'features'), 1),
+                auto_paths FROM spaces WHERE id = ?",
+    )
         .bind(space)
         .fetch_optional(db)
         .await

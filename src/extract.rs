@@ -47,6 +47,12 @@ pub struct Extracted {
     /// Zahlweise des Betrags bei Verträgen: monthly | quarterly | halfyearly | yearly
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub interval: String,
+    /// Versicherung: Hauptfälligkeit (Tag und Monat, „MM-DD“) – dann verlängert sie sich
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub main_due: String,
+    /// Versicherung: welche (z. B. „Privathaftpflicht“)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub product: String,
     /// Vertragsart (Kategorie wie bei Verträgen), nur bei Verträgen
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
@@ -284,6 +290,15 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
         }
     }
     let open = re(&OPEN, r"(?i)auf\s+unbestimmte\s+zeit|monatlich\s+k[üu]ndbar|jederzeit\s+k[üu]ndbar");
+    // Versicherungen: „Hauptfälligkeit: 01.01.“, „Versicherungsjahr beginnt am 01.04.“
+    static MAIN: OnceLock<Regex> = OnceLock::new();
+    let main = re(&MAIN, r"(?i)(?:hauptf[äa]lligkeit|versicherungsjahr\s+beginnt(?:\s+am)?|beginn\s+des\s+versicherungsjahres)\s*[:.]?\s*(?:ist\s+|am\s+|der\s+)?(\d{1,2})\.\s?(\d{1,2})\.");
+    if let Some(c) = main.captures(text) {
+        let (d, m) = (c[1].parse::<u32>().unwrap_or(0), c[2].parse::<u32>().unwrap_or(0));
+        if (1..=31).contains(&d) && (1..=12).contains(&m) {
+            e.main_due = format!("{m:02}-{d:02}");
+        }
+    }
     e.renewal_open = e.renewal_months.is_none() && open.is_match(text);
 
     if let Some(label) = e.amount_cents.map(|_| e.amount_label.to_lowercase()) {
@@ -312,7 +327,11 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
     }
 
     let head: String = text.chars().take(3000).collect::<String>().to_lowercase();
-    e.kind = if e.notice_value.is_some() || e.term_months.is_some() || e.renewal_months.is_some() {
+    // Versicherungsschein, Beitragsrechnung, Nachtrag: auch ohne Laufzeit-Angaben ein Vertrag
+    static POLICY: OnceLock<Regex> = OnceLock::new();
+    let policy = re(&POLICY, r"(?i)versicherungsschein|\bpolice\b|beitragsrechnung|hauptf[äa]lligkeit|versicherungsjahr|beitragsanpassung");
+    let insurance = policy.is_match(&head) && crate::contracts::insurance_score(&head) >= 2;
+    e.kind = if e.notice_value.is_some() || e.term_months.is_some() || e.renewal_months.is_some() || !e.main_due.is_empty() || insurance {
         "contract".into()
     } else if e.amount_cents.is_some() && (head.contains("rechnung") || head.contains("invoice") || e.invoice_number.len() > 0) {
         "invoice".into()
@@ -322,6 +341,12 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
     if e.kind == "contract" {
         let head: String = text.chars().take(1500).collect();
         e.category = Some(crate::contracts::guess_category(&head)).filter(|c| *c != "sonstiges").unwrap_or_default().to_string();
+        if insurance || !e.main_due.is_empty() {
+            e.category = "versicherung".into();
+        }
+        if e.category == "versicherung" {
+            e.product = crate::contracts::insurance_product(&head).unwrap_or_default().to_string();
+        }
     }
     e
 }
@@ -516,6 +541,22 @@ mod tests {
         assert_eq!(open.term_months, Some(12));
         assert!(open.renewal_open);
         assert_eq!(open.notice_value, Some(1));
+    }
+
+    #[test]
+    fn insurance() {
+        let text = "Allianz Versicherungs-AG\nBeitragsrechnung 2027\nVersicherungsschein-Nr. AS-7712-33\nPrivathaftpflicht\n\
+                    Hauptfälligkeit: 01.04.\nJahresbeitrag 64,20 €";
+        let e = extract(text, Some("2027-02-20"));
+        assert_eq!(e.kind, "contract");
+        assert_eq!(e.category, "versicherung");
+        assert_eq!(e.main_due, "04-01");
+        assert_eq!(e.contract_number, "AS-7712-33");
+        assert_eq!(crate::contracts::guess_category("Telekom Mobilfunk Handy Rechnung, optional Handyversicherung"), "mobilfunk");
+        assert_eq!(crate::contracts::guess_category("HUK-COBURG Kfz-Haftpflicht"), "versicherung");
+        assert_eq!(crate::contracts::guess_category("Stadtwerke Strom Abschlag"), "strom-gas");
+        assert!(crate::contracts::is_statutory_health("AOK Bayern Ihre Krankenkasse"));
+        assert!(!crate::contracts::is_statutory_health("Debeka private Krankenversicherung"));
     }
 
     #[test]

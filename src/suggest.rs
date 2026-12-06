@@ -21,7 +21,7 @@ use axum::{
     extract::{Query, State},
     Json,
 };
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -129,14 +129,24 @@ fn contract_draft(d: &Doc, ex: &Extracted) -> Value {
         "" => contracts::guess_category(&format!("{provider} {} {}", d.title, d.doc_type.clone().unwrap_or_default())),
         c => contracts::CATEGORIES.iter().find(|x| **x == c).copied().unwrap_or("sonstiges"),
     };
+    // „Allianz Versicherungs-AG“ → „Allianz“, damit es nicht „Allianz Versicherungs Versicherung“ heißt
+    let name = if category == "versicherung" {
+        let n = name.trim_end_matches(|c: char| c == '-' || c.is_whitespace());
+        let cut = n.to_lowercase().find(" versicherung").map(|i| n[..i].to_string()).unwrap_or_else(|| n.to_string());
+        if cut.chars().count() >= 2 { cut } else { name.clone() }
+    } else {
+        name
+    };
     let title = if provider.is_empty() {
         d.title.clone()
+    } else if category == "versicherung" && !ex.product.is_empty() {
+        format!("{name} {}", ex.product)
     } else if category == "sonstiges" {
         format!("{name} Vertrag")
     } else {
         format!("{name} {}", contracts::category_label(category))
     };
-    let (mode, renewal) = if let Some(r) = ex.renewal_months {
+    let (mut mode, mut renewal) = if let Some(r) = ex.renewal_months {
         ("renew", r)
     } else if ex.renewal_open || (ex.notice_value.is_some() && ex.term_months.is_some()) {
         // Mindestlaufzeit und Frist, aber nichts zur Verlängerung: seit 2022 danach monatlich kündbar
@@ -146,8 +156,33 @@ fn contract_draft(d: &Doc, ex: &Extracted) -> Value {
     } else {
         ("none", 0)
     };
-    let interval = if ex.interval.is_empty() { "monthly" } else { ex.interval.as_str() };
+    let mut interval = if ex.interval.is_empty() { "monthly" } else { ex.interval.as_str() };
     let amount = if ex.interval.is_empty() && ex.amount_label.is_empty() { 0 } else { ex.amount_cents.unwrap_or(0) };
+    let mut term = ex.term_months.map(i64::from).unwrap_or(0);
+    let mut notice = ex.notice_value.map(i64::from);
+    let mut start = ex.start_date.clone();
+    // Versicherungen: was im Brief fehlt, mit den üblichen Bedingungen füllen – sie verlängern
+    // sich jedes Jahr zur Hauptfälligkeit und sind 3 Monate vorher kündbar.
+    if category == "versicherung" {
+        let statutory = contracts::is_statutory_health(&format!("{provider} {} {}", d.title, d.doc_type.clone().unwrap_or_default()));
+        let def = contracts::insurance_defaults(statutory);
+        if ex.renewal_months.is_none() && !ex.renewal_open {
+            mode = def.renewal_mode;
+            renewal = def.renewal_months as u32;
+        }
+        if term == 0 {
+            term = def.term_months;
+        }
+        notice = notice.or(Some(def.notice_value));
+        if ex.interval.is_empty() {
+            interval = def.interval;
+        }
+        // Hauptfälligkeit „01.04.“ → Beginn = letzter 1. April (davon aus rechnet sich jedes Jahr neu)
+        if start.is_none() && !ex.main_due.is_empty() && !statutory {
+            let base = d.doc_date.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).unwrap_or_else(|| chrono::Local::now().date_naive());
+            start = last_occurrence(&ex.main_due, base).map(|x| x.format("%Y-%m-%d").to_string());
+        }
+    }
     json!({
         "space_id": d.space_id,
         "title": title.chars().take(120).collect::<String>(),
@@ -157,11 +192,11 @@ fn contract_draft(d: &Doc, ex: &Extracted) -> Value {
         "customer_number": ex.customer_number,
         "amount_cents": amount,
         "billing_interval": if amount > 0 { interval } else { "none" },
-        "start_date": ex.start_date,
-        "initial_term_months": ex.term_months.unwrap_or(0),
+        "start_date": start,
+        "initial_term_months": term,
         "renewal_mode": mode,
         "renewal_months": renewal,
-        "notice_value": ex.notice_value.unwrap_or(if mode == "open" { 1 } else { 0 }),
+        "notice_value": notice.unwrap_or(if mode == "open" { 1 } else { 0 }),
         "notice_unit": if ex.notice_unit.is_empty() { "months" } else { ex.notice_unit.as_str() },
         "cancelled_on": null,
         "ends_on": null,
@@ -169,6 +204,18 @@ fn contract_draft(d: &Doc, ex: &Extracted) -> Value {
         "notes": format!("Angelegt aus „{}“", d.title),
         "document_ids": [d.id],
     })
+}
+
+/// Letzter Tag „MM-DD“ an oder vor `base` (für die Hauptfälligkeit)
+fn last_occurrence(mmdd: &str, base: NaiveDate) -> Option<NaiveDate> {
+    let (m, d) = mmdd.split_once('-')?;
+    let (m, d): (u32, u32) = (m.parse().ok()?, d.parse().ok()?);
+    let this = NaiveDate::from_ymd_opt(base.year(), m, d).or_else(|| NaiveDate::from_ymd_opt(base.year(), m, 28))?;
+    if this <= base {
+        Some(this)
+    } else {
+        NaiveDate::from_ymd_opt(base.year() - 1, m, d).or_else(|| NaiveDate::from_ymd_opt(base.year() - 1, m, 28))
+    }
 }
 
 /// Kurzbeschreibung eines Entwurfs: Laufzeit, Verlängerung, Frist, Kosten, kündbar bis

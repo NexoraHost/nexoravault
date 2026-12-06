@@ -9,8 +9,6 @@
 #   --version X.Y.Z   Bestimmte Version statt der neuesten
 #   --encrypt         Dokumente verschlüsselt speichern (Standard, ohne Rückfrage)
 #   --no-encrypt      Dokumente unverschlüsselt speichern (wie Paperless, ohne Rückfrage)
-#   --scanner-share   Scanner-Ordner als Windows-Netzwerkordner (SMB) freigeben – nur fürs Heimnetz
-#   --scanner-share-off  Diese Freigabe wieder entfernen
 #
 # Verschlüsselung später umstellen: sudo -u nexoravault nexoravault encryption on|off
 #
@@ -23,7 +21,6 @@ CADDY=1
 VERSION="latest"
 PORT=8090
 ENCRYPT=""
-SHARE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -32,9 +29,9 @@ while [ $# -gt 0 ]; do
     --version) VERSION="${2:-}"; shift 2 ;;
     --encrypt) ENCRYPT=1; shift ;;
     --no-encrypt) ENCRYPT=0; shift ;;
-    --scanner-share) SHARE=1; shift ;;
-    --scanner-share-off) SHARE=0; shift ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    --scanner-share) echo "Der Scanner-Ordner wurde in 0.2.6 entfernt (sicherer). Scanner lieber per E-Mail an ein Postfach mit E-Mail-Import senden lassen." >&2; exit 1 ;;
+    --scanner-share-off) shift ;;  # alte Option: Aufräumen passiert jetzt automatisch
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "Unbekannte Option: $1" >&2; exit 1 ;;
   esac
 done
@@ -292,61 +289,20 @@ systemctl restart nexoravault
 sleep 2
 systemctl is-active --quiet nexoravault || die "Dienst startet nicht – siehe: journalctl -u nexoravault -n 50"
 
-# ---------------------------------------------------------------- Scanner-Ordner (SMB)
-SCAN_DIR=/var/lib/nexoravault/scanner
+# ---------------------------------------------------------------- Alte Scanner-Freigabe entfernen
+# Den Scanner-Ordner gibt es seit 0.2.6 nicht mehr. Eine früher eingerichtete
+# Netzwerkfreigabe (Samba) wird beim Update entfernt, damit kein Ordner offen bleibt.
 SHARE_CONF=/etc/samba/nexoravault-scanner.conf
-SHARE_INFO=/etc/nexoravault/scanner-share.txt
-if [ "$SHARE" = "1" ]; then
-  say "Scanner-Ordner als Netzwerkordner freigeben (SMB)"
-  apt-get install -y -qq samba >/dev/null
-  install -d -m 2770 -o nexoravault -g nexoravault "$SCAN_DIR"
-  # Eigener Anmeldename nur für die Freigabe – kein Login am Server möglich
-  id nvscan >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nvscan
-  if [ -s "$SHARE_INFO" ]; then
-    SHARE_PW="$(sed -n 's/^Passwort: //p' "$SHARE_INFO")"
-  fi
-  if [ -z "${SHARE_PW:-}" ]; then
-    SHARE_PW="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)"
-  fi
-  printf '%s\n%s\n' "$SHARE_PW" "$SHARE_PW" | smbpasswd -s -a nvscan >/dev/null
-  smbpasswd -e nvscan >/dev/null
-  cat > "$SHARE_CONF" <<'SMB'
-# NexoraVault: Scanner-Ordner (eingerichtet von install.sh --scanner-share)
-[scanner]
-   comment = NexoraVault Scanner-Ordner
-   path = /var/lib/nexoravault/scanner
-   valid users = nvscan
-   force user = nexoravault
-   force group = nexoravault
-   read only = no
-   browseable = yes
-   create mask = 0660
-   directory mask = 2770
-   veto files = /.*/
-   # Keine Verknüpfungen (Symlinks) – niemand kommt so aus dem Ordner heraus
-   follow symlinks = no
-   wide links = no
-   # Verschlüsselt übertragen, wenn das Gerät es kann (ältere Scanner können es oft nicht)
-   smb encrypt = if_required
-   # Nur aus dem Heimnetz – nie aus dem Internet
-   hosts allow = 127. 10. 172.16.0.0/12 192.168. 100.64.0.0/10 fd00::/8 fe80::/10
-   hosts deny = ALL
-SMB
-  grep -qF "include = $SHARE_CONF" /etc/samba/smb.conf || printf '\ninclude = %s\n' "$SHARE_CONF" >> /etc/samba/smb.conf
-  testparm -s >/dev/null 2>&1 || die "Samba-Einstellungen fehlerhaft – siehe: testparm -s"
-  systemctl enable --now smbd >/dev/null 2>&1 || true
-  systemctl restart smbd
-  umask 077
-  printf 'Netzwerkordner: \\\\%s\\scanner\nBenutzer: nvscan\nPasswort: %s\n' "$(hostname)" "$SHARE_PW" > "$SHARE_INFO"
-  chmod 0600 "$SHARE_INFO"
-elif [ "$SHARE" = "0" ]; then
-  say "Netzwerkfreigabe des Scanner-Ordners entfernen"
+if [ -f "$SHARE_CONF" ] || [ -f /etc/nexoravault/scanner-share.txt ]; then
+  say "Alte Netzwerkfreigabe des Scanner-Ordners entfernen"
   if [ -f /etc/samba/smb.conf ]; then
     sed -i "\#^include = $SHARE_CONF\$#d" /etc/samba/smb.conf
-    rm -f "$SHARE_CONF"
-    systemctl reload smbd >/dev/null 2>&1 || true
   fi
-  rm -f "$SHARE_INFO"
+  rm -f "$SHARE_CONF" /etc/nexoravault/scanner-share.txt
+  if command -v smbpasswd >/dev/null 2>&1; then smbpasswd -x nvscan >/dev/null 2>&1 || true; fi
+  if id nvscan >/dev/null 2>&1; then userdel nvscan >/dev/null 2>&1 || true; fi
+  systemctl reload smbd >/dev/null 2>&1 || true
+  SHARE_REMOVED=1
 fi
 
 VER="$(/usr/local/bin/nexoravault version 2>/dev/null || echo '?')"
@@ -377,12 +333,9 @@ else
   echo "  Sicherung: /var/lib/nexoravault + /etc/nexoravault/key"
   echo "  Update:    Einstellungen → Über → Update (oder diesen Befehl erneut ausführen)"
 fi
-if [ "$SHARE" = "1" ]; then
+if [ "${SHARE_REMOVED:-0}" = "1" ]; then
   echo
-  say "Scanner-Ordner ist freigegeben"
-  sed 's/^/  /' "$SHARE_INFO"
-  echo "  (gespeichert in $SHARE_INFO)"
-  echo "  Im Scanner als Ziel eintragen: \\\\<IP-Adresse des Servers>\\scanner\\<dein Unterordner>"
-  echo "  Den Unterordner und den Bereich wählt jede Person unter Einstellungen → Scanner-Ordner."
-  echo "  Firewall: Port 445 (SMB) nur im Heimnetz öffnen, nie ins Internet."
+  echo "  Hinweis: Die Netzwerkfreigabe des Scanner-Ordners wurde entfernt (Funktion gibt es nicht mehr)."
+  echo "  Samba selbst ist noch installiert – nicht mehr gebraucht? apt remove samba"
+  echo "  Port 445 in der Firewall kann wieder geschlossen werden."
 fi

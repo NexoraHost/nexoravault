@@ -36,13 +36,77 @@ pub fn category_label(c: &str) -> &'static str {
     }
 }
 
-/// Kategorie aus Anbieter, Titel und Dokumentart raten („Allianz Versicherungs-AG“ → versicherung)
+/// Kommt eines der Wörter als ganzes Wort bzw. Wortanfang vor? „sim“ nicht in „simon“,
+/// „gas“ nicht in „gasse“ – lange Wörter (ab 5 Zeichen) dürfen weitergehen („versicherungs…“).
+fn hits(t: &str, words: &[&str]) -> usize {
+    words
+        .iter()
+        .filter(|w| {
+            t.match_indices(*w).any(|(i, _)| {
+                let before = t[..i].chars().last().is_none_or(|c| !c.is_alphanumeric());
+                let after = t[i + w.len()..].chars().next();
+                before && (w.len() >= 5 || after.is_none_or(|c| !c.is_alphanumeric()))
+            })
+        })
+        .count()
+}
+
+/// Versicherer (Namen) – ein Treffer reicht schon fast
+const INSURERS: &[&str] = &[
+    "allianz", "huk", "huk-coburg", "huk24", "ergo", "axa", "generali", "debeka", "devk", "signal iduna", "r+v", "lvm", "vhv", "gothaer",
+    "provinzial", "württembergische", "wuerttembergische", "zurich", "helvetia", "barmenia", "continentale", "nürnberger", "nuernberger",
+    "alte leipziger", "arag", "roland rechtsschutz", "hansemerkur", "hanse merkur", "concordia", "wgv", "cosmosdirekt", "cosmos direkt",
+    "hannoversche", "europa versicherung", "da direkt", "verti", "interrisk", "baloise", "basler", "sv sparkassenversicherung", "versicherungskammer",
+    "die bayerische", "mecklenburgische", "vgh", "ideal versicherung", "swiss life", "canada life", "volkswohl bund",
+    "neodigital", "getsafe", "wefox", "check24 versicherung", "adcuri", "itzehoer", "ammerländer", "uelzener", "petprotect",
+];
+/// Typische Begriffe aus Versicherungsunterlagen
+const INSURANCE_TERMS: &[&str] = &[
+    "versicherung", "versicherungsschein", "versicherungsnummer", "versicherungsnehmer", "versicherungsbeginn", "versicherungsjahr",
+    "versicherungsperiode", "versicherungssumme", "versicherungsbedingungen", "police", "beitragsrechnung", "hauptfälligkeit", "hauptfaelligkeit",
+    "deckungssumme", "selbstbeteiligung", "schadenfreiheitsklasse", "sf-klasse", "haftpflicht", "hausrat", "rechtsschutz", "wohngebäude",
+    "berufsunfähigkeit", "unfallversicherung", "zahnzusatz", "teilkasko", "vollkasko", "risikolebens", "nachtrag zum versicherungsschein", "vvg",
+];
+/// Gesetzliche Krankenkassen: kein Jahresvertrag, sondern monatlich mit 2 Monaten Frist kündbar
+const STATUTORY: &[&str] = &[
+    "aok", "barmer", "techniker krankenkasse", "tk", "dak", "dak-gesundheit", "ikk", "bkk", "kkh", "hkk", "knappschaft", "gesetzliche krankenversicherung", "krankenkasse",
+];
+
+/// Welche Versicherung? „Privathaftpflicht“, „Hausratversicherung“ … (für den Titel)
+pub fn insurance_product(text: &str) -> Option<&'static str> {
+    const P: &[(&str, &str)] = &[
+        ("tierhalterhaftpflicht", "Tierhalterhaftpflicht"), ("hundehaftpflicht", "Hundehaftpflicht"), ("privathaftpflicht", "Privathaftpflicht"),
+        ("kfz", "Kfz-Versicherung"), ("autoversicherung", "Kfz-Versicherung"), ("teilkasko", "Kfz-Versicherung"), ("vollkasko", "Kfz-Versicherung"),
+        ("hausrat", "Hausratversicherung"), ("wohngebäude", "Wohngebäudeversicherung"), ("rechtsschutz", "Rechtsschutzversicherung"),
+        ("berufsunfähigkeit", "Berufsunfähigkeitsversicherung"), ("unfallversicherung", "Unfallversicherung"), ("risikolebens", "Risikolebensversicherung"),
+        ("lebensversicherung", "Lebensversicherung"), ("rentenversicherung", "Rentenversicherung"), ("zahnzusatz", "Zahnzusatzversicherung"),
+        ("krankenzusatz", "Krankenzusatzversicherung"), ("reiseversicherung", "Reiseversicherung"), ("auslandsreise", "Auslandsreiseversicherung"),
+        ("handyversicherung", "Handyversicherung"), ("haftpflicht", "Haftpflichtversicherung"), ("krankenversicherung", "Krankenversicherung"),
+    ];
+    let t = format!(" {} ", text.to_lowercase());
+    P.iter().find(|(w, _)| hits(&t, &[*w]) > 0 || t.contains(w)).map(|(_, l)| *l)
+}
+
+/// Wie sicher ist es eine Versicherung? 0 = gar nicht. Name des Versicherers zählt doppelt.
+pub fn insurance_score(text: &str) -> usize {
+    let t = format!(" {} ", text.to_lowercase());
+    hits(&t, INSURERS) * 2 + hits(&t, INSURANCE_TERMS)
+}
+
+/// Gesetzliche Krankenkasse (läuft unbefristet, nicht jährlich)?
+pub fn is_statutory_health(text: &str) -> bool {
+    let t = format!(" {} ", text.to_lowercase());
+    hits(&t, STATUTORY) > 0 && hits(&t, &["private krankenversicherung", "zusatzversicherung", "zahnzusatz"]) == 0
+}
+
+/// Kategorie aus Anbieter, Titel und Dokumentart raten („Allianz Versicherungs-AG“ → versicherung).
+/// Zählt Treffer je Kategorie und nimmt die mit den meisten – so wird eine Handyrechnung, in
+/// der nebenbei „Handyversicherung“ steht, nicht zur Versicherung.
 pub fn guess_category(text: &str) -> &'static str {
     const WORDS: &[(&str, &[&str])] = &[
-        ("versicherung", &["versicherung", "police", "allianz", "huk", "ergo", "axa", "generali", "debeka", "devk", "signal iduna", "r+v", "haftpflicht", "hausrat", "krankenkasse", "aok", "barmer", "techniker"]),
-        ("mobilfunk", &["mobilfunk", "handy", "sim", "o2", "congstar", "1&1 mobil", "aldi talk", "fraenk"]),
+        ("mobilfunk", &["mobilfunk", "handy", "sim", "o2", "congstar", "1&1 mobil", "aldi talk", "fraenk", "tarif", "datenvolumen"]),
         ("internet-telefon", &["internet", "dsl", "glasfaser", "festnetz", "kabel", "telekom", "vodafone", "1&1", "o2 my home", "pyur", "netcologne", "m-net"]),
-        ("strom-gas", &["strom", "gas", "energie", "stadtwerke", "e.on", "eon", "vattenfall", "enbw", "yello", "tibber", "eprimo", "lichtblick", "rwe", "fernwärme", "wärme"]),
+        ("strom-gas", &["strom", "gas", "energie", "stadtwerke", "e.on", "eon", "vattenfall", "enbw", "yello", "tibber", "eprimo", "lichtblick", "rwe", "fernwärme", "wärme", "kwh"]),
         ("streaming", &["netflix", "spotify", "disney", "dazn", "sky", "prime video", "apple tv", "youtube premium", "rtl+", "joyn", "waipu"]),
         ("software", &["software", "lizenz", "microsoft 365", "office 365", "adobe", "cloud", "hosting", "domain", "hetzner", "ionos", "strato"]),
         ("fitness", &["fitness", "studio", "mcfit", "fitx", "urban sports", "clever fit", "gym"]),
@@ -53,19 +117,56 @@ pub fn guess_category(text: &str) -> &'static str {
         ("verein", &["verein", "mitglied", "e.v.", "e. v.", "gewerkschaft", "club"]),
     ];
     let t = format!(" {} ", text.to_lowercase());
+    let ins = insurance_score(text) + hits(&t, STATUTORY);
+    let mut best = ("sonstiges", 0usize);
     for (cat, words) in WORDS {
-        // Ganze Wörter bzw. Wortanfänge – „sim“ nicht in „simon“, „gas“ nicht in „gasse“
-        if words.iter().any(|w| {
-            t.match_indices(w).any(|(i, _)| {
-                let before = t[..i].chars().last().is_none_or(|c| !c.is_alphanumeric());
-                let after = t[i + w.len()..].chars().next();
-                before && (w.len() >= 5 || after.is_none_or(|c| !c.is_alphanumeric()))
-            })
-        }) {
-            return cat;
+        let n = hits(&t, words);
+        if n > best.1 {
+            best = (cat, n);
         }
     }
-    "sonstiges"
+    // Versicherung gewinnt bei Gleichstand (Kfz-Versicherung ist eine Versicherung, kein Auto-Vertrag)
+    if ins > 0 && ins >= best.1 {
+        "versicherung"
+    } else {
+        best.0
+    }
+}
+
+/// Übliche Bedingungen einer Versicherung, wenn der Brief selbst nichts dazu sagt:
+/// verlängert sich jedes Jahr, Kündigung 3 Monate vor Ablauf (§ 11 VVG), Beitrag jährlich.
+/// Gesetzliche Krankenkasse: unbefristet, 2 Monate zum Monatsende.
+pub struct InsuranceDefaults {
+    pub renewal_mode: &'static str,
+    pub renewal_months: i64,
+    pub term_months: i64,
+    pub notice_value: i64,
+    pub interval: &'static str,
+}
+
+pub fn insurance_defaults(statutory: bool) -> InsuranceDefaults {
+    if statutory {
+        InsuranceDefaults { renewal_mode: "open", renewal_months: 0, term_months: 0, notice_value: 2, interval: "monthly" }
+    } else {
+        InsuranceDefaults { renewal_mode: "renew", renewal_months: 12, term_months: 12, notice_value: 3, interval: "yearly" }
+    }
+}
+
+/// Bestehende Verträge ohne Kategorie einmalig neu einordnen (Versicherungen erkennen).
+pub async fn recategorize_once(state: &AppState) {
+    let done: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'contracts_recat_v1')").fetch_one(&state.db).await.unwrap_or(true);
+    if done {
+        return;
+    }
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT id, title, provider, notes FROM contracts WHERE category = 'sonstiges'").fetch_all(&state.db).await.unwrap_or_default();
+    for (id, title, provider, notes) in rows {
+        let cat = guess_category(&format!("{provider} {title} {notes}"));
+        if cat != "sonstiges" {
+            let _ = sqlx::query("UPDATE contracts SET category = ? WHERE id = ?").bind(cat).bind(&id).execute(&state.db).await;
+        }
+    }
+    let _ = sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES ('contracts_recat_v1', '1')").execute(&state.db).await;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

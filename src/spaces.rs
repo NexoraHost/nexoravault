@@ -254,18 +254,36 @@ struct TagDef {
     is_inbox: bool,
 }
 
-async fn tag_def(db: &sqlx::SqlitePool, id: &str) -> ApiResult<Option<TagDef>> {
-    Ok(sqlx::query_as("SELECT name, color, match_algo, match_text, match_insensitive, is_inbox FROM tags WHERE id = ?").bind(id).fetch_optional(db).await?)
+/// Tags und Absender gelten in allen eigenen Bereichen
+fn shared(meta: Meta) -> bool {
+    matches!(meta, Meta::Tags | Meta::Correspondents)
+}
+
+async fn tag_def(db: &sqlx::SqlitePool, meta: Meta, id: &str) -> ApiResult<Option<TagDef>> {
+    let sql = match meta {
+        Meta::Tags => "SELECT name, color, match_algo, match_text, match_insensitive, is_inbox FROM tags WHERE id = ?",
+        _ => "SELECT name, '' AS color, match_algo, match_text, match_insensitive, 0 AS is_inbox FROM correspondents WHERE id = ?",
+    };
+    Ok(sqlx::query_as(sql).bind(id).fetch_optional(db).await?)
 }
 
 /// Tag (nach dem Anlegen oder Ändern) in die anderen eigenen Bereiche übertragen.
 /// `old_name`: bisheriger Name, falls umbenannt wurde.
 pub async fn sync_tag(db: &sqlx::SqlitePool, user: &str, space: &str, tag_id: &str, old_name: Option<&str>) -> ApiResult<()> {
-    let Some(def) = tag_def(db, tag_id).await? else { return Ok(()) };
+    sync_meta(db, user, space, Meta::Tags, tag_id, old_name).await
+}
+
+/// Tag oder Absender in die anderen eigenen Bereiche übertragen.
+pub async fn sync_meta(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Meta, item: &str, old_name: Option<&str>) -> ApiResult<()> {
+    if !shared(meta) {
+        return Ok(());
+    }
+    let table = meta.table();
+    let Some(def) = tag_def(db, meta, item).await? else { return Ok(()) };
     for other in tag_siblings(db, user, space).await? {
         let find = |name: String| {
             let other = other.clone();
-            async move { sqlx::query_scalar::<_, String>("SELECT id FROM tags WHERE space_id = ? AND name = ? COLLATE NOCASE").bind(&other).bind(name).fetch_optional(db).await }
+            async move { sqlx::query_scalar::<_, String>(&format!("SELECT id FROM {table} WHERE space_id = ? AND name = ? COLLATE NOCASE")).bind(&other).bind(name).fetch_optional(db).await }
         };
         let target = match find(old_name.unwrap_or(&def.name).to_string()).await? {
             Some(id) => Some(id),
@@ -274,25 +292,26 @@ pub async fn sync_tag(db: &sqlx::SqlitePool, user: &str, space: &str, tag_id: &s
         let id = match target {
             Some(id) => {
                 // Umbenennen nur, wenn es den neuen Namen dort nicht schon gibt
-                let clash: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tags WHERE space_id = ? AND name = ? COLLATE NOCASE AND id <> ?)")
+                let clash: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE space_id = ? AND name = ? COLLATE NOCASE AND id <> ?)"))
                     .bind(&other)
                     .bind(&def.name)
                     .bind(&id)
                     .fetch_one(db)
                     .await?;
                 if !clash {
-                    sqlx::query("UPDATE tags SET name = ? WHERE id = ?").bind(&def.name).bind(&id).execute(db).await?;
+                    sqlx::query(&format!("UPDATE {table} SET name = ? WHERE id = ?")).bind(&def.name).bind(&id).execute(db).await?;
                 }
                 id
             }
-            None => insert_meta_new(db, &other, Meta::Tags, &def.name, Some(&def.color)).await?.0,
+            None => insert_row(db, &other, meta, &def.name, Some(&def.color)).await?.0,
         };
-        sqlx::query("UPDATE tags SET color = ?, match_algo = ?, match_text = ?, match_insensitive = ?, is_inbox = ? WHERE id = ?")
-            .bind(&def.color)
+        if let Meta::Tags = meta {
+            sqlx::query("UPDATE tags SET color = ?, is_inbox = ? WHERE id = ?").bind(&def.color).bind(def.is_inbox).bind(&id).execute(db).await?;
+        }
+        sqlx::query(&format!("UPDATE {table} SET match_algo = ?, match_text = ?, match_insensitive = ? WHERE id = ?"))
             .bind(&def.match_algo)
             .bind(&def.match_text)
             .bind(def.match_insensitive)
-            .bind(def.is_inbox)
             .bind(&id)
             .execute(db)
             .await?;
@@ -304,10 +323,10 @@ pub async fn sync_tag(db: &sqlx::SqlitePool, user: &str, space: &str, tag_id: &s
     Ok(())
 }
 
-/// Gleichnamige Tags in den anderen eigenen Bereichen löschen.
-async fn sync_tag_delete(db: &sqlx::SqlitePool, user: &str, space: &str, name: &str) -> ApiResult<()> {
+/// Gleichnamige Tags bzw. Absender in den anderen eigenen Bereichen löschen.
+async fn sync_tag_delete(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Meta, name: &str) -> ApiResult<()> {
     for other in tag_siblings(db, user, space).await? {
-        sqlx::query("DELETE FROM tags WHERE space_id = ? AND name = ? COLLATE NOCASE").bind(&other).bind(name).execute(db).await?;
+        sqlx::query(&format!("DELETE FROM {} WHERE space_id = ? AND name = ? COLLATE NOCASE", meta.table())).bind(&other).bind(name).execute(db).await?;
         crate::matching::forget(&other);
         crate::documents::reindex_space(db, Some(&other)).await?;
     }
@@ -326,13 +345,35 @@ async fn copy_tags_into(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiRe
     .fetch_all(db)
     .await?;
     for d in defs {
-        let (id, created) = insert_meta_new(db, space, Meta::Tags, &d.name, Some(&d.color)).await?;
+        let (id, created) = insert_row(db, space, Meta::Tags, &d.name, Some(&d.color)).await?;
         if created {
             sqlx::query("UPDATE tags SET match_algo = ?, match_text = ?, match_insensitive = ?, is_inbox = ? WHERE id = ?")
                 .bind(&d.match_algo)
                 .bind(&d.match_text)
                 .bind(d.match_insensitive)
                 .bind(d.is_inbox)
+                .bind(&id)
+                .execute(db)
+                .await?;
+        }
+    }
+    // Absender genauso
+    let defs: Vec<TagDef> = sqlx::query_as(
+        "SELECT c.name, '' AS color, c.match_algo, c.match_text, c.match_insensitive, 0 AS is_inbox FROM correspondents c
+         JOIN space_members m ON m.space_id = c.space_id AND m.user_id = ? AND m.role = 'owner'
+         WHERE c.space_id <> ? ORDER BY c.rowid",
+    )
+    .bind(user)
+    .bind(space)
+    .fetch_all(db)
+    .await?;
+    for d in defs {
+        let (id, created) = insert_row(db, space, Meta::Correspondents, &d.name, None).await?;
+        if created {
+            sqlx::query("UPDATE correspondents SET match_algo = ?, match_text = ?, match_insensitive = ? WHERE id = ?")
+                .bind(&d.match_algo)
+                .bind(&d.match_text)
+                .bind(d.match_insensitive)
                 .bind(&id)
                 .execute(db)
                 .await?;
@@ -474,9 +515,7 @@ pub async fn meta_create(State(state): State<AppState>, user: CurrentUser, Path(
     if let (Some(p), true) = (path, created) {
         sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&new).execute(&state.db).await?;
     }
-    if let Meta::Tags = meta {
-        sync_tag(&state.db, &user.id, &id, &new, None).await?;
-    }
+    sync_meta(&state.db, &user.id, &id, meta, &new, None).await?;
     Ok(Json(json!({"id": new})))
 }
 
@@ -485,8 +524,24 @@ pub async fn insert_meta(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &
     Ok(insert_meta_new(db, space, meta, name, color).await?.0)
 }
 
-/// Wie [`insert_meta`], sagt zusätzlich, ob der Eintrag neu ist.
+/// Wie [`insert_meta`], sagt zusätzlich, ob der Eintrag neu ist. Neue Tags und Absender
+/// (auch automatisch erkannte) kommen in alle anderen Bereiche derselben Besitzerin.
 pub async fn insert_meta_new(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &str, color: Option<&str>) -> ApiResult<(String, bool)> {
+    let (id, created) = insert_row(db, space, meta, name, color).await?;
+    if created && shared(meta) {
+        let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM space_members WHERE space_id = ? AND role = 'owner' LIMIT 1").bind(space).fetch_optional(db).await?;
+        if let Some(owner) = owner {
+            for other in tag_siblings(db, &owner, space).await? {
+                insert_row(db, &other, meta, name, color).await?;
+                crate::matching::forget(&other);
+            }
+        }
+    }
+    Ok((id, created))
+}
+
+/// Nur in diesem einen Bereich anlegen (ohne Abgleich).
+async fn insert_row(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &str, color: Option<&str>) -> ApiResult<(String, bool)> {
     // Groß-/Kleinschreibung egal („Rechnung“ = „rechnung“), exakter Treffer bevorzugt
     if let Some(existing) = sqlx::query_scalar::<_, String>(&format!("SELECT id FROM {} WHERE space_id = ? AND name = ? COLLATE NOCASE ORDER BY name = ? DESC LIMIT 1", meta.table()))
         .bind(space)
@@ -554,9 +609,7 @@ pub async fn meta_update(
     if let Some(p) = path {
         sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&item).execute(&state.db).await?;
     }
-    if let Meta::Tags = meta {
-        sync_tag(&state.db, &user.id, &id, &item, old_name.as_deref()).await?;
-    }
+    sync_meta(&state.db, &user.id, &id, meta, &item, old_name.as_deref()).await?;
     crate::matching::forget(&id);
     crate::documents::reindex_space(&state.db, Some(&id)).await?;
     crate::mirror::touch(&state);
@@ -568,8 +621,8 @@ pub async fn meta_delete(State(state): State<AppState>, user: CurrentUser, Path(
     let meta = Meta::from_path(&kind)?;
     let name: Option<String> = sqlx::query_scalar(&format!("SELECT name FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).fetch_optional(&state.db).await?;
     sqlx::query(&format!("DELETE FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).execute(&state.db).await?;
-    if let (Meta::Tags, Some(name)) = (meta, name) {
-        sync_tag_delete(&state.db, &user.id, &id, &name).await?;
+    if let (true, Some(name)) = (shared(meta), name) {
+        sync_tag_delete(&state.db, &user.id, &id, meta, &name).await?;
     }
     crate::matching::forget(&id);
     crate::documents::reindex_space(&state.db, Some(&id)).await?;

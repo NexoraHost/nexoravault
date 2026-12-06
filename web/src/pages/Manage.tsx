@@ -1,6 +1,7 @@
+import { useDocTypes } from '../features'
 import { useSearchParams } from 'react-router'
 import { FileType, FolderTree, Tags, UserRound } from 'lucide-react'
-import { invalidateMeta, useMeta } from '../app'
+import { invalidateMeta, useApp, useMeta } from '../app'
 import { cx, Loading, PageHeader } from '../ui'
 import { MetaList, useSpacePick } from './Settings'
 
@@ -15,9 +16,11 @@ type Kind = (typeof KINDS)[number]['id']
 /** Verwalten (wie in Paperless): Tags, Absender, Dokumentarten und Speicherpfade an einem Ort */
 export default function Manage() {
   const [space, picker] = useSpacePick()
+  const { spaces } = useApp()
   const [params, setParams] = useSearchParams()
   const kind = (KINDS.some((k) => k.id === params.get('kind')) ? params.get('kind') : 'tags') as Kind
   const { meta, reload } = useMeta(space?.id ?? null)
+  const docTypes = useDocTypes()
   if (!space) return null
   const canEdit = space.role !== 'viewer'
   const go = (k: Kind) => {
@@ -26,14 +29,15 @@ export default function Manage() {
     setParams(next, { replace: true })
   }
   // Speicherpfade wirken nur auf den Ablage-Ordner – sonst gar nicht erst zeigen
-  const kinds = KINDS.filter((k) => k.id !== 'paths' || space.mirror || (meta?.paths.length ?? 0) > 0)
+  const kinds = KINDS.filter((k) => (k.id !== 'paths' || space.mirror || (meta?.paths.length ?? 0) > 0) && (k.id !== 'types' || docTypes))
   const current = kinds.find((k) => k.id === kind) ?? kinds[0]
   const shown = current.id
   return (
     <>
-      <PageHeader title="Verwalten" subtitle="Tags, Absender und Dokumentarten – und wann NexoraVault sie automatisch vergibt." />
+      <PageHeader title="Verwalten" subtitle={docTypes ? 'Tags, Absender und Dokumentarten – und wann NexoraVault sie automatisch vergibt.' : 'Tags und Absender – und wann NexoraVault sie automatisch vergibt.'} />
       <div className="max-w-4xl space-y-4">
-        {picker}
+        {/* Alles gilt ohnehin in allen eigenen Bereichen → keine Bereichsauswahl nötig */}
+        {kinds.every((k) => k.id === 'tags' || k.id === 'correspondents') && spaces.every((s) => s.role === 'owner') ? null : picker}
         <div className="grid grid-cols-2 gap-1 rounded-lg border border-line p-1 sm:flex">
           {kinds.map((k) => (
             <button
@@ -62,6 +66,10 @@ export default function Manage() {
                 ? space.role === 'owner'
                   ? 'Gelten in allen deinen Bereichen – einmal anlegen reicht'
                   : 'Gehören zu diesem geteilten Bereich'
+                : shown === 'correspondents'
+                  ? space.role === 'owner'
+                    ? 'Gelten in allen deinen Bereichen – einmal anlegen reicht'
+                    : 'Gehören zu diesem geteilten Bereich'
                 : shown === 'paths'
                   ? 'Nur für den Ablage-Ordner: abweichender Ordner für bestimmte Dokumente. Ohne Eintrag gilt der Ordner-Aufbau des Bereichs.'
                   : undefined
@@ -70,11 +78,11 @@ export default function Manage() {
             kind={shown}
             items={meta[shown]}
             onChange={() => {
-              if (shown === 'tags') invalidateMeta()
+              if (shown === 'tags' || shown === 'correspondents') invalidateMeta()
               reload()
             }}
             canEdit={canEdit}
-            everywhere={shown === 'tags' && space.role === 'owner'}
+            everywhere={(shown === 'tags' || shown === 'correspondents') && space.role === 'owner'}
           />
         )}
       </div>

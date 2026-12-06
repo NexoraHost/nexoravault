@@ -252,6 +252,22 @@ async fn send_digests(state: &AppState) -> anyhow::Result<()> {
         if waiting > 0 {
             body.push_str(&format!(", {waiting} noch in Bearbeitung oder mit Fehler"));
         }
+        // Papier sparen: wie viele kamen per Post, und von wem ginge es digital?
+        if crate::features::load(state).await.paper {
+            if let Ok((paper, digital, names)) = crate::paper::week_counts(state, &user).await {
+                if paper > 0 {
+                    body.push_str(&format!("\n\nPAPIER\n{paper} Brief{} kam{} per Post", if paper == 1 { "" } else { "e" }, if paper == 1 { "" } else { "en" }));
+                    if digital > 0 {
+                        body.push_str(&format!(
+                            ", {digital} davon von Absendern, die meist auch Online-Post anbieten: {}.\nIm Kundenportal auf „Online-Rechnung“ bzw. „elektronisches Postfach“ umstellen spart Papier.",
+                            names.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    } else {
+                        body.push('.');
+                    }
+                }
+            }
+        }
         body.push_str(&format!("\n{}\n\nDen Wochenüberblick kann der Administrator unter Einstellungen → Funktionen abschalten, Mails insgesamt unter „Mein Konto“.\n\n– NexoraVault", state.cfg.public_url));
         match send(state, &email, "Dein Wochenüberblick", body).await {
             Ok(()) => {

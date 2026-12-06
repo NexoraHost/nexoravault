@@ -1,3 +1,4 @@
+import { useDocTypes } from "../features";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import {
@@ -542,6 +543,7 @@ const FILTER_KEYS = [
 
 export default function Documents() {
   const { space, spaces, revision, bump, reloadSpaces } = useApp();
+  const docTypes = useDocTypes();
   const [params, setParams] = useSearchParams();
   const nav = useNavigate();
   const [query, setQuery] = useState(params.get("q") ?? "");
@@ -550,7 +552,10 @@ export default function Documents() {
   const [view, setView] = useState<"grid" | "list">(() =>
     stored("nv-view2", "list"),
   );
-  const [cols, setCols] = useState<ColKey[]>(storedCols);
+  const [allCols, setCols] = useState<ColKey[]>(storedCols);
+  // Dokumentarten ausgeschaltet → Spalte „Art“ gar nicht zeigen
+  const cols = docTypes ? allCols : allCols.filter((c) => c !== "doc_type");
+  const columns = COLUMNS.filter((c) => docTypes || c.key !== "doc_type");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState<null | "new" | SavedView>(null);
   const toast = useToast();
@@ -717,9 +722,9 @@ export default function Documents() {
     store("nv-view2", v);
   };
   const toggleCol = (c: ColKey) => {
-    const next = cols.includes(c)
-      ? cols.filter((x) => x !== c)
-      : COLUMNS.map((x) => x.key).filter((k) => k === c || cols.includes(k));
+    const next = allCols.includes(c)
+      ? allCols.filter((x) => x !== c)
+      : COLUMNS.map((x) => x.key).filter((k) => k === c || allCols.includes(k));
     setCols(next);
     store("nv-cols", next);
   };
@@ -892,15 +897,17 @@ export default function Documents() {
             none={filters.correspondent === "none"}
             onChange={setMulti("correspondent", options.correspondents)}
           />
-          <MultiFilter
-            icon={<Shapes className="size-4" />}
-            label="Art"
-            noneLabel="Ohne Art"
-            options={options.types}
-            selected={idsToNames(filters.doc_type)}
-            none={filters.doc_type === "none"}
-            onChange={setMulti("doc_type", options.types)}
-          />
+          {docTypes && (
+            <MultiFilter
+              icon={<Shapes className="size-4" />}
+              label="Art"
+              noneLabel="Ohne Art"
+              options={options.types}
+              selected={idsToNames(filters.doc_type)}
+              none={filters.doc_type === "none"}
+              onChange={setMulti("doc_type", options.types)}
+            />
+          )}
           {options.paths.length > 0 && (
             <MultiFilter
               icon={<FolderTree className="size-4" />}
@@ -943,7 +950,7 @@ export default function Documents() {
               <option value="date">Dokumentdatum</option>
               <option value="title">Titel A–Z</option>
               <option value="correspondent">Absender</option>
-              <option value="doc_type">Art</option>
+              {docTypes && <option value="doc_type">Art</option>}
               <option value="size">Größe</option>
               <option value="chars">Erkannte Zeichen</option>
               <option value="mime">Dateityp</option>
@@ -968,7 +975,7 @@ export default function Documents() {
                     <p className="px-2 pb-1 text-xs font-semibold text-muted">
                       Spalten
                     </p>
-                    {COLUMNS.map((c) => (
+                    {columns.map((c) => (
                       <label
                         key={c.key}
                         className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-surface-2"
@@ -1426,6 +1433,7 @@ function BulkBar({
   onClear: () => void;
 }) {
   const toast = useToast();
+  const docTypes = useDocTypes();
   const [busy, setBusy] = useState(false);
   const spaceIds = new Set(rows.map((r) => r.space_id));
   // Zuordnungen nur, wenn alle ausgewählten Dokumente im selben Bereich liegen
@@ -1493,7 +1501,7 @@ function BulkBar({
         "Absender …",
         "– kein Absender –",
       )}
-      {pick("set_doc_type", meta?.types ?? [], "Art …", "– keine Art –")}
+      {docTypes && pick("set_doc_type", meta?.types ?? [], "Art …", "– keine Art –")}
       {(meta?.paths.length ?? 0) > 0 &&
         pick(
           "set_storage_path",

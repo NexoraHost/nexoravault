@@ -43,9 +43,12 @@ pub struct Features {
     /// Dokumente aus E-Mail-Postfächern abholen (IMAP, mit Regeln)
     #[serde(default = "yes")]
     pub mail_import: bool,
-    /// Scanner-Ordner: Dateien aus einem Ordner auf dem Server abholen (Netzwerkordner)
-    #[serde(default)]
-    pub scanner: bool,
+    /// Dokumentarten (Rechnung, Vertrag …) benutzen – aus: überall ausgeblendet, nichts wird vergeben
+    #[serde(default = "yes")]
+    pub doc_types: bool,
+    /// Papier sparen: Bilanz, Absender zum Umstellen, „Papier kann weg“ je Dokument
+    #[serde(default = "yes")]
+    pub paper: bool,
     /// „Zu erledigen“: Verträge, Kündigungen und Aufgaben in Dokumenten erkennen und vorschlagen
     #[serde(default = "yes")]
     pub suggest: bool,

@@ -113,6 +113,7 @@ export default function DocumentView() {
   const { meta, reload: reloadMeta } = useMeta(data?.document.space_id);
   const { fields, reload: reloadFields } = useFields(data?.document.space_id);
   const feats = useFeatures();
+  const docTypes = feats?.features.doc_types !== false;
 
   const load = async () => {
     try {
@@ -606,6 +607,26 @@ export default function DocumentView() {
             {tab === "details" && (
               <div className="space-y-4 px-5 py-4">
                 {doc.status !== "done" && <StatusBadge status={doc.status} />}
+                {data.paper && (
+                  <div
+                    className={cx(
+                      "rounded-lg border px-3 py-2 text-sm",
+                      data.paper.keep ? "border-amber-500/40 bg-amber-500/10" : "border-emerald-500/40 bg-emerald-500/10",
+                    )}
+                  >
+                    {data.paper.keep ? (
+                      <>
+                        <span className="font-medium">Original aufheben</span>
+                        <span className="text-muted"> – {data.paper.keep}. Der Scan ersetzt das Papier hier nicht.</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-medium">Papier kann weg</span>
+                        <span className="text-muted"> – der Scan reicht für private Unterlagen. Mit persönlichen Daten: schreddern statt Altpapier.</span>
+                      </>
+                    )}
+                  </div>
+                )}
                 <Field label="Titel">
                   <Input
                     value={form.title}
@@ -613,7 +634,7 @@ export default function DocumentView() {
                     disabled={!canEdit}
                   />
                 </Field>
-                <div className="grid grid-cols-2 gap-3">
+                <div className={docTypes ? "grid grid-cols-2 gap-3" : ""}>
                   <Field label="Datum">
                     <Input
                       type="date"
@@ -622,18 +643,20 @@ export default function DocumentView() {
                       disabled={!canEdit}
                     />
                   </Field>
-                  <Field label="Art">
-                    <MetaSelect
-                      spaceId={doc.space_id}
-                      kind="types"
-                      items={meta?.types ?? []}
-                      value={form.doc_type_id}
-                      onChange={(v) => set("doc_type_id", v)}
-                      onCreated={reloadMeta}
-                      placeholder="–"
-                      disabled={!canEdit}
-                    />
-                  </Field>
+                  {docTypes && (
+                    <Field label="Art">
+                      <MetaSelect
+                        spaceId={doc.space_id}
+                        kind="types"
+                        items={meta?.types ?? []}
+                        value={form.doc_type_id}
+                        onChange={(v) => set("doc_type_id", v)}
+                        onCreated={reloadMeta}
+                        placeholder="–"
+                        disabled={!canEdit}
+                      />
+                    </Field>
+                  )}
                 </div>
                 <Field label="Absender">
                   <MetaSelect

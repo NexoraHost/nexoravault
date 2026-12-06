@@ -639,7 +639,11 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
     let mirror_path: Option<String> = sqlx::query_scalar("SELECT path FROM mirror_files WHERE document_id = ?").bind(&id).fetch_optional(&state.db).await?;
     let owner: Option<String> = sqlx::query_scalar("SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM documents d JOIN users u ON u.id = d.created_by WHERE d.id = ?").bind(&id).fetch_optional(&state.db).await?;
     let sha256: String = sqlx::query_scalar("SELECT sha256 FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
+    // Kam per Post? Dann sagen, ob das Papier weg kann
+    let scanned = doc.source != "mail" && (doc.has_archive || doc.mime.starts_with("image/"));
+    let paper = (f.paper && scanned && doc.status == "done").then(|| json!({"keep": crate::paper::keep_original(&doc.title, &doc.content)}));
     Ok(Json(json!({
+        "paper": paper,
         "custom_fields": crate::docextra::values_of(&state.db, &id).await?,
         "owner": owner,
         "sha256": sha256,

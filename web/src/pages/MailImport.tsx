@@ -1,3 +1,4 @@
+import { useDocTypes } from '../features'
 import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Eye, Inbox, Mail, Pencil, Play, Plus, Plug, Trash2, XCircle } from 'lucide-react'
 import { api, type MailAccount, type MailImport, type MailPreview, type MailRule } from '../api'
@@ -355,6 +356,7 @@ function AccountEditor({ account, onClose, onSaved }: { account: MailAccount | n
 function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: MailAccount; rule: MailRule | null; folders: string[]; onClose: () => void; onSaved: () => void }) {
   const { spaces } = useApp()
   const toast = useToast()
+  const docTypes = useDocTypes()
   const editable = spaces.filter((s) => s.role !== 'viewer')
   const [form, setForm] = useState({
     name: rule?.name ?? '',
@@ -574,16 +576,18 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
                 ))}
               </Select>
             </Field>
-            <Field label="Art">
-              <Select value={form.doc_type_id ?? ''} onChange={(e) => set('doc_type_id', e.target.value || null)}>
-                <option value="">Automatisch erkennen</option>
-                {meta?.types.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
+            {docTypes && (
+              <Field label="Art">
+                <Select value={form.doc_type_id ?? ''} onChange={(e) => set('doc_type_id', e.target.value || null)}>
+                  <option value="">Automatisch erkennen</option>
+                  {meta?.types.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
             {(meta?.paths.length ?? 0) > 0 && (
               <Field label="Speicherpfad">
                 <Select value={form.storage_path_id ?? ''} onChange={(e) => set('storage_path_id', e.target.value || null)}>

@@ -1,3 +1,4 @@
+import { useDocTypes } from "../features";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import {
@@ -46,6 +47,7 @@ import {
 } from "../ui";
 import { DocThumb, Popover } from "./Documents";
 import Todo from "../components/Todo";
+import PaperCard from "../components/PaperCard";
 
 // ---------------------------------------------------------------- Anpassen
 // Welche Bereiche die Übersicht zeigt, merkt sich der Browser (pro Gerät).
@@ -53,6 +55,7 @@ const SECTIONS = [
   { key: "kpis", label: "Kennzahlen" },
   { key: "todo", label: "Zu erledigen (aus Dokumenten)" },
   { key: "stats", label: "Statistik" },
+  { key: "paper", label: "Weniger Papier" },
     { key: "notices", label: "Hinweise" },
   { key: "views", label: "Gespeicherte Ansichten" },
   { key: "next", label: "Als Nächstes (Fristen)" },
@@ -214,6 +217,7 @@ export default function Overview() {
           spaceName={spaceName ?? null}
         />
       )}
+      {show("paper") && <PaperCard space={space} revision={revision} />}
       {show("notices") && <Notices />}
       {show("views") && <ViewCards />}
 
@@ -632,6 +636,7 @@ function StatsCard({
   spaceName: string | null;
 }) {
   const [s, setS] = useState<Stats | null>(null);
+  const docTypes = useDocTypes();
   useEffect(() => {
     api<Stats>("/stats" + (space ? `?space=${space}` : ""))
       .then(setS)
@@ -691,12 +696,14 @@ function StatsCard({
           total={s.total}
           empty="Noch keine Absender zugeordnet"
         />
-        <Bars
-          title="Dokumentarten"
-          rows={s.types.map((x) => ({ label: x.name, count: x.count }))}
-          total={s.total}
-          empty="Noch keine Arten zugeordnet"
-        />
+        {docTypes && (
+          <Bars
+            title="Dokumentarten"
+            rows={s.types.map((x) => ({ label: x.name, count: x.count }))}
+            total={s.total}
+            empty="Noch keine Arten zugeordnet"
+          />
+        )}
       </div>
       <div className="grid gap-6 border-t border-line px-5 py-4 md:grid-cols-3">
         <div className="md:col-span-2">
@@ -736,14 +743,16 @@ function StatsCard({
             pct={pct(s.with_sender)}
             missing={{ to: "/documents?correspondent=none", label: "ohne Absender" }}
           />
-          <Progress
-            label="mit Dokumentart"
-            value={s.with_type}
-            total={s.total}
-            pct={pct(s.with_type)}
-            missing={{ to: "/documents?doc_type=none", label: "ohne Art" }}
-          />
-          {s.total > 0 && (s.with_sender < s.total || s.with_type < s.total) && (
+          {docTypes && (
+            <Progress
+              label="mit Dokumentart"
+              value={s.with_type}
+              total={s.total}
+              pct={pct(s.with_type)}
+              missing={{ to: "/documents?doc_type=none", label: "ohne Art" }}
+            />
+          )}
+          {s.total > 0 && (s.with_sender < s.total || (docTypes && s.with_type < s.total)) && (
             <p className="text-xs text-muted">
               Fehlt etwas, dort alle markieren und „Erneut lesen“ – oder Absender/Art einmal von Hand setzen, NexoraVault lernt daraus.
             </p>

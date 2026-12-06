@@ -107,6 +107,16 @@ export default function ContractEdit() {
   if (!form) return <Loading />
   const canEdit = isNew || contract?.role !== 'viewer'
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
+  // Versicherung gewählt und Laufzeit noch nicht ausgefüllt → übliche Bedingungen vorschlagen
+  const setCategory = (c: string) =>
+    setForm((f) => {
+      if (!f) return f
+      const next = { ...f, category: c }
+      if (c === 'versicherung' && f.renewal_mode === 'open' && f.initial_term_months === 0) {
+        Object.assign(next, { renewal_mode: 'renew', renewal_months: 12, initial_term_months: 12, notice_value: 3, notice_unit: 'months', billing_interval: f.amount ? f.billing_interval : 'yearly' })
+      }
+      return next
+    })
 
   const payload = (f: Form) => {
     const amount = Math.round(parseFloat((f.amount || '0').replace(/\./g, '').replace(',', '.')) * 100)
@@ -235,7 +245,7 @@ export default function ContractEdit() {
                 <Input value={form.provider} onChange={(e) => set('provider', e.target.value)} placeholder="z. B. Telekom" disabled={!canEdit} />
               </Field>
               <Field label="Kategorie">
-                <Select value={form.category} onChange={(e) => set('category', e.target.value)} disabled={!canEdit}>
+                <Select value={form.category} onChange={(e) => setCategory(e.target.value)} disabled={!canEdit}>
                   {Object.entries(CATEGORIES).map(([k, v]) => (
                     <option key={k} value={k}>
                       {v}
@@ -287,6 +297,11 @@ export default function ContractEdit() {
           <Card>
             <CardHeader title="Laufzeit & Kündigung" subtitle="Steht meist im Vertrag oder in den AGB unter „Laufzeit“." />
             <div className="space-y-4 px-5 py-4">
+              {form.category === 'versicherung' && (
+                <p className="rounded-lg border border-line bg-surface-2/50 px-3 py-2 text-sm text-muted">
+                  Versicherungen verlängern sich meist jedes Jahr zur <b className="font-medium text-fg">Hauptfälligkeit</b> und sind bis 3 Monate vorher kündbar. Als Vertragsbeginn den Beginn laut Versicherungsschein eintragen (oder die letzte Hauptfälligkeit) – dann rechnet NexoraVault jedes Jahr die Frist neu.
+                </p>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <Field label="Vertragsbeginn">
                   <Input type="date" value={form.start_date ?? ''} onChange={(e) => set('start_date', e.target.value)} disabled={!canEdit} />

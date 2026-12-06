@@ -5,7 +5,6 @@ import {
   FileText,
   X,
   Info,
-  ScanLine,
   Share2,
   Tags,
   UserRound,
@@ -46,9 +45,8 @@ import {
 } from "../api";
 import { NewFieldModal, useFields } from "../components/DocTools";
 import MailImportTab from "./MailImport";
-import ScannerTab from "./Scanner";
 import UpdateCard from "../components/UpdateCard";
-import { useFeatures } from "../features";
+import { useDocTypes, useFeatures } from "../features";
 import { invalidateMeta, useApp, useMeta } from "../app";
 import { currentTimeZone, fmtAgo, fmtDate, fmtDateTime } from "../format";
 import {
@@ -71,7 +69,6 @@ import {
 type TabId =
   | "account"
   | "mailimport"
-  | "scanner"
   | "spaces"
   | "assign"
   | "fields"
@@ -90,7 +87,6 @@ const GROUPS: { title: string; admin?: boolean; tabs: { id: TabId; label: string
     tabs: [
       { id: "account", label: "Mein Konto", icon: <UserRound className="size-4" /> },
       { id: "mailimport", label: "E-Mail-Import", icon: <Inbox className="size-4" /> },
-      { id: "scanner", label: "Scanner-Ordner", icon: <ScanLine className="size-4" /> },
     ],
   },
   {
@@ -175,7 +171,6 @@ export default function Settings() {
           <h2 className="mb-4 hidden text-lg font-semibold lg:block">{current.label}</h2>
           {tab === "account" && <Account />}
           {tab === "mailimport" && <MailImportTab />}
-          {tab === "scanner" && <ScannerTab />}
           {tab === "spaces" && <Spaces />}
           {tab === "assign" && <AssignTab />}
           {tab === "fields" && <SpaceFieldsTab />}
@@ -240,6 +235,7 @@ const AUTO_KINDS: { key: "tags" | "correspondents" | "types" | "paths"; field: k
 
 function AssignTab() {
   const [space, picker] = useSpacePick();
+  const docTypes = useDocTypes();
   const { reloadSpaces } = useApp();
   const toast = useToast();
   if (!space) return null;
@@ -265,7 +261,7 @@ function AssignTab() {
       <Card>
         <CardHeader title="Automatisch oder von Hand" subtitle="Was NexoraVault bei neuen Dokumenten in diesem Bereich selbst zuordnen darf. Von Hand ändern geht immer." />
         <ul className="divide-y divide-line">
-          {AUTO_KINDS.filter((k) => k.key !== "paths" || space.mirror).map((k) => {
+          {AUTO_KINDS.filter((k) => (k.key !== "paths" || space.mirror) && (k.key !== "types" || docTypes)).map((k) => {
             const on = space[k.field] as boolean;
             return (
               <li key={k.key} className="flex flex-col gap-2 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
@@ -1266,7 +1262,9 @@ export function MetaList({
     if (
       !confirmAction(
         everywhere
-          ? `Tag „${i.name}“ in allen deinen Bereichen löschen? Die Dokumente bleiben erhalten, nur das Tag fällt weg.`
+          ? kind === "tags"
+            ? `Tag „${i.name}“ in allen deinen Bereichen löschen? Die Dokumente bleiben erhalten, nur das Tag fällt weg.`
+            : `Absender „${i.name}“ in allen deinen Bereichen löschen? Die Dokumente bleiben erhalten, nur der Absender fällt weg.`
           : `„${i.name}“ löschen? Die ${i.documents} Dokumente bleiben erhalten.`,
       )
     )
@@ -2274,6 +2272,16 @@ function Switch({
 
 const SMART: { key: keyof Features; title: string; text: string }[] = [
   {
+    key: "paper",
+    title: "Papier sparen",
+    text: "Zeigt auf der Übersicht, was per Post kam und was digital, schlägt Absender zum Umstellen auf Online-Post vor, sagt je gescanntem Dokument, ob das Papier weg kann, und erwähnt es im Wochenüberblick.",
+  },
+  {
+    key: "doc_types",
+    title: "Dokumentarten",
+    text: "Dokumente zusätzlich nach Art einteilen (Rechnung, Vertrag, Bescheid …). Aus: Die Art verschwindet überall – Liste, Filter, Dokument, Verwalten – und wird nicht mehr vergeben. Tags reichen dann meist völlig.",
+  },
+  {
     key: "auto_detect",
     title: "Absender und Art selbst erkennen",
     text: "Liest Absender (Briefkopf, Firmenname, Internetadresse) und Dokumentart (Rechnung, Mahnung, Vertrag, Bescheid …) aus dem Text und legt sie bei Bedarf neu an. Eigene Regeln haben immer Vorrang.",
@@ -2322,11 +2330,6 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
     key: "update_check",
     title: "Nach Updates suchen",
     text: "Zweimal am Tag bei GitHub nachsehen, ob es eine neue Version gibt (nur Administratoren sehen den Hinweis). Es werden keine Daten übertragen.",
-  },
-  {
-    key: "scanner",
-    title: "Scanner-Ordner",
-    text: "Scanner speichern in einen Netzwerkordner, NexoraVault holt die Dateien ab. Jede Person hat ihren eigenen Unterordner und wählt ihren Bereich (Einstellungen → Scanner-Ordner).",
   },
   {
     key: "mail_import",

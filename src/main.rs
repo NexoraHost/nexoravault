@@ -16,6 +16,7 @@ mod export;
 mod extract;
 mod features;
 mod folders;
+mod paper;
 mod keybackup;
 mod mail;
 mod mailimport;
@@ -28,7 +29,6 @@ mod process;
 mod smart;
 mod spaces;
 mod state;
-mod scanner;
 mod stats;
 mod storage;
 mod suggest;
@@ -168,13 +168,13 @@ async fn run() -> anyhow::Result<()> {
     let _lock = db::lock(&state.cfg.data_dir)?;
     auth::prepare_setup_code(&state).await?;
     storage::upgrade_legacy(&state).await?;
+    contracts::recategorize_once(&state).await;
 
     tokio::spawn(process::run(state.clone()));
     tokio::spawn(mail::reminder_loop(state.clone()));
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(mirror::run(state.clone()));
     tokio::spawn(mailimport::run(state.clone()));
-    tokio::spawn(scanner::run(state.clone()));
     update::ensure_token(&state);
     tokio::spawn(update::run(state.clone()));
 
@@ -285,6 +285,8 @@ fn router(state: AppState) -> Router {
         .route("/spaces/{id}/mirror", put(spaces::set_mirror))
         .route("/spaces/{id}/folders", put(folders::set_layout))
         .route("/folders", get(folders::list))
+        .route("/paper", get(paper::overview))
+        .route("/paper/senders", post(paper::set_hint))
         .route("/spaces/{id}/auto", put(spaces::set_auto))
         .route("/path-preview", post(spaces::path_preview))
         .route("/views", get(views::list).post(views::create))
@@ -292,7 +294,6 @@ fn router(state: AppState) -> Router {
         .route("/update", get(update::get))
         .route("/update/check", post(update::check_now))
         .route("/update/install", post(update::install))
-        .route("/scanner", get(scanner::get).put(scanner::put))
         .route("/mail-import", get(mailimport::overview))
         .route("/mail-import/accounts", post(mailimport::create_account))
         .route("/mail-import/accounts/{id}", put(mailimport::update_account).delete(mailimport::delete_account))

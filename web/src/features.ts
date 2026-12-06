@@ -12,6 +12,11 @@ export function useFeatures(): FeatureInfo | null {
   return f;
 }
 
+/** Dokumentarten benutzen? (an, bis die Einstellung geladen ist und „aus“ sagt) */
+export function useDocTypes(): boolean {
+  return useFeatures()?.features.doc_types !== false;
+}
+
 /** „zwischen 22 und 6 Uhr oder sobald der Server wenig zu tun hat, spätestens nach 24 Std.“ */
 export function ocrPlan(f: Features): string {
   const win =

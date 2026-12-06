@@ -166,6 +166,8 @@ export interface DocDetail {
   similar: { id: string; title: string; doc_date: string | null } | null
   /** Pfad im Ablage-Ordner (wenn eingeschaltet) */
   mirror_path: string | null
+  /** Kam per Post (gescannt): muss das Original aufbewahrt werden? keep = Grund, null = Papier kann weg */
+  paper?: { keep: string | null } | null
   tag_ids: string[]
   role: Role
   contracts: { id: string; title: string }[]
@@ -353,10 +355,11 @@ export interface Features {
   digest: boolean
   letter_pdf: boolean
   mail_import: boolean
-  scanner: boolean
   suggest: boolean
   update_check: boolean
   auto_detect: boolean
+  doc_types: boolean
+  paper: boolean
   power: 'auto' | 'eco' | 'normal'
   /** always | window | idle | window_or_idle */
   ocr_schedule: 'always' | 'window' | 'idle' | 'window_or_idle'
