@@ -52,6 +52,7 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 **Umzug aus Paperless-ngx**
 - Adresse und API-Token eingeben – Dokumente, erkannter Text, Tags (mit Farben), Absender, Dokumentarten, **Zuordnungsregeln**, Posteingang und Notizen werden übernommen
 - Wiederholbar: schon übernommene Dokumente werden übersprungen, Paperless wird nicht verändert
+- Keine Verbindung? Die Verbindung baut der Rechner mit NexoraVault auf, nicht dein Browser. Läuft NexoraVault in Docker auf einem NAS, muss die NAS-Firewall das Docker-Netz (meist 172.16.0.0/12) zu Paperless durchlassen. Test: `docker exec nexoravault bash -c 'exec 3<>/dev/tcp/<paperless-ip>/8000' && echo erreichbar`
 
 **Sicherheit & Datenschutz**
 - **Du entscheidest:** standardmäßig alles verschlüsselt – Dateien (XChaCha20-Poly1305) und die komplette Datenbank mit erkanntem Text, Suchindex, Notizen und Verträgen (SQLCipher, AES-256), Schlüssel getrennt von den Daten. Auf Wunsch unverschlüsselt wie Paperless. Jederzeit umstellbar.

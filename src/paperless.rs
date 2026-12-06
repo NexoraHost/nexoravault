@@ -119,7 +119,7 @@ pub async fn start(State(state): State<AppState>, user: CurrentUser, Json(b): Js
         return Err(ApiError::Conflict("In diesen Bereich läuft schon ein Import".into()));
     }
     let client = Client::new(&b.url, &b.token, user.is_admin).await?;
-    let probe = client.json("/api/documents/?page_size=1").await.map_err(|e| bad(format!("Verbindung zu Paperless fehlgeschlagen: {e}")))?;
+    let probe = client.json("/api/documents/?page_size=1").await.map_err(|e| bad(format!("Verbindung zu Paperless fehlgeschlagen: {}", crate::net::explain(&e))))?;
     let total = probe["count"].as_i64().ok_or_else(|| bad("Das sieht nicht nach Paperless-ngx aus (keine Dokumentenliste)"))?;
     let id = new_id();
     sqlx::query("INSERT INTO import_jobs (id, space_id, kind, source, total, created_by, created_at) VALUES (?, ?, 'paperless', ?, ?, ?, ?)")
