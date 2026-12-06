@@ -132,44 +132,101 @@ pub fn parse_amount(raw: &str) -> Option<i64> {
     (total > 0 && total < 1_000_000_000).then_some(total)
 }
 
-const AMOUNT: &str = r"(?:€|EUR)?\s?(\d{1,3}(?:[.\u{a0} ]\d{3})+(?:[.,]\d{2})|\d+[.,]\d{2})(?:\s?(?:€|EUR|Euro))?";
+const AMOUNT: &str = r"(?:€|EUR)?\s?\b(\d{1,3}(?:[.\u{a0} ]\d{3})+(?:[.,]\d{2})|\d+[.,]\d{2})(?:\s?(?:€|EUR|Euro))?";
+
+/// Sieht die Zahl wie ein Datum aus? „09.12.2026“ enthält „09.12“, „01.12. Lastschrift“ auch –
+/// das sind keine Beträge.
+fn date_like(text: &str, start: usize, end: usize) -> bool {
+    let m = &text[start..end];
+    let after = &text[end..];
+    let before = &text[..start];
+    if before.ends_with(|c: char| c.is_ascii_digit() || c == '.') || after.starts_with(|c: char| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((d, rest)) = m.split_once('.') {
+        if rest.len() == 2 && !m.contains(',') {
+            let (d, mo): (u32, u32) = (d.trim().parse().unwrap_or(99), rest.parse().unwrap_or(99));
+            if (1..=31).contains(&d) && (1..=12).contains(&mo) && after.starts_with('.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Erster Betrag in einem Textstück, der kein Datum ist
+fn amount_in(text: &str, from: usize, to: usize) -> Option<i64> {
+    static AMT: OnceLock<Regex> = OnceLock::new();
+    let amt = re(&AMT, AMOUNT);
+    amt.captures_iter(&text[from..to]).find_map(|c| {
+        let g = c.get(1)?;
+        if date_like(text, from + g.start(), from + g.end()) {
+            return None;
+        }
+        parse_amount(g.as_str())
+    })
+}
 
 fn find_amount(text: &str) -> Option<(i64, String)> {
     static KEY: OnceLock<Regex> = OnceLock::new();
-    static AMT: OnceLock<Regex> = OnceLock::new();
     static CUR: OnceLock<Regex> = OnceLock::new();
     // Je weiter vorne, desto eindeutiger
-    const LABELS: [(&str, &str); 16] = [
+    const LABELS: &[(&str, &str)] = &[
         ("zu zahlen", "Zu zahlen"),
         ("nachzahlung", "Nachzahlung"),
+        ("gesamtforderung", "Gesamtforderung"),
         ("offener betrag", "Offener Betrag"),
+        ("offene forderung", "Offene Forderung"),
         ("zahlbetrag", "Zahlbetrag"),
+        ("auszahlungsbetrag", "Auszahlungsbetrag"),
         ("rechnungsbetrag", "Rechnungsbetrag"),
         ("gesamtbetrag", "Gesamtbetrag"),
         ("endbetrag", "Endbetrag"),
         ("rechnungssumme", "Rechnungssumme"),
         ("gesamtsumme", "Gesamtsumme"),
         ("bruttobetrag", "Bruttobetrag"),
+        ("betrag von", "Betrag"),
+        ("verbleibende", "Verbleibender Betrag"),
+        ("festgesetzt auf", "Festgesetzt"),
+        ("jahresbeitrag", "Jahresbeitrag"),
         ("abschlag", "Abschlag"),
         ("monatsbeitrag", "Monatsbeitrag"),
+        ("grundpreis", "Grundpreis"),
+        ("grundgebühr", "Grundgebühr"),
         ("beitrag", "Beitrag"),
+        ("neuer saldo", "Saldo"),
         ("total", "Gesamt"),
         ("gesamt", "Gesamt"),
         ("summe", "Summe"),
     ];
-    let key = re(&KEY, r"(?i)zu zahlen(?:der betrag)?|nachzahlung(?:sbetrag)?|offener betrag|zahlbetrag|rechnungsbetrag|gesamtbetrag|endbetrag|rechnungssumme|gesamtsumme|bruttobetrag|summe brutto|abschlag(?:sbetrag)?|monatsbeitrag|beitrag|total|gesamt|summe");
-    let amt = re(&AMT, AMOUNT);
+    let key = re(
+        &KEY,
+        r"(?i)zu zahlen(?:der betrag)?|nachzahlung(?:sbetrag)?|gesamtforderung|offener betrag|offene forderung|zahlbetrag|auszahlungsbetrag|rechnungsbetrag|gesamtbetrag|endbetrag|rechnungssumme|gesamtsumme|bruttobetrag|summe brutto|betrag von|verbleibende(?:r)? betr[äa]g(?:e)?|festgesetzt auf(?: jährlich| monatlich)?|jahresbeitrag|abschlag(?:sbetrag)?|monatsbeitrag|(?:monatlicher )?grundpreis|grundgebühr|beitrag|neuer saldo|total|gesamt|summe",
+    );
     let mut best: Option<(usize, usize, i64, &str)> = None; // (Rang, Position, Betrag, Name)
     for m in key.find_iter(text) {
         let found = m.as_str().to_lowercase();
+        let found = found.trim_start_matches("monatlicher ");
         let Some(rank) = LABELS.iter().position(|(k, _)| found.starts_with(k)) else { continue };
-        // Betrag direkt dahinter (gleiche oder nächste Zeile)
-        let rest = &text[m.end()..];
-        let end = rest.char_indices().nth(80).map_or(rest.len(), |(i, _)| i);
-        let window = &rest[..end];
-        let window = window.split("\n\n").next().unwrap_or(window);
-        let Some(a) = amt.captures(window) else { continue };
-        let Some(cents) = parse_amount(&a[1]) else { continue };
+        // Betrag in derselben Zeile – oder in der nächsten, wenn die Beschriftung am Zeilenende steht
+        let line_end = text[m.end()..].find('\n').map_or(text.len(), |i| m.end() + i);
+        let mut cents = amount_in(text, m.end(), line_end);
+        // („Die Nachzahlung ist fällig am 15.12.“ + nächste Zeile „Abschlag 84,00 €“ zählt nicht)
+        let rest = text[m.end()..line_end].trim_matches(|c: char| c == ':' || c.is_whitespace() || c == '(' || c == ')');
+        if cents.is_none() && rest.chars().count() <= 25 && !rest.chars().any(|c| c.is_ascii_digit()) && line_end < text.len() {
+            // (Leerzeilen dazwischen überspringen – die setzt die Texterkennung gern)
+            let mut start = line_end + 1;
+            while text[start..].starts_with(['\n', ' ', '\t']) {
+                start += 1;
+            }
+            let line_end = start - 1;
+            let next_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            let next = text[start..next_end].trim_start();
+            if next.starts_with(|c: char| c.is_ascii_digit() || c == '€' || c == '-') || next.starts_with("EUR") {
+                cents = amount_in(text, line_end + 1, next_end);
+            }
+        }
+        let Some(cents) = cents else { continue };
         // Gleicher Rang: das spätere Vorkommen gewinnt (Summen stehen unten)
         if best.is_none_or(|(r, ..)| rank <= r) {
             best = Some((rank, m.start(), cents, LABELS[rank].1));
@@ -178,9 +235,15 @@ fn find_amount(text: &str) -> Option<(i64, String)> {
     if let Some((_, _, cents, label)) = best {
         return Some((cents, label.to_string()));
     }
-    // Sonst: größter Betrag mit Währungszeichen
-    let cur = re(&CUR, r"(?:€|EUR)\s?(\d{1,3}(?:[.\u{a0} ]\d{3})*[.,]\d{2})|(\d{1,3}(?:[.\u{a0} ]\d{3})*[.,]\d{2})\s?(?:€|EUR|Euro)\b");
-    cur.captures_iter(text).filter_map(|c| parse_amount(c.get(1).or(c.get(2))?.as_str())).max().map(|c| (c, String::new()))
+    // Sonst: größter Betrag mit Währungszeichen (keine Daten)
+    let cur = re(&CUR, r"(?:€|EUR)\s?\b(\d{1,3}(?:[.\u{a0} ]\d{3})*[.,]\d{2})|\b(\d{1,3}(?:[.\u{a0} ]\d{3})*[.,]\d{2})\s?(?:€|EUR|Euro)\b");
+    cur.captures_iter(text)
+        .filter_map(|c| {
+            let g = c.get(1).or(c.get(2))?;
+            (!date_like(text, g.start(), g.end())).then(|| parse_amount(g.as_str())).flatten()
+        })
+        .max()
+        .map(|c| (c, String::new()))
 }
 
 fn iban_valid(iban: &str) -> bool {
@@ -204,11 +267,22 @@ fn iban_valid(iban: &str) -> bool {
 
 fn find_iban(text: &str) -> String {
     static IBAN: OnceLock<Regex> = OnceLock::new();
-    let r = re(&IBAN, r"\b([A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?)\b");
+    let r = re(&IBAN, r"\b([A-Z]{2}[\dO]{2,3}(?:[ .:\n-]{0,2}[A-Z0-9]{4}){2,7}(?:[ .:\n-]{0,2}[A-Z0-9]{1,4})?)\b");
     for c in r.captures_iter(text) {
-        let compact: String = c[1].chars().filter(|c| !c.is_whitespace()).collect();
+        let compact: String = c[1].chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        // Texterkennung liest bei deutschen IBANs gern O statt 0 und I/l statt 1
+        let fixed: String = if compact.starts_with("DE") {
+            compact.chars().enumerate().map(|(i, ch)| if i >= 2 { match ch { 'O' | 'o' => '0', 'I' | 'l' => '1', c => c } } else { ch }).collect()
+        } else {
+            compact.clone()
+        };
         // Zu lang gegriffen? Für DE auf 22 Zeichen kürzen und prüfen
-        let candidates = [compact.clone(), compact.chars().take(22).collect()];
+        let mut candidates = vec![compact.clone(), compact.chars().take(22).collect(), fixed.clone(), fixed.chars().take(22).collect()];
+        // Ein Zeichen zu viel gelesen („DEO02 …“)? Jede Stelle einmal weglassen – die Prüfziffer
+        // lässt nur die richtige durch.
+        if fixed.starts_with("DE") && fixed.len() == 23 {
+            candidates.extend((2..23).map(|i| fixed.chars().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c).collect::<String>()));
+        }
         if let Some(ok) = candidates.into_iter().find(|i| iban_valid(i)) {
             return ok.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).to_string()).collect::<Vec<_>>().join(" ");
         }
@@ -233,7 +307,8 @@ fn find_number(text: &str, label: &Regex) -> String {
 pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
     // Nur die ersten ~60 000 Zeichen – reicht für jede Rechnung, schont kleine Geräte
     let end = text.char_indices().nth(60_000).map_or(text.len(), |(i, _)| i);
-    let text = &text[..end];
+    let text = crate::ocrfix::clean(&text[..end]);
+    let text = text.as_ref();
     let mut e = Extracted::default();
     if let Some((cents, label)) = find_amount(text) {
         e.amount_cents = Some(cents);
@@ -331,7 +406,11 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
     static POLICY: OnceLock<Regex> = OnceLock::new();
     let policy = re(&POLICY, r"(?i)versicherungsschein|\bpolice\b|beitragsrechnung|hauptf[äa]lligkeit|versicherungsjahr|beitragsanpassung");
     let insurance = policy.is_match(&head) && crate::contracts::insurance_score(&head) >= 2;
-    e.kind = if e.notice_value.is_some() || e.term_months.is_some() || e.renewal_months.is_some() || !e.main_due.is_empty() || insurance {
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    let title = re(&TITLE, r"(?i)^\w*(?:vertrag|vereinbarung)(?:\s+über\b.*)?$");
+    let contract_doc = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(6).any(|l| title.is_match(l))
+        && (head.contains("zwischen") || head.contains('§'));
+    e.kind = if contract_doc || e.notice_value.is_some() || e.term_months.is_some() || e.renewal_months.is_some() || !e.main_due.is_empty() || insurance {
         "contract".into()
     } else if e.amount_cents.is_some() && (head.contains("rechnung") || head.contains("invoice") || e.invoice_number.len() > 0) {
         "invoice".into()
@@ -380,14 +459,19 @@ fn is_paid(text: &str) -> bool {
         bereits\s+(?:bezahlt|beglichen|abgebucht|eingezogen|erhalten)
         | (?:betrag|rechnungsbetrag|summe)\s+(?:wurde|wird)\s+(?:bereits\s+)?(?:von\s+ihrem\s+konto\s+|per\s+lastschrift\s+|[^.\n]{0,40}?)(?:abgebucht|eingezogen|beglichen|belastet)
         | wird\s+(?:in\s+den\s+nächsten\s+tagen\s+)?(?:von\s+ihrem\s+konto\s+)?(?:per\s+(?:sepa-)?lastschrift\s+)?(?:abgebucht|eingezogen)
+        | (?:betrag|rechnungsbetrag|beitrag|summe|saldo)\s+(?:wird|wurde)\s+[^\n]{0,90}?(?:abgebucht|eingezogen|belastet)
+        | (?:buchen|ziehen)\s+wir\s+[^\n]{0,90}?\b(?:ab|ein)\b
+        | wir\s+(?:buchen|ziehen)\s+[^\n]{0,90}?\b(?:ab|ein)\b
+        | wird\s+(?:am|zum)\s+[^\n]{0,60}?(?:abgebucht|eingezogen)
         | (?:bezahlt|beglichen)\s+(?:am|per|mit|via|über)\b
         | zahlung\s+(?:dankend\s+)?(?:erhalten|eingegangen)
         | zahlungsart\s*:?\s*(?:paypal|kreditkarte|sepa-lastschrift|lastschrift|bar|ec-karte|girocard|sofortüberweisung|klarna)
         | sepa-lastschrift(?:mandat|verfahren)?|lastschrifteinzug|lastschriftverfahren
         | bitte\s+nicht\s+überweisen|kein\s+handlungsbedarf|nicht\s+zu\s+überweisen
-        | rechnung\s+ist\s+(?:bereits\s+)?bezahlt",
+        | rechnung\s+ist\s+(?:bereits\s+)?bezahlt
+        | (?:betrag\s+)?bar\s+(?:erhalten|bezahlt|kassiert|vereinnahmt)|betrag\s+(?:dankend\s+)?erhalten|barzahlung\b",
     )
-    .is_match(text)
+    .is_match(&text.replace('\n', " "))
 }
 
 pub struct Action {

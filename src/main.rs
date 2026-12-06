@@ -16,6 +16,7 @@ mod export;
 mod extract;
 mod features;
 mod folders;
+mod ocrfix;
 mod paper;
 mod keybackup;
 mod mail;
@@ -36,6 +37,8 @@ mod users;
 mod update;
 mod views;
 mod web;
+#[cfg(test)]
+mod eval;
 
 use anyhow::Context;
 use axum::{

@@ -70,9 +70,10 @@ pub async fn stats(State(state): State<AppState>, user: CurrentUser, Query(q): Q
     .fetch_all(&state.db)
     .await?;
 
-    // Neu hinzugekommen je Monat, die letzten 12 Monate (fehlende Monate mit 0)
+    // Neu hinzugekommen je Monat, die letzten 12 Monate (fehlende Monate mit 0) – dazu dieselben
+    // Monate ein Jahr davor zum Vergleich
     let months_raw: Vec<(String, i64)> = sqlx::query_as(&format!(
-        "SELECT substr(d.added_at, 1, 7) AS m, COUNT(*) FROM documents d WHERE {scope} AND d.added_at >= date('now', 'start of month', '-11 months') GROUP BY m"
+        "SELECT substr(d.added_at, 1, 7) AS m, COUNT(*) FROM documents d WHERE {scope} AND d.added_at >= date('now', 'start of month', '-23 months') GROUP BY m"
     ))
     .bind(&user.id)
     .bind(&space)
@@ -84,10 +85,28 @@ pub async fn stats(State(state): State<AppState>, user: CurrentUser, Query(q): Q
         .filter_map(|back| {
             let d = today.checked_sub_months(chrono::Months::new(back))?;
             let key = d.format("%Y-%m").to_string();
+            let prev = d.checked_sub_months(chrono::Months::new(12))?.format("%Y-%m").to_string();
             let n = months_raw.iter().find(|(m, _)| *m == key).map_or(0, |(_, n)| *n);
-            Some(json!({"month": key, "count": n}))
+            let p = months_raw.iter().find(|(m, _)| *m == prev).map_or(0, |(_, n)| *n);
+            Some(json!({"month": key, "count": n, "prev": p}))
         })
         .collect();
+
+    // Je Jahr; dazu dieses Jahr bis heute gegen denselben Zeitraum im Vorjahr
+    let years: Vec<(String, i64)> = sqlx::query_as(&format!("SELECT substr(d.added_at, 1, 4) AS y, COUNT(*) FROM documents d WHERE {scope} GROUP BY y ORDER BY y"))
+        .bind(&user.id)
+        .bind(&space)
+        .fetch_all(&state.db)
+        .await?;
+    let (ytd, ytd_prev): (i64, i64) = sqlx::query_as(&format!(
+        "SELECT COALESCE(SUM(d.added_at >= date('now', 'start of year')), 0),
+                COALESCE(SUM(d.added_at >= date('now', 'start of year', '-1 year') AND d.added_at < date('now', '-1 year', '+1 day')), 0)
+         FROM documents d WHERE {scope}"
+    ))
+    .bind(&user.id)
+    .bind(&space)
+    .fetch_one(&state.db)
+    .await?;
 
     Ok(Json(json!({
         "total": total,
@@ -103,5 +122,7 @@ pub async fn stats(State(state): State<AppState>, user: CurrentUser, Query(q): Q
         "senders": senders.into_iter().map(|(name, count)| json!({"name": name, "count": count})).collect::<Vec<_>>(),
         "types": types.into_iter().map(|(name, count)| json!({"name": name, "count": count})).collect::<Vec<_>>(),
         "months": months,
+        "years": years.into_iter().map(|(year, count)| json!({"year": year, "count": count})).collect::<Vec<_>>(),
+        "ytd": {"count": ytd, "prev": ytd_prev},
     })))
 }

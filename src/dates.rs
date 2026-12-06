@@ -130,7 +130,8 @@ fn in_range(text: &str, s: &Span, all: &[Span]) -> bool {
 /// das Datum im Dateinamen („2026 10 15 Scan“, „Scan_20261015“).
 pub fn issue_date(text: &str, file_name: &str) -> Option<String> {
     let end = text.char_indices().nth(30_000).map_or(text.len(), |(i, _)| i);
-    let text = &text[..end];
+    let text = crate::ocrfix::clean(&text[..end]);
+    let text = text.as_ref();
     best_issue(text).map(|(d, _)| fmt(d)).or_else(|| from_name(file_name))
 }
 
@@ -143,7 +144,7 @@ fn best_issue(text: &str) -> Option<(NaiveDate, i32)> {
     // Beschriftung direkt vor dem Datum (am Ende des Textes davor)
     let strong = re(
         &STRONG,
-        r"(?:rechnungsdatum|belegdatum|ausstellungsdatum|ausgestellt am|bescheiddatum|briefdatum|schreiben vom|erstellt am|druckdatum|datum der rechnung|invoice date|^datum|\sdatum|^date|\sdate)\s*[:.]?\s*(?:den\s+)?$",
+        r"(?:rechnungsdatum(?:\s*/\s*lieferdatum)?|neuer\s+kontostand(?:\s+(?:vom|am))?|belegdatum|ausstellungsdatum|ausgestellt am|bescheiddatum|briefdatum|schreiben vom|erstellt am|druckdatum|datum der rechnung|invoice date|^datum|\sdatum|^date|\sdate)\s*[:.]?\s*(?:den\s+)?$",
     );
     let vom = re(&VOM, r"(?:rechnung|gutschrift|mahnung|bescheid|schreiben|brief|angebot|auftrag|bestellung|abrechnung)\s+(?:nr\.?\s*\S+\s+)?vom\s*$");
     // „Musterstadt, 15.10.2026“ / „Berlin, den 3. März 2025“
@@ -151,7 +152,7 @@ fn best_issue(text: &str) -> Option<(NaiveDate, i32)> {
     // Beschriftungen, die gerade NICHT das Ausstellungsdatum meinen
     let neg = re(
         &NEG,
-        r"(?:f[äa]llig|zahlbar|zahlungsziel|sp[äa]testens|bis\s*(?:zum)?|abbuchung|abgebucht|einzug|lastschrift|leistungszeitraum|abrechnungszeitraum|zeitraum|lieferdatum|leistungsdatum|geliefert|geburtsdatum|geboren|geb\.|kunde seit|kundin seit|mitglied seit|seit|g[üu]ltig|vertragsbeginn|versicherungsbeginn|beginn|ende|ablauf|laufzeit|ab dem|ab|zum|k[üu]ndigung|termin|frist|vom)(?:\s+(?:am|zum|bis|ab|seit|vom|per))?\s*[:.]?\s*(?:den\s+)?(?:\d{1,2}\.\s*)?$",
+        r"(?:f[äa]llig|zahlbar|zahlungsziel|sp[äa]testens|bis\s*(?:zum)?|abbuchung|abgebucht|einzug|lastschrift|alter\s+kontostand(?:\s+(?:vom|am))?|leistungszeitraum|abrechnungszeitraum|zeitraum|lieferdatum|leistungsdatum|geliefert|geburtsdatum|geboren|geb\.|kunde seit|kundin seit|mitglied seit|seit|g[üu]ltig|vertragsbeginn|versicherungsbeginn|beginn|ende|ablauf|laufzeit|ab dem|ab|zum|k[üu]ndigung|termin|frist|vom)(?:\s+(?:am|zum|bis|ab|seit|vom|per))?\s*[:.]?\s*(?:den\s+)?(?:\d{1,2}\.\s*)?$",
     );
     let weak_neg = re(&WEAK_NEG, r"(?:bestellung|auftrag|lieferung|zahlung|überweisung|eingang)");
     let all = spans(text);
@@ -245,7 +246,7 @@ pub fn due(text: &str, issue: Option<&str>) -> Option<Due> {
     const LABELS: &[(&str, &str, i32)] = &[
         (r"f[äa]lligkeitsdatum|f[äa]llig\s+(?:am|zum|bis)|zahlbar\s+(?:bis|zum|am)|zahlungsziel|zahlungsfrist|bitte\s+(?:überweisen|zahlen)\s+sie[^.\n]{0,60}bis\s*(?:zum)?|zu\s+zahlen\s+bis|f[äa]llig", "payment", 60),
         (r"(?:einspruch|widerspruch|klage)[^.\n]{0,80}?bis\s*(?:zum)?|einspruchsfrist|widerspruchsfrist", "objection", 60),
-        (r"abbuchung\s+(?:am|erfolgt\s+am|zum)|wird\s+(?:am|zum)|einzug\s+(?:am|zum)|lastschrifteinzug\s+(?:am|zum)|abgebucht\s+(?:am|zum)|belasten\s+(?:wir\s+)?(?:ihr\s+konto\s+)?(?:am|zum)", "debit", 50),
+        (r"(?:buchen|ziehen)\s+wir\b[^.\n]{0,40}?(?:am|zum)|wir\s+(?:buchen|ziehen)\b[^.\n]{0,40}?(?:am|zum)|abbuchung\s+(?:am|erfolgt\s+am|zum)|wird\s+(?:am|zum)|einzug\s+(?:am|zum)|lastschrifteinzug\s+(?:am|zum)|abgebucht\s+(?:am|zum)|belasten\s+(?:wir\s+)?(?:ihr\s+konto\s+)?(?:am|zum)", "debit", 50),
         (r"(?:einreichen|zurücksenden|zurückschicken|vorlegen|nachreichen|antworten|rückmeldung|melden\s+sie\s+sich|mitteilen|bestätigen|unterlagen)[^.\n]{0,40}?bis\s*(?:zum|spätestens)?|bis\s+(?:spätestens\s+)?zum|sp[äa]testens\s+(?:am|bis(?:\s+zum)?)|bis\s+sp[äa]testens|frist(?:ende)?(?:\s+bis)?|bis\s+zum", "reply", 40),
     ];
     static RES: OnceLock<Vec<(Regex, &'static str, i32)>> = OnceLock::new();

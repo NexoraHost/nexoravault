@@ -293,7 +293,11 @@ export interface Stats {
   kinds: { kind: string; count: number; size: number }[]
   senders: { name: string; count: number }[]
   types: { name: string; count: number }[]
-  months: { month: string; count: number }[]
+  /** prev = derselbe Monat ein Jahr davor */
+  months: { month: string; count: number; prev: number }[]
+  years: { year: string; count: number }[]
+  /** dieses Jahr bis heute und derselbe Zeitraum im Vorjahr */
+  ytd: { count: number; prev: number }
 }
 
 export interface Extracted {

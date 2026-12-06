@@ -24,6 +24,12 @@ const MAIL_PROVIDERS: &[&str] = &[
     "mailbox", "protonmail", "proton", "ionos", "google", "microsoft", "apple", "paypal", "bit", "linkedin", "facebook", "instagram", "youtube", "twitter", "x",
 ];
 
+/// Zeile mit Kontodaten (nicht bloß ein Bankname): „Bankverbindung: Sparkasse … IBAN …“
+fn is_account_line(line: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r"(?i)\b(iban|bic|swift|blz|bankverbindung|konto(nr|nummer)?|kreditinstitut)\b").is_match(line)
+}
+
 /// Zeilen mit Bankdaten: Banknamen dort sind die Bank des Absenders, nicht der Absender
 fn is_bank_line(line: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -71,14 +77,58 @@ fn company_regex() -> &'static Regex {
         r"(?x)
         \b([A-ZÄÖÜ0-9][\w&.\-+']*(?:[\x20\t]+(?:&[\x20\t]+)?[A-ZÄÖÜ0-9][\w&.\-+']*){0,4}
         [\x20\t-]*
-        (?:GmbH[\x20\t]*&[\x20\t]*Co\.?[\x20\t]*KG|gGmbH|GmbH|mbH|AG|KGaA|KG|SE|OHG|GbR|UG(?:[\x20\t]*\(haftungsbeschränkt\))?|e\.[\x20\t]?V\.|eG|Ltd\.?|Limited|Inc\.?|LLC|S\.A\.|B\.V\.|S\.à[\x20\t]r\.l\.))
+        (?:GmbH[\x20\t]*&[\x20\t]*Co\.?[\x20\t]*(?:KG|OHG)|gGmbH|GmbH|mbH|AG|KGaA|KG|SE|OHG|GbR|UG(?:[\x20\t]*\(haftungsbeschränkt\))?|e\.[\x20\t]?V\.|eG|a\.[\x20\t]?G\.|AöR|PLC|plc|Ltd\.?|Limited|Inc\.?|LLC|S\.A\.|N\.V\.|B\.V\.|S\.p\.A\.|S\.à[\x20\t]r\.l\.))
         (?:[^\w]|$)",
     )
+}
+
+/// „12345 Musterstadt“, „4711 …“: beginnt mit einer reinen Zahl (anders als „1&1“, „3M“)
+fn starts_with_number(name: &str) -> bool {
+    name.split_whitespace().next().is_some_and(|w| w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Zeile ist eine Funktion/Rolle, kein Name: „Der Bürgermeister“, „Inh. Peter Schmidt“
+fn is_role(part: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r"(?i)^(?:inh\.|inhaber(?:in)?\b|der\s+(?:ober)?bürgermeister|die\s+(?:ober)?bürgermeisterin|der\s+landrat|die\s+landrätin|der\s+präsident|die\s+präsidentin|der\s+vorstand|abteilung\b|fachbereich\b|referat\b|geschäftsführ|vertreten\s+durch|i\.\s?a\.|z\.\s?hd\.|ordnungsamt|bußgeldstelle|steuerverwaltung)",
+    )
+    .is_match(part.trim())
+}
+
+/// Sieht die Zeile wie ein Name im Briefkopf aus? Kurz, ohne Ziffern, Wörter groß geschrieben
+/// (Titel wie „Dr. med. dent.“ dürfen klein sein).
+fn header_name(line: &str) -> bool {
+    let plain = line.chars().all(|c| c.is_alphabetic() || " &-.'".contains(c));
+    let words: Vec<&str> = line.split_whitespace().collect();
+    const SMALL: &[&str] = &["am", "an", "der", "die", "das", "dem", "den", "im", "in", "von", "vom", "zum", "zur", "und", "für", "auf", "bei"];
+    let capitalized = words.first().is_some_and(|w| w.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit()) || w.ends_with('.'))
+        && words.iter().all(|w| w.chars().next().is_some_and(|c| c.is_uppercase() || c == '&') || w.ends_with('.') || SMALL.contains(w));
+    line.chars().count() <= 50 && plain && capitalized && (1..=6).contains(&words.len()) && words.iter().any(|w| w.chars().count() >= 3 && !w.ends_with('.'))
+}
+
+/// Behörden, Banken, Kassen: oft ohne Rechtsform, stehen aber oben im Briefkopf
+fn is_institution(line: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r"(?i)^(?:sparkasse|kreissparkasse|stadtsparkasse|volksbank|raiffeisenbank|vr[\s-]bank|commerzbank|postbank|deutsche bank|finanzamt|hauptzollamt|zollamt|stadt|landeshauptstadt|gemeinde|markt|landratsamt|landkreis|kreis|kreisverwaltung|bezirksamt|standesamt|amtsgericht|landgericht|jobcenter|agentur für arbeit|bundesagentur|familienkasse|deutsche rentenversicherung|rentenversicherung|krankenkasse|aok|techniker krankenkasse|barmer|dak|ikk|bkk|knappschaft|polizei|bürgeramt|einwohnermeldeamt|kfz-zulassungsstelle|zulassungsstelle|universität|hochschule|ard zdf|beitragsservice)\b",
+    )
+    .is_match(line.trim())
+}
+
+/// Zweite Kopfzeile, die zum Namen gehört: „ARD ZDF Deutschlandradio“ + „Beitragsservice“
+fn name_suffix(line: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let l = line.trim();
+    !l.contains(' ') && re(&R, r"(?i)^\p{Lu}\w*(?:service|verwaltung|kasse|zentrale|stelle)$").is_match(l)
 }
 
 /// Absender eines Dokuments, oder nichts, wenn er nicht sicher genug zu erkennen ist.
 /// `own` sind eigene Namen (Bereich, Nutzer), die nie als Absender gelten – das ist der Empfänger.
 pub fn sender(text: &str, own: &[String]) -> Option<String> {
+    let text = crate::ocrfix::clean(text);
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() {
         return None;
@@ -96,28 +146,55 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
 
     // 1. Absenderzeile über dem Adressfeld: „Vodafone GmbH · Ferdinand-Braun-Platz 1 · 40549 Düsseldorf“
     static SEP: OnceLock<Regex> = OnceLock::new();
-    let sep = re(&SEP, r"\s*(?:·|•|\||∙|‧|–|—|\s-\s|,)\s*");
+    let sep = re(&SEP, r"\s*(?:·|•|\||∙|‧|–|—|»|«|\s[-:]\s|\s\.-|\.-\s|,)\s*|\s+-[’'‘]");
     static PLZ: OnceLock<Regex> = OnceLock::new();
-    let plz = re(&PLZ, r"\b\d{5}\s+[A-ZÄÖÜ]");
-    for line in head.iter().take(15) {
+    let plz = re(&PLZ, r"\b\d{5}\.?\s+[A-ZÄÖÜ]");
+    for (i, line) in head.iter().enumerate().take(15) {
         let parts: Vec<&str> = sep.split(line).filter(|p| !p.trim().is_empty()).collect();
-        if parts.len() >= 3 && plz.is_match(line) && !is_bank_line(line) {
-            if let Some(name) = clean(parts[0]).filter(|n| !is_own(n) && !n.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+        let two = parts.len() == 2 && plz.is_match(parts[1]) && !parts[0].chars().any(|c| c.is_ascii_digit()) && parts[0].split_whitespace().count() <= 6;
+        if (parts.len() >= 3 || two) && plz.is_match(line) && !is_account_line(line) {
+            // „Der Bürgermeister · Hauptstr. 1 · …“: der Name steht in der Zeile darüber
+            if is_role(parts[0]) {
+                if let Some(name) = (0..i).rev().map(|j| head[j]).find(|l| header_name(l)).and_then(clean).filter(|n| !is_own(n)) {
+                    return Some(name);
+                }
+                continue;
+            }
+            if let Some(name) = clean(parts[0]).filter(|n| !is_own(n) && !starts_with_number(n)) {
                 return Some(name);
             }
         }
     }
 
+    // 1b. Behörde, Bank oder Kasse ganz oben im Briefkopf (ohne Rechtsform)
+    if let Some(first) = head.iter().take(3).find(|l| is_institution(l) && header_name(l)) {
+        if let Some(name) = clean(first).filter(|n| !is_own(n)) {
+            let idx = head.iter().position(|l| l == first).unwrap_or(0);
+            return Some(match head.get(idx + 1) {
+                Some(next) if name_suffix(next) => format!("{name} {}", next.trim()),
+                _ => name,
+            });
+        }
+    }
+
     // 2. Firmen mit Rechtsform: Kopf und Fußzeile zählen doppelt, Bankzeilen gar nicht
     let mut score: HashMap<String, (usize, usize)> = HashMap::new(); // Name → (Punkte, erste Stelle)
+    static BOOKING: OnceLock<Regex> = OnceLock::new();
+    let booking = re(&BOOKING, r"^\d{1,2}\.\d{1,2}\.");
     for (i, line) in lines.iter().enumerate() {
-        if is_bank_line(line) {
+        // Bankzeilen und Buchungen („02.12. Gehalt Muster GmbH“) nennen andere, nicht den Absender
+        if is_bank_line(line) || booking.is_match(line) {
             continue;
         }
         let weight = if i < 25 || i + 15 >= lines.len() { 2 } else { 1 };
         for c in company_regex().captures_iter(line) {
+            // Abgeschnittener Langname („… kraftfahrender Beamter Deutschlands a. G.“) ist kein Name
+            let before = line[..c.get(1).map_or(0, |g| g.start())].split_whitespace().last().unwrap_or("");
+            if before.chars().count() >= 6 && before.chars().all(|c| c.is_lowercase() || c == '-') {
+                continue;
+            }
             let Some(name) = clean(&strip_lead(&c[1])) else { continue };
-            if is_own(&name) {
+            if is_own(&name) || starts_with_number(&name) {
                 continue;
             }
             let e = score.entry(name).or_insert((0, i));
@@ -126,6 +203,16 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
     }
     if let Some((name, _)) = score.into_iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.1 .1.cmp(&a.1 .1))) {
         return Some(name);
+    }
+
+    // 2b. Marktplatz-Rechnungen: „Verkauft von Amazon EU S.à r.l.“ (Rechtsform oft verlesen)
+    static SOLD: OnceLock<Regex> = OnceLock::new();
+    let sold = re(&SOLD, r"(?im)^[ \t]*(?:verkauft\s+von|verkäufer\s*:?)\s+(\p{Lu}[^\s,]*(?:[ \t]+\p{Lu}[^\s,]*){0,3})");
+    if let Some(c) = sold.captures(&text) {
+        let name: Vec<&str> = c[1].split_whitespace().take_while(|w| !w.contains('.')).collect();
+        if let Some(name) = clean(&name.join(" ")).filter(|n| !is_own(n)) {
+            return Some(name);
+        }
     }
 
     // 3. Internetadresse oder E-Mail-Domain des Absenders: „www.telekom.de“ → „Telekom“
@@ -149,12 +236,14 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
     }
 
     // 4. Briefkopf: kurze erste Zeile, nur Wörter mit großem Anfangsbuchstaben („Allianz Versicherung“)
+    // (auch mit Titel: „Dr. med. dent. Sabine Huber“)
     let first = head[0];
-    let plain = first.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '&' || c == '-' || c == '.');
-    let capitalized = first.split_whitespace().all(|w| w.chars().next().is_some_and(|c| c.is_uppercase() || c == '&'));
-    if first.chars().count() <= 40 && plain && capitalized && first.split_whitespace().count() <= 4 {
+    if header_name(first) && first.split_whitespace().filter(|w| !w.ends_with('.')).count() <= 4 {
         if let Some(name) = clean(first).filter(|n| !is_own(n)) {
-            return Some(name);
+            return Some(match head.get(1) {
+                Some(next) if name_suffix(next) => format!("{name} {}", next.trim()),
+                _ => name,
+            });
         }
     }
     None
@@ -166,7 +255,17 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
 pub fn same_company(a: &str, b: &str) -> bool {
     const FORMS: &[&str] = &["gmbh", "mbh", "ggmbh", "ag", "kg", "kgaa", "se", "ohg", "gbr", "ug", "ev", "eg", "co", "ltd", "limited", "inc", "llc", "haftungsbeschränkt"];
     let squash = |s: &str| -> String {
+        // Akzente/Umlaute zählen nicht: die Texterkennung liest „Musterstädt“, „Telefönica“
         s.to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'ä' | 'á' | 'à' | 'â' => 'a',
+                'ö' | 'ó' | 'ò' | 'ô' => 'o',
+                'ü' | 'ú' | 'ù' | 'û' => 'u',
+                'é' | 'è' | 'ê' => 'e',
+                c => c,
+            })
+            .collect::<String>()
             .replace("e. v.", "ev")
             .replace("e.v.", "ev")
             .split(|c: char| !c.is_alphanumeric())
@@ -178,6 +277,12 @@ pub fn same_company(a: &str, b: &str) -> bool {
     short.chars().count() >= 5 && long.starts_with(&short) && long.chars().count() - short.chars().count() <= 2
 }
 
+#[test]
+fn same_company_ignores_ocr_accents() {
+    assert!(same_company("Stadtwerke Musterstädt GmbH", "Stadtwerke Musterstadt"));
+    assert!(same_company("Telefönica Germany GmbH & Co. OHG", "Telefónica Germany GmbH & Co. OHG"));
+}
+
 /// Dokumentart aus Überschrift und Anfang des Textes. Spezielle Arten zuerst
 /// („Mahnung“ steht oft neben „Rechnung“, gemeint ist aber die Mahnung).
 pub fn doc_type(title: &str, text: &str, kind: &str) -> Option<&'static str> {
@@ -185,19 +290,19 @@ pub fn doc_type(title: &str, text: &str, kind: &str) -> Option<&'static str> {
         (r"mahnung|zahlungserinnerung|letzte erinnerung", "Mahnung"),
         (r"gutschrift|rückerstattung", "Gutschrift"),
         (r"kündigungsbestätigung|bestätigung (?:ihrer|der) kündigung|^[ \t]*kündigung", "Kündigung"),
-        (r"lohnabrechnung|gehaltsabrechnung|entgeltabrechnung|verdienstabrechnung|bezügemitteilung", "Lohnabrechnung"),
-        (r"kontoauszug|kontostand|umsatzübersicht", "Kontoauszug"),
-        (r"(?:steuer|einkommensteuer|grundsteuer|beitrags|renten|bewilligungs|leistungs|änderungs|feststellungs|zuwendungs|gebühren)bescheid|^[ \t]*bescheid\b", "Bescheid"),
+        (r"lohnabrechnung|gehaltsabrechnung|entgeltabrechnung|verdienstabrechnung|bezügemitteilung|brutto/netto|netto-bezüge|bezügeabrechnung", "Lohnabrechnung"),
+        (r"\w*kontoauszug|kontostand|umsatzübersicht|\w*kartenabrechnung", "Kontoauszug"),
+        (r"\w+bescheid|^[ \t]*bescheid\b", "Bescheid"),
         (r"versicherungsschein|police|nachtrag zum versicherungsschein|beitragsrechnung", "Versicherung"),
         (r"auftragsbestätigung|bestellbestätigung", "Bestellung"),
         (r"lieferschein", "Lieferschein"),
         (r"angebot|kostenvoranschlag", "Angebot"),
-        (r"jahresabrechnung|verbrauchsabrechnung|nebenkostenabrechnung|betriebskostenabrechnung|abschlagsrechnung", "Abrechnung"),
+        (r"\w*(?:abrechnung|abschlagsrechnung|schlussrechnung)", "Abrechnung"),
         (r"rechnung|invoice|rechnungsnummer|rechnungsdatum", "Rechnung"),
         (r"quittung|kassenbon|kassenbeleg|zahlungsbeleg", "Quittung"),
-        (r"vertrag|vereinbarung", "Vertrag"),
+        (r"\w*vertrag|\w*vereinbarung", "Vertrag"),
         (r"arztbrief|befund|attest|arbeitsunfähigkeitsbescheinigung|rezept", "Arzt"),
-        (r"zeugnis|bescheinigung|zertifikat|urkunde", "Bescheinigung"),
+        (r"\w*(?:zeugnis|bescheinigung|zertifikat|urkunde)", "Bescheinigung"),
     ];
     static RES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let res = RES.get_or_init(|| TYPES.iter().map(|(p, n)| (Regex::new(&format!(r"(?im)(?:\b|^)(?:{p})\b")).expect("Regex"), *n)).collect());

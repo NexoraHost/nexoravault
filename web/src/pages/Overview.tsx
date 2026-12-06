@@ -637,6 +637,21 @@ function StatsCard({
 }) {
   const [s, setS] = useState<Stats | null>(null);
   const docTypes = useDocTypes();
+  const [compare, setCompare] = useState(() => {
+    try {
+      return localStorage.getItem("nv-stats-prev") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const toggleCompare = () => {
+    setCompare(!compare);
+    try {
+      localStorage.setItem("nv-stats-prev", compare ? "0" : "1");
+    } catch {
+      /* egal */
+    }
+  };
   useEffect(() => {
     api<Stats>("/stats" + (space ? `?space=${space}` : ""))
       .then(setS)
@@ -645,7 +660,12 @@ function StatsCard({
   if (!s || s.total === 0) return null;
   const pct = (n: number) =>
     `${Math.round((n / Math.max(1, s.total)) * 100)} %`;
-  const maxMonth = Math.max(1, ...s.months.map((m) => m.count));
+  const hasPrev = s.months.some((m) => m.prev > 0);
+  const showPrev = compare && hasPrev;
+  const maxMonth = Math.max(1, ...s.months.map((m) => Math.max(m.count, showPrev ? m.prev : 0)));
+  const thisYear = String(new Date().getFullYear());
+  const delta = s.ytd.prev > 0 ? Math.round(((s.ytd.count - s.ytd.prev) / s.ytd.prev) * 100) : null;
+  const maxYear = Math.max(1, ...s.years.map((y) => y.count));
   const monthName = (m: string) =>
     new Date(m + "-01T12:00:00")
       .toLocaleDateString("de-DE", { month: "short" })
@@ -707,32 +727,81 @@ function StatsCard({
       </div>
       <div className="grid gap-6 border-t border-line px-5 py-4 md:grid-cols-3">
         <div className="md:col-span-2">
-          <div className="mb-2 text-xs font-semibold text-muted">
-            Neu pro Monat
+          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <span className="text-xs font-semibold text-muted">Neu pro Monat</span>
+            <span className="text-xs text-muted">
+              {thisYear} bis heute: <b className="font-medium text-fg tabular-nums">{s.ytd.count}</b>
+              {s.ytd.prev > 0 && (
+                <>
+                  {" "}· Vorjahr bis heute: <span className="tabular-nums">{s.ytd.prev}</span>
+                  {delta !== null && (
+                    <span className="ml-1 font-medium text-fg">
+                      ({delta > 0 ? "+" : ""}
+                      {delta} %)
+                    </span>
+                  )}
+                </>
+              )}
+              {hasPrev && (
+                <button onClick={toggleCompare} className="ml-3 underline-offset-2 hover:text-fg hover:underline">
+                  {compare ? "Vorjahr ausblenden" : "Mit Vorjahr vergleichen"}
+                </button>
+              )}
+            </span>
           </div>
           <div className="flex h-24 items-end gap-1.5">
             {s.months.map((m) => (
               <div
                 key={m.month}
                 className="flex min-w-0 flex-1 flex-col items-center gap-1"
-                title={`${m.count} Dokument(e)`}
+                title={showPrev ? `${m.count} Dokument(e) · Vorjahr: ${m.prev}` : `${m.count} Dokument(e)`}
               >
                 <span className="text-[10px] tabular-nums text-muted">
                   {m.count || ""}
                 </span>
-                <div
-                  className="w-full rounded-t bg-accent/80"
-                  style={{
-                    height: `${Math.max(m.count ? 4 : 1, (m.count / maxMonth) * 64)}px`,
-                    opacity: m.count ? 1 : 0.25,
-                  }}
-                />
+                <div className="flex w-full items-end gap-px">
+                  {showPrev && (
+                    <div
+                      className="w-1/3 rounded-t bg-muted/35"
+                      style={{ height: `${Math.max(m.prev ? 3 : 1, (m.prev / maxMonth) * 64)}px`, opacity: m.prev ? 1 : 0.3 }}
+                    />
+                  )}
+                  <div
+                    className="flex-1 rounded-t bg-accent/80"
+                    style={{
+                      height: `${Math.max(m.count ? 4 : 1, (m.count / maxMonth) * 64)}px`,
+                      opacity: m.count ? 1 : 0.25,
+                    }}
+                  />
+                </div>
                 <span className="text-[10px] text-muted">
                   {monthName(m.month)}
                 </span>
               </div>
             ))}
           </div>
+          {showPrev && (
+            <div className="mt-2 flex gap-4 text-xs text-muted">
+              <span className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-accent" /> letzte 12 Monate</span>
+              <span className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-muted/50" /> ein Jahr davor</span>
+            </div>
+          )}
+          {s.years.length > 1 && (
+            <div className="mt-4">
+              <div className="mb-1.5 text-xs font-semibold text-muted">Je Jahr</div>
+              <div className="space-y-1">
+                {s.years.map((y) => (
+                  <div key={y.year} className="flex items-center gap-2 text-xs">
+                    <span className={cx("w-10 tabular-nums", y.year === thisYear ? "font-medium text-fg" : "text-muted")}>{y.year}</span>
+                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-surface-2">
+                      <div className={cx("h-full rounded-full", y.year === thisYear ? "bg-accent" : "bg-accent/45")} style={{ width: `${(y.count / maxYear) * 100}%` }} />
+                    </div>
+                    <span className="w-12 text-right tabular-nums text-muted">{y.count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
         <div className="space-y-2 text-sm">
           <div className="text-xs font-semibold text-muted">Zuordnung</div>

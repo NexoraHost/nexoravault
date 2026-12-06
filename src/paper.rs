@@ -15,6 +15,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+/// Datum, nach dem gezählt wird: das Briefdatum, sonst der Tag des Hochladens – so landen
+/// nachträglich eingescannte alte Briefe im richtigen Jahr
+const WHEN: &str = "COALESCE(d.doc_date, substr(d.added_at, 1, 10))";
+
 /// Kam per Post: gescannt (Texterkennung nötig) oder als Foto – nicht aus dem E-Mail-Import
 pub const PAPER: &str = "(d.source <> 'mail' AND (d.has_archive = 1 OR d.mime LIKE 'image/%'))";
 
@@ -65,12 +69,12 @@ struct SenderRow {
 /// Absender, die dir regelmäßig Papier schicken (mind. 3 Briefe in 12 Monaten), ohne die
 /// erledigten oder unmöglichen. `scope`: SQL-Bedingung auf `d` mit zwei Platzhaltern (Nutzer, Bereich).
 async fn senders(state: &AppState, user: &str, space: Option<&str>) -> ApiResult<Vec<Value>> {
-    let since = (chrono::Utc::now() - chrono::Duration::days(365)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since = (chrono::Local::now().date_naive() - chrono::Duration::days(365)).format("%Y-%m-%d").to_string();
     let rows: Vec<SenderRow> = sqlx::query_as(&format!(
         "SELECT MIN(c.name) AS name, COUNT(*) AS n, MAX(COALESCE(d.doc_date, substr(d.added_at, 1, 10))) AS last
          FROM documents d JOIN correspondents c ON c.id = d.correspondent_id
          WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?1) AND (?2 IS NULL OR d.space_id = ?2)
-           AND {PAPER} AND d.added_at >= ?3
+           AND {PAPER} AND {WHEN} >= ?3
          GROUP BY lower(c.name) HAVING COUNT(*) >= 3 ORDER BY n DESC, last DESC"
     ))
     .bind(user)
@@ -121,22 +125,37 @@ pub async fn overview(State(state): State<AppState>, user: CurrentUser, Query(q)
         require_space(&state, &user, s, Role::Viewer).await?;
     }
     let since = (chrono::Local::now().date_naive() - chrono::Duration::days(335)).format("%Y-%m-01").to_string();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let months: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
-        "SELECT substr(d.added_at, 1, 7) AS m, COALESCE(SUM({PAPER}), 0), COUNT(*)
-         FROM documents d WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?1) AND (?2 IS NULL OR d.space_id = ?2) AND d.added_at >= ?3
+        "SELECT substr({WHEN}, 1, 7) AS m, COALESCE(SUM({PAPER}), 0), COUNT(*)
+         FROM documents d WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?1) AND (?2 IS NULL OR d.space_id = ?2)
+           AND {WHEN} >= ?3 AND {WHEN} <= ?4
          GROUP BY m ORDER BY m"
     ))
     .bind(&user.id)
     .bind(&q.space)
     .bind(&since)
+    .bind(&today)
+    .fetch_all(&state.db)
+    .await?;
+    // Alle Jahre zum Vergleich (Briefe mit Datum in der Zukunft zählen nicht)
+    let years: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
+        "SELECT substr({WHEN}, 1, 4) AS y, COALESCE(SUM({PAPER}), 0), COUNT(*)
+         FROM documents d WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?1) AND (?2 IS NULL OR d.space_id = ?2) AND {WHEN} <= ?3
+         GROUP BY y ORDER BY y"
+    ))
+    .bind(&user.id)
+    .bind(&q.space)
+    .bind(&today)
     .fetch_all(&state.db)
     .await?;
     let year = chrono::Local::now().format("%Y").to_string();
-    let (paper, total): (i64, i64) = months.iter().filter(|(m, _, _)| m.starts_with(&year)).fold((0, 0), |a, (_, p, t)| (a.0 + p, a.1 + t));
+    let (paper, total) = years.iter().find(|(y, _, _)| *y == year).map_or((0, 0), |(_, p, t)| (*p, *t));
     let switched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM paper_hints WHERE user_id = ? AND state = 'switched'").bind(&user.id).fetch_one(&state.db).await?;
     Ok(Json(json!({
         "enabled": true,
         "year": {"year": year, "paper": paper, "digital": total - paper},
+        "years": years.into_iter().map(|(y, p, t)| json!({"year": y, "paper": p, "digital": t - p})).collect::<Vec<_>>(),
         "months": months.into_iter().map(|(m, p, t)| json!({"month": m, "paper": p, "digital": t - p})).collect::<Vec<_>>(),
         "senders": senders(&state, &user.id, q.space.as_deref()).await?,
         "switched": switched,

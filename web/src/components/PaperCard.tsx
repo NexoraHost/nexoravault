@@ -6,6 +6,7 @@ import { Button, Card, CardHeader, useToast } from '../ui'
 type Paper = {
   enabled: boolean
   year?: { year: string; paper: number; digital: number }
+  years?: { year: string; paper: number; digital: number }[]
   months?: { month: string; paper: number; digital: number }[]
   senders?: { name: string; count: number; last: string; again: boolean }[]
   switched?: number
@@ -39,6 +40,10 @@ export default function PaperCard({ space, revision }: { space: string | null; r
     return p.months!.find((m) => m.month === key) ?? { month: key, paper: 0, digital: 0 }
   })
   const max = Math.max(1, ...months.map((m) => m.paper + m.digital))
+  const rate = (y: { paper: number; digital: number }) => (y.paper + y.digital ? Math.round((y.digital / (y.paper + y.digital)) * 100) : 0)
+  const years = (p.years ?? []).filter((y) => y.paper + y.digital > 0)
+  const prevYear = years.find((y) => y.year === String(Number(p.year!.year) - 1))
+  const change = prevYear ? pct - rate(prevYear) : null
   const mark = async (name: string, state: 'switched' | 'impossible') => {
     try {
       await api('/paper/senders', { method: 'POST', body: { name, state } })
@@ -66,6 +71,12 @@ export default function PaperCard({ space, revision }: { space: string | null; r
           </div>
           <div className="mt-1 text-sm text-muted">
             {digital} digital · {paper} per Post{p.switched ? ` · ${p.switched} Absender umgestellt` : ''}
+            {change !== null && (
+              <span className={change > 0 ? 'ml-1 text-ok' : change < 0 ? 'ml-1 text-warn' : 'ml-1'}>
+                · {change > 0 ? '+' : ''}
+                {change} Punkte ggü. {prevYear!.year}
+              </span>
+            )}
           </div>
           <div className="mt-2 h-2 overflow-hidden rounded-full bg-amber-500/30">
             <div className="h-full rounded-full bg-emerald-500" style={{ width: `${pct}%` }} />
@@ -88,6 +99,22 @@ export default function PaperCard({ space, revision }: { space: string | null; r
             <span className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-emerald-500" /> digital</span>
             <span className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-amber-500" /> per Post</span>
           </div>
+          {years.length > 1 && (
+            <div className="mt-4">
+              <div className="mb-1.5 text-xs font-semibold text-muted">Jahresvergleich (papierlos)</div>
+              <div className="space-y-1">
+                {years.map((y) => (
+                  <div key={y.year} className="flex items-center gap-2 text-xs" title={`${y.digital} digital, ${y.paper} per Post`}>
+                    <span className={y.year === p.year!.year ? 'w-10 font-medium tabular-nums' : 'w-10 tabular-nums text-muted'}>{y.year}</span>
+                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-amber-500/25">
+                      <div className="h-full rounded-full bg-emerald-500" style={{ width: `${rate(y)}%` }} />
+                    </div>
+                    <span className="w-10 text-right tabular-nums text-muted">{rate(y)} %</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
         <div>
           <div className="mb-2 text-xs font-semibold text-muted">Auf Online-Post umstellen</div>
