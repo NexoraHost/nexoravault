@@ -22,7 +22,8 @@ pub fn is_encrypted(path: &Path) -> Option<bool> {
 }
 
 fn options(path: &Path, vault: &Vault, encrypted: bool) -> Result<SqliteConnectOptions> {
-    let mut o = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?;
+    // Keine SQL-Befehle ins Protokoll: PRAGMA key / ATTACH … KEY enthalten den Schlüssel
+    let mut o = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?.disable_statement_logging();
     if encrypted {
         o = o.pragma("key", vault.db_key_pragma());
     }

@@ -141,10 +141,18 @@ fn tool(name: &str, dir: &Path) -> Command {
         // tesseract soll nicht alle Kerne belegen (empfohlen von ocrmypdf)
         .env("OMP_THREAD_LIMIT", "1")
         .kill_on_drop(true);
+    // Speichergrenze je Programm: die Hälfte des Arbeitsspeichers (mind. 768 MB, höchstens 4 GB).
+    // Präparierte Riesenbilder oder -seiten lassen das Programm scheitern statt den Server.
+    let ram_mb = crate::features::machine().0;
+    let limit: u64 = (ram_mb / 2).clamp(768, 4096) * 1024 * 1024;
     // Niedrige Priorität für Prozessor und Festplatte: Die Weboberfläche und andere Dienste
     // auf dem Gerät bleiben flüssig, die Texterkennung nimmt nur, was übrig ist.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            // Eigene Prozessgruppe: bei Zeitüberschreitung werden auch Unterprozesse beendet
+            libc::setpgid(0, 0);
+            let rl = libc::rlimit { rlim_cur: limit as libc::rlim_t, rlim_max: limit as libc::rlim_t };
+            libc::setrlimit(libc::RLIMIT_DATA, &rl);
             libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
             // ioprio_set(IOPRIO_WHO_PROCESS, selbst, Klasse „best effort“, niedrigste Stufe)
             libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
@@ -408,6 +416,14 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     crate::documents::reindex_conn(&mut tx, id).await?;
     tx.commit().await?;
     crate::mirror::touch(state);
+    // Brief zum vorhandenen Vertrag ablegen (Vertrags-/Kundennummer) oder eindeutigen Vertrag anlegen
+    if ex.contract_sure || !ex.contract_number.is_empty() || !ex.customer_number.is_empty() {
+        match crate::suggest::auto_contract(state, id).await {
+            Ok(Some(cid)) => tracing::info!("Vertrag {cid} aus Dokument {id} angelegt"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Vertrag aus {id} anlegen: {e:#}"),
+        }
+    }
 
     // Scan ohne lesbaren Text: sagen, warum – statt das Dokument stumm leer zu lassen
     let note = if needs_ocr && !deferred && meaningful(&text) < 40 {
@@ -476,13 +492,32 @@ pub fn quality(text: &str) -> f32 {
     }
 }
 
+/// Mehr Text wird ohnehin nicht gespeichert (2 Mio. Zeichen) – präparierte PDFs, die beim
+/// Auspacken Gigabytes an Text erzeugen, sollen den Speicher nicht füllen.
+const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+
 async fn pdftotext(pdf: &Path, dir: &Path) -> Result<String> {
-    let output = tool("pdftotext", dir).args(["-enc", "UTF-8", "-q"]).arg(pdf).arg("-").output().await?;
-    anyhow::ensure!(output.status.success(), "pdftotext fehlgeschlagen");
-    Ok(String::from_utf8_lossy(&output.stdout).replace('\u{c}', "\n"))
+    use tokio::io::AsyncReadExt;
+    let mut child = tool("pdftotext", dir).args(["-enc", "UTF-8", "-q"]).arg(pdf).arg("-").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+    let mut out = Vec::new();
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("pdftotext ohne Ausgabe"))?;
+    stdout.take(MAX_TEXT_BYTES).read_to_end(&mut out).await?;
+    let status = if out.len() as u64 >= MAX_TEXT_BYTES {
+        // Genug gelesen: Rest verwerfen
+        let _ = child.kill().await;
+        None
+    } else {
+        Some(child.wait().await?)
+    };
+    anyhow::ensure!(status.is_none_or(|s| s.success()), "pdftotext fehlgeschlagen");
+    Ok(String::from_utf8_lossy(&out).replace('\u{c}', "\n"))
 }
 
 async fn extract_pdf_text(data: Vec<u8>) -> String {
+    // Läuft im Programm selbst (ohne Speichergrenze) – nur für kleinere Dateien
+    if data.len() > 20 * 1024 * 1024 {
+        return String::new();
+    }
     // pdf-extract kann bei kaputten PDFs in Panik geraten – abfangen.
     tokio::task::spawn_blocking(move || std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data).unwrap_or_default()).unwrap_or_default())
         .await
@@ -526,7 +561,7 @@ async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jo
     }
     cmd.arg("--jobs").arg(jobs.to_string());
     cmd.arg("--sidecar").arg(&sidecar).arg(input).arg(&out);
-    let output = cmd.kill_on_drop(true).output().await.context("ocrmypdf startet nicht")?;
+    let output = output_group(cmd).await.context("ocrmypdf startet nicht")?;
     if !output.status.success() {
         anyhow::bail!("ocrmypdf: {}", String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("Fehler"));
     }
@@ -536,6 +571,24 @@ async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jo
     let pages = raw.trim_end_matches('\u{c}').matches('\u{c}').count() + 1;
     let text = raw.replace("[OCR skipped on page(s) ", "").replace('\u{c}', "\n");
     Ok((pdf, text, pages))
+}
+
+/// Wie `output()`, beendet aber am Ende (oder beim Abbruch durch Zeitüberschreitung) die ganze
+/// Prozessgruppe – ocrmypdf startet tesseract und ghostscript, die sonst weiterliefen.
+async fn output_group(mut cmd: Command) -> std::io::Result<std::process::Output> {
+    struct Group(i32);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn()?;
+    let _group = Group(child.id().map(|p| p as i32).unwrap_or(0));
+    child.wait_with_output().await
 }
 
 async fn tesseract(state: &AppState, input: &Path) -> Result<String> {

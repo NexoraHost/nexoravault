@@ -28,7 +28,7 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - **Handy als Scanner:** Brief fotografieren – das Blatt wird erkannt, gerade gezogen und aufgehellt (Dokument, Farbe, Schwarz-weiß); mehrere Seiten werden ein PDF. Alles passiert auf dem Handy, hochgeladen wird nur das fertige PDF
 - **Zu erledigen:** NexoraVault findet in Briefen, was zu tun ist – bezahlen (nicht bei Lastschrift), unterschreiben, Unterlagen einreichen, antworten, Termine – und erkennt Verträge, neue Briefe zu bestehenden Verträgen und Kündigungsbestätigungen. Auf der Übersicht mit einem Klick eintragen, vorher anpassen oder ausblenden
 - **Weniger Papier:** Übersicht zeigt, was per Post kam und was digital (mit Verlauf), schlägt Absender vor, die dir regelmäßig Papier schicken, damit du im Kundenportal auf Online-Post umstellst, und sagt je gescanntem Dokument, ob das Papier weg kann oder das Original aufgehoben werden sollte (Urkunden, Zeugnisse, Fahrzeugbrief …). Auch im Wochenüberblick
-- **Tags und Absender in allen eigenen Bereichen** – einmal anlegen reicht; Dokumentarten lassen sich unter *Funktionen* ganz abschalten
+- **Tags in allen eigenen Bereichen** – einmal anlegen reicht (nur in Bereichen, die du allein nutzt; geteilte Bereiche und Absender bleiben getrennt); Dokumentarten lassen sich unter *Funktionen* ganz abschalten
 - **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Tags festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
 - Vorschau direkt im Browser, auch am Handy
 
@@ -37,6 +37,8 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - Fixkosten pro Monat und Jahr, aufgeteilt nach Kategorie
 - **Versicherungen erkannt:** Beitragsrechnung oder Versicherungsschein wird als Versicherung vorgeschlagen – verlängert sich jährlich zur Hauptfälligkeit, Kündigung 3 Monate vorher (gesetzliche Krankenkassen: unbefristet, 2 Monate). Eigener Filter „Versicherungen | Andere Verträge“
 - **Kündigungsschreiben** auf Knopfdruck, fertig zum Drucken oder Mailen
+- **Verträge legen sich selbst an:** Ist ein Dokument eindeutig ein Vertrag (Vertrag, Versicherungsschein, Vertragsbestätigung), wird er mit allen Angaben aus dem Brief angelegt – samt Anschrift des Anbieters fürs Kündigungsschreiben. Abschaltbar
+- **Briefe landen beim richtigen Vertrag:** Rechnungen und Schreiben mit Vertrags- oder Kundennummer werden automatisch beim Vertrag abgelegt. Steht ein neuer Beitrag drin (Preisanpassung, Beitragsrechnung), wird der Vertrag angepasst und die Übersicht sagt Bescheid
 - Vertrag, AGB und Rechnungen mit dem Vertrag verknüpfen
 
 **Fristen & Erinnerungen**

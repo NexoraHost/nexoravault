@@ -36,8 +36,8 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Path(space):
         "SELECT a.at, u.username, a.action, a.target, COALESCE(d.title, c.title) AS title
          FROM audit_log a
          LEFT JOIN users u ON u.id = a.user_id
-         LEFT JOIN documents d ON d.id = a.target
-         LEFT JOIN contracts c ON c.id = a.target
+         LEFT JOIN documents d ON d.id = a.target AND d.space_id = a.space_id
+         LEFT JOIN contracts c ON c.id = a.target AND c.space_id = a.space_id
          WHERE a.space_id = ? ORDER BY a.id DESC LIMIT 500",
     )
     .bind(&space)

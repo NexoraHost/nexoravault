@@ -36,13 +36,14 @@ pub struct HistoryRow {
 /// Wer hat wann was mit dem Dokument gemacht (hochgeladen, geändert, angesehen, heruntergeladen …).
 /// Nur für Bearbeiter und Besitzer des Bereichs – „wer hat was angesehen“ ist nichts für alle.
 pub async fn history(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Vec<HistoryRow>>> {
-    access(&state, &user, &id, Role::Editor).await?;
+    let (space, _) = access(&state, &user, &id, Role::Editor).await?;
     let rows = sqlx::query_as(
         "SELECT a.at, a.action, a.detail, COALESCE(NULLIF(u.display_name, ''), u.username) AS user
          FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
-         WHERE a.target = ? AND a.action LIKE 'document.%' ORDER BY a.at DESC, a.id DESC LIMIT 300",
+         WHERE a.target = ? AND a.space_id = ? AND a.action LIKE 'document.%' ORDER BY a.at DESC, a.id DESC LIMIT 300",
     )
     .bind(&id)
+    .bind(&space)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(rows))
@@ -95,6 +96,8 @@ pub struct SendBody {
 }
 
 const MAX_MAIL_BYTES: usize = 20 * 1024 * 1024;
+/// Versand nacheinander, damit die Höchstzahl nicht durch gleichzeitige Anfragen umgangen wird
+static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<SendBody>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Viewer).await?;
@@ -104,6 +107,24 @@ pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     }
     if b.subject.len() > 300 || b.message.len() > 10_000 {
         return Err(bad("Betreff oder Nachricht zu lang"));
+    }
+    // Kein Massenversand über das Postfach der Installation: je Person höchstens
+    // 20 Empfänger pro Stunde und 60 pro Tag (gezählt aus dem Protokoll).
+    let _send = SEND_LOCK.lock().await;
+    let sent = |since: chrono::DateTime<chrono::Utc>| {
+        let (db, uid) = (state.db.clone(), user.id.clone());
+        async move {
+            let rows: Vec<String> = sqlx::query_scalar("SELECT detail FROM audit_log WHERE user_id = ? AND action = 'document.send' AND at >= ?")
+                .bind(uid)
+                .bind(since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .fetch_all(&db)
+                .await?;
+            Ok::<usize, sqlx::Error>(rows.iter().map(|d| d.split(", ").filter(|s| !s.is_empty()).count().max(1)).sum())
+        }
+    };
+    let now_utc = chrono::Utc::now();
+    if sent(now_utc - chrono::Duration::hours(1)).await? + to.len() > 20 || sent(now_utc - chrono::Duration::days(1)).await? + to.len() > 60 {
+        return Err(bad("Du hast gerade sehr viele E-Mails verschickt – bitte später noch einmal versuchen"));
     }
     let (title, name, mime, has_archive): (String, String, String, bool) =
         sqlx::query_as("SELECT title, original_name, mime, has_archive FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
@@ -157,7 +178,11 @@ fn edit_pdf(data: &[u8], rotate: &BTreeMap<u32, i64>, delete: &[u32]) -> anyhow:
         // Bisherige Drehung (kann auch von der übergeordneten Seitenliste geerbt sein)
         let mut current = 0;
         let mut node = Some(oid);
+        // Präparierte PDFs können sich im Kreis verweisen („Parent“ auf sich selbst): begrenzen
+        let mut depth = 0;
         while let Some(id) = node {
+            depth += 1;
+            anyhow::ensure!(depth <= 64, "Seitenbaum des PDFs ist fehlerhaft");
             let dict = doc.get_object(id)?.as_dict()?;
             if let Ok(r) = dict.get(b"Rotate").and_then(Object::as_i64) {
                 current = r;
@@ -264,10 +289,14 @@ pub struct DownloadBody {
 const MAX_ZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Mehrere Dokumente als ZIP. Jede Datei wird einzeln auf Leserecht geprüft.
+/// ZIP-Pakete entstehen in einer Temp-Datei (bis 2 GB) – höchstens zwei gleichzeitig
+static ZIP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 pub async fn download(State(state): State<AppState>, user: CurrentUser, Json(b): Json<DownloadBody>) -> ApiResult<Response> {
     if b.ids.is_empty() || b.ids.len() > 1000 {
         return Err(bad("1–1000 Dokumente auswählen"));
     }
+    let _slot = ZIP_SLOTS.acquire().await.map_err(anyhow::Error::from)?;
     let tmp = tempfile::tempfile().map_err(anyhow::Error::from)?;
     let mut zip = crate::export::ZipStream::new(std::io::BufWriter::new(tmp));
     let mut used: HashMap<String, usize> = HashMap::new();

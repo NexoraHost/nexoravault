@@ -1640,7 +1640,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nexoravault"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1678,6 +1678,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",

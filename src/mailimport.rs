@@ -39,6 +39,11 @@ type Imap = Session<TlsStream<TcpStream>>;
 
 /// Größte E-Mail, die abgeholt wird
 const MAX_MAIL_BYTES: u32 = 50 * 1024 * 1024;
+/// Ganze E-Mail holen, aber höchstens 50 MB + 1 Byte: Die vom Server gemeldete Größe kann
+/// gelogen sein. Was länger ist, gilt als zu groß.
+static BODY_LIMITED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("(UID BODY.PEEK[]<0.{}>)", MAX_MAIL_BYTES + 1));
+/// Höchstens zwei E-Mails gleichzeitig im Speicher (alle Konten und Vorschauen zusammen)
+static BODY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Höchstens so viele E-Mails pro Regel und Abruf (der Rest beim nächsten Mal)
 const BATCH: usize = 50;
 /// Bilder unter dieser Größe sind meist Logos oder Signaturen
@@ -330,8 +335,9 @@ async fn preview_in(s: &mut Imap, rule: &Rule) -> anyhow::Result<Value> {
         } else if size > MAX_MAIL_BYTES {
             entry["reason"] = json!("größer als 50 MB");
         } else {
+            let _slot = BODY_SLOTS.acquire().await?;
             let raw = {
-                let mut stream = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?;
+                let mut stream = s.uid_fetch(uid.to_string(), BODY_LIMITED.as_str()).await?;
                 let mut raw = None;
                 while let Some(f) = stream.next().await {
                     let f = f?;
@@ -341,6 +347,11 @@ async fn preview_in(s: &mut Imap, rule: &Rule) -> anyhow::Result<Value> {
                 }
                 raw.unwrap_or_default()
             };
+            if raw.len() > MAX_MAIL_BYTES as usize {
+                entry["reason"] = json!("größer als 50 MB");
+                mails.push(entry);
+                continue;
+            }
             let r2 = rule.clone();
             match tokio::task::spawn_blocking(move || parse_items(&r2, &raw)).await? {
                 Ok(None) => entry["reason"] = json!("Text passt nicht"),
@@ -708,20 +719,9 @@ fn pem_certs(pem: &str) -> Vec<Vec<u8>> {
 }
 
 /// Öffentlich erreichbare Adresse? (Nicht-Admins dürfen keine Geräte im Heimnetz ansprechen)
+/// Öffentlich erreichbar (dieselbe Prüfung wie beim Paperless-Import)
 pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_documentation() || o[0] == 0 || (o[0] == 100 && (64..128).contains(&o[1])) || o[0] >= 240)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            !(v6.is_loopback() || v6.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
-        }
-    }
+    crate::net::check_ip(ip, false).is_ok()
 }
 
 async fn connect(state: &AppState, acc: &Account) -> anyhow::Result<Imap> {
@@ -734,6 +734,10 @@ async fn connect(state: &AppState, acc: &Account) -> anyhow::Result<Imap> {
         .collect();
     if addrs.is_empty() {
         bail!("Server „{host}“ nicht gefunden");
+    }
+    // Auch für Administratoren nie: Cloud-Metadaten, Link-Local, Multicast …
+    if let Some(e) = addrs.iter().find_map(|a| crate::net::check_ip(a.ip(), true).err()) {
+        bail!("{e}");
     }
     if !is_admin && addrs.iter().any(|a| !is_public(a.ip())) {
         bail!("Nur öffentlich erreichbare Mailserver sind erlaubt – Server im Heimnetz kann nur ein Administrator eintragen");
@@ -991,8 +995,9 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
             continue;
         }
         // 2. Ganze E-Mail (ohne sie als gelesen zu markieren)
+        let _slot = BODY_SLOTS.acquire().await?;
         let raw = {
-            let mut stream = s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?;
+            let mut stream = s.uid_fetch(uid.to_string(), BODY_LIMITED.as_str()).await?;
             let mut raw = None;
             while let Some(f) = stream.next().await {
                 let f = f?;
@@ -1005,6 +1010,11 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
                 None => continue,
             }
         };
+        if raw.len() > MAX_MAIL_BYTES as usize {
+            record(state, &acc.id, &rule.id, &key, &subject, &from, "failed", 0, "E-Mail größer als 50 MB").await?;
+            sqlx::query("UPDATE mail_processed SET attempts = 3 WHERE account_id = ? AND rule_id = ? AND msg_key = ?").bind(&acc.id).bind(&rule.id).bind(&key).execute(&state.db).await?;
+            continue;
+        }
         let outcome = consume(state, acc, rule, &tags, &raw).await;
         match outcome {
             Ok(None) => {

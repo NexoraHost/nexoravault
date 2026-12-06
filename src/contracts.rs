@@ -351,7 +351,7 @@ pub fn with_status(c: ContractRow, today: NaiveDate) -> Value {
     v
 }
 
-const COLS: &str = "id, space_id, title, provider, provider_address, category, contract_number, customer_number, amount_cents, billing_interval, start_date, initial_term_months, renewal_mode, renewal_months, notice_value, notice_unit, cancelled_on, ends_on, remind_days, notes, created_at, updated_at";
+pub const COLS: &str = "id, space_id, title, provider, provider_address, category, contract_number, customer_number, amount_cents, billing_interval, start_date, initial_term_months, renewal_mode, renewal_months, notice_value, notice_unit, cancelled_on, ends_on, remind_days, notes, created_at, updated_at";
 
 /// Alle Verträge in Bereichen des Nutzers (optional nur einer).
 pub async fn load_for_user(state: &AppState, user_id: &str, space: Option<&str>) -> ApiResult<Vec<ContractRow>> {
@@ -485,8 +485,14 @@ async fn save_links(state: &AppState, id: &str, space: &str, docs: &[String]) ->
     Ok(())
 }
 
-pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(mut b): Json<Body>) -> ApiResult<Json<Value>> {
+pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(b): Json<Body>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &b.space_id, Role::Editor).await?;
+    let id = insert(&state, b, Some(&user.id)).await?;
+    Ok(Json(json!({"id": id})))
+}
+
+/// Vertrag speichern (Rechte prüft der Aufrufer). `user` = None: automatisch angelegt.
+pub async fn insert(state: &AppState, mut b: Body, user: Option<&str>) -> ApiResult<String> {
     validate(&mut b)?;
     let id = new_id();
     sqlx::query(
@@ -517,9 +523,9 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(mut b
     .bind(now())
     .execute(&state.db)
     .await?;
-    save_links(&state, &id, &b.space_id, &b.document_ids).await?;
-    crate::audit::log(&state.db, Some(&user.id), Some(&b.space_id), "contract.create", &id, "").await;
-    Ok(Json(json!({"id": id})))
+    save_links(state, &id, &b.space_id, &b.document_ids).await?;
+    crate::audit::log(&state.db, user, Some(&b.space_id), if user.is_some() { "contract.create" } else { "contract.auto" }, &id, &b.title).await;
+    Ok(id)
 }
 
 pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(mut b): Json<Body>) -> ApiResult<Json<Value>> {

@@ -467,6 +467,7 @@ const NOTICE_ICON = {
   missing: <FileQuestion className="size-4 text-warn" />,
   price: <TrendingUp className="size-4 text-bad" />,
   similar: <CopyIcon className="size-4 text-accent" />,
+  contract_price: <TrendingUp className="size-4 text-warn" />,
 };
 
 /** Hinweise: fehlende Dokumente, Preiserhöhungen, doppelte Scans */

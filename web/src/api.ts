@@ -342,7 +342,7 @@ export interface Suggestion {
 
 export interface Notice {
   key: string
-  kind: 'missing' | 'price' | 'similar'
+  kind: 'missing' | 'price' | 'similar' | 'contract_price'
   space_id: string
   title: string
   detail: string
@@ -362,6 +362,7 @@ export interface Features {
   suggest: boolean
   update_check: boolean
   auto_detect: boolean
+  auto_contract: boolean
   doc_types: boolean
   paper: boolean
   power: 'auto' | 'eco' | 'normal'

@@ -941,6 +941,9 @@ const ACTIONS: Record<string, string> = {
   "document.update": "geändert",
   "document.delete": "gelöscht",
   "contract.create": "Vertrag angelegt",
+  "contract.auto": "Vertrag automatisch angelegt",
+  "contract.link": "Brief automatisch beim Vertrag abgelegt",
+  "contract.price": "Vertragsbetrag aus Brief übernommen",
   "contract.update": "Vertrag geändert",
   "contract.delete": "Vertrag gelöscht",
   "member.set": "Mitglied/Rolle gesetzt",
@@ -2295,6 +2298,11 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
     key: "suggest",
     title: "Zu erledigen: Verträge und Aufgaben vorschlagen",
     text: "Findet in Briefen, was zu tun ist (bezahlen, unterschreiben, Unterlagen einreichen, antworten, Termine), erkennt Verträge und Kündigungsbestätigungen und schlägt sie auf der Übersicht vor – ein Klick trägt sie ein. Braucht „Angaben automatisch erkennen“.",
+  },
+  {
+    key: "auto_contract",
+    title: "Eindeutige Verträge gleich anlegen",
+    text: "Ist ein Dokument ganz sicher ein Vertrag (Vertrag, Versicherungsschein, Vertragsbestätigung mit Nummer, Beginn, Laufzeit oder Frist), wird der Vertrag mit allen Angaben aus dem Brief sofort angelegt – samt Kündigungsfrist und Erinnerung. Gibt es beim Anbieter schon einen Vertrag mit derselben Nummer, wird das Dokument nur dort abgelegt. Braucht „Zu erledigen“.",
   },
   {
     key: "missing",

@@ -2,7 +2,7 @@
 //! herunterladen oder als QR-Code ausdrucken – damit niemand seine Dokumente verliert.
 
 use crate::{
-    auth::{client_ip, verify_password, AdminUser},
+    auth::{client_ip, AdminUser},
     error::{bad, ApiResult},
     state::{now, AppState},
 };
@@ -38,7 +38,7 @@ pub async fn reveal(
     let ip = client_ip(&state, &addr, &headers);
     crate::auth::check_attempts(&state, &ip).await?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&admin.id).fetch_one(&state.db).await?;
-    if !verify_password(&b.password, &hash) {
+    if !crate::auth::verify_password_async(&b.password, &hash).await {
         crate::auth::note_failure(&state, &ip).await;
         return Err(bad("Passwort stimmt nicht"));
     }

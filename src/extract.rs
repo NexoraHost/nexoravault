@@ -56,6 +56,10 @@ pub struct Extracted {
     /// Vertragsart (Kategorie wie bei Verträgen), nur bei Verträgen
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
+    /// Eindeutig ein Vertrag (Vertragsurkunde, Versicherungsschein, Vertragsbestätigung mit
+    /// mehreren Vertragsangaben) – dann wird er gleich angelegt
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contract_sure: bool,
     /// Vertragsende, z. B. aus einer Kündigungsbestätigung („zum 31.03.2027“)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_date: Option<String>,
@@ -426,8 +430,32 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
         if e.category == "versicherung" {
             e.product = crate::contracts::insurance_product(&head).unwrap_or_default().to_string();
         }
+        e.contract_sure = contract_sure(&e, &head.to_lowercase(), contract_doc || insurance);
     }
     e
+}
+
+/// Ganz sicher ein Vertrag? Das Dokument muss sich selbst als Vertrag ausweisen (Überschrift,
+/// Versicherungsschein, Vertragsbestätigung/-zusammenfassung) und mindestens zwei echte
+/// Vertragsangaben enthalten. Rechnungen, Mahnungen und Kündigungen zählen nie.
+fn contract_sure(e: &Extracted, head: &str, strong: bool) -> bool {
+    static DOC: OnceLock<Regex> = OnceLock::new();
+    static NOT: OnceLock<Regex> = OnceLock::new();
+    let doc = re(&DOC, r"(?m)^\s*ihre?\s+(?:neue[rs]?\s+)?[\w-]*(?:vertrag|versicherung)\s*$|vertragsbest[äa]tigung|auftragsbest[äa]tigung|vertragszusammenfassung|vertragsunterlagen|vertragsübersicht|versicherungsschein|\bpolice\b|willkommen bei|ihr neuer vertrag|ihr vertrag (?:ist|wurde) (?:abgeschlossen|aktiviert)");
+    let not = re(&NOT, r"k[üu]ndigungsbest[äa]tigung|best[äa]tigung (?:ihrer|der) k[üu]ndigung|ihre k[üu]ndigung|\bmahnung|zahlungserinnerung|rechnungsnummer|rechnung nr|\brechnung\s*\n|beitragsanpassung");
+    if !(strong || doc.is_match(head)) || not.is_match(head) || e.end_date.is_some() {
+        return false;
+    }
+    let facts = [
+        !e.contract_number.is_empty(),
+        e.start_date.is_some(),
+        e.term_months.is_some(),
+        e.notice_value.is_some(),
+        e.renewal_months.is_some() || e.renewal_open,
+        !e.main_due.is_empty(),
+        e.amount_cents.is_some() && !e.interval.is_empty(),
+    ];
+    facts.iter().filter(|f| **f).count() >= 2
 }
 
 /// Vertragsende in Kündigungsbestätigungen: „zum 31.03.2027“, „endet am …“, „Vertragsende: …“
@@ -621,6 +649,13 @@ mod tests {
         assert_eq!(e.renewal_months, Some(12));
         assert_eq!((e.notice_value, e.notice_unit.as_str()), (Some(3), "months"));
         assert_eq!(e.amount_cents, Some(2999));
+        assert!(e.contract_sure);
+        // Rechnung zum Vertrag, Kündigungsbestätigung, bloße Erwähnung: nicht sicher
+        assert!(!extract("Ihr Mobilfunkvertrag\nRechnung Nr. 4711\nVertragsnummer: MF-99812\nMindestlaufzeit 24 Monate\nKündigungsfrist 3 Monate\nGesamtbetrag 29,99 €", None).contract_sure);
+        assert!(!extract("Kündigungsbestätigung\nIhr Mobilfunkvertrag\nVertragsnummer: MF-99812\nIhr Vertrag endet am 31.03.2027.\nMindestlaufzeit 24 Monate", None).contract_sure);
+        assert!(!extract("Sehr geehrte Kundin,\nwir informieren Sie über neue Tarife. Mindestlaufzeit 24 Monate, Kündigungsfrist 1 Monat.", None).contract_sure);
+        // Vertragsurkunde
+        assert!(extract("Mietvertrag\nzwischen Herrn A. Vermieter und Frau B. Mieterin\n§ 1 Mietbeginn: 01.02.2025\nDas Mietverhältnis läuft auf unbestimmte Zeit. Kündigungsfrist 3 Monate.\nMiete monatlich 850,00 €", None).contract_sure);
         let open = extract("Laufzeit: 1 Jahr, danach auf unbestimmte Zeit. Kündigungsfrist: 1 Monat", None);
         assert_eq!(open.term_months, Some(12));
         assert!(open.renewal_open);

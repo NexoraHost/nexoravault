@@ -95,6 +95,16 @@ pub fn hash_password(password: &str) -> anyhow::Result<String> {
     Ok(Argon2::default().hash_password(password.as_bytes(), &salt).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
 }
 
+/// Höchstens vier Passwortprüfungen gleichzeitig, und nicht auf den Webserver-Threads –
+/// eine Flut von Anmeldeversuchen soll den Rest nicht lahmlegen.
+static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+pub async fn verify_password_async(password: &str, hash: &str) -> bool {
+    let Ok(_slot) = HASH_SLOTS.acquire().await else { return false };
+    let (p, h) = (password.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || verify_password(&p, &h)).await.unwrap_or(false)
+}
+
 pub fn verify_password(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
@@ -176,9 +186,10 @@ pub fn client_ip(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> St
     };
     if from_proxy {
         let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
-        // X-Real-IP setzt der Proxy selbst; bei X-Forwarded-For zählt der letzte Eintrag
-        // (den hat unser Proxy angehängt – alles davor kann der Client erfunden haben).
-        let candidate = get("x-real-ip").map(|v| v.trim().to_string()).or_else(|| get("x-forwarded-for").and_then(|v| v.rsplit(',').next()).map(|v| v.trim().to_string()));
+        // Bei X-Forwarded-For zählt der letzte Eintrag (den hat unser Proxy angehängt – alles
+        // davor kann der Client erfunden haben). X-Real-IP nur, wenn es den nicht gibt: Manche
+        // Proxys reichen ein vom Client mitgeschicktes X-Real-IP unverändert durch.
+        let candidate = get("x-forwarded-for").and_then(|v| v.rsplit(',').next()).map(|v| v.trim().to_string()).or_else(|| get("x-real-ip").map(|v| v.trim().to_string()));
         if let Some(ip) = candidate.and_then(|v| v.parse::<std::net::IpAddr>().ok()) {
             return ip.to_string();
         }
@@ -191,17 +202,35 @@ const MAX_ACCOUNT_ATTEMPTS: u32 = 20;
 /// Obergrenze der gemerkten Einträge (Speicher)
 const MAX_TRACKED: usize = 100_000;
 
+/// IPv6-Adressen zählen je /64-Netz (so viele Adressen hat jeder Anschluss)
+fn attempt_key(key: &str) -> String {
+    match key.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        _ => key.to_string(),
+    }
+}
+
 pub async fn check_attempts(state: &AppState, key: &str) -> ApiResult<()> {
+    let key = &attempt_key(key);
     let mut map = state.login_attempts.lock().await;
     map.retain(|_, (_, t)| t.elapsed().as_secs() < ATTEMPT_WINDOW_SECS);
     let limit = if key.starts_with("user:") { MAX_ACCOUNT_ATTEMPTS } else { MAX_ATTEMPTS };
     if map.get(key).is_some_and(|(n, _)| *n >= limit) {
         return Err(ApiError::TooManyRequests);
     }
+    // Liste voll (Flut von Versuchen): Neue Schlüssel werden nicht mehr einzeln gezählt –
+    // dann gilt der gemeinsame Zähler, sonst wäre die Sperre einfach ausgehebelt.
+    if map.len() >= MAX_TRACKED && !map.contains_key(key) && map.get("overflow").is_some_and(|(n, _)| *n >= MAX_ATTEMPTS) {
+        return Err(ApiError::TooManyRequests);
+    }
     Ok(())
 }
 
 pub async fn note_failure(state: &AppState, key: &str) {
+    let key = &attempt_key(key);
     let mut map = state.login_attempts.lock().await;
     if map.len() >= MAX_TRACKED && !map.contains_key(key) {
         // Flut von Versuchen: alle neuen Schlüssel teilen sich einen Zähler
@@ -258,9 +287,9 @@ pub async fn login(
         .await?;
     // Auch bei unbekanntem Nutzer hashen, damit die Antwortzeit nichts verrät.
     let ok = match &row {
-        Some((_, hash, false)) => verify_password(&body.password, hash),
+        Some((_, hash, false)) => verify_password_async(&body.password, hash).await,
         _ => {
-            let _ = verify_password(&body.password, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$0000000000000000000000000000000000000000000");
+            let _ = verify_password_async(&body.password, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$0000000000000000000000000000000000000000000").await;
             false
         }
     };
@@ -291,9 +320,22 @@ pub async fn logout_others(State(state): State<AppState>, user: CurrentUser, hea
 }
 
 /// Legt einen Nutzer samt eigenem Bereich „Privat“ an.
+/// Eine E-Mail-Adresse gehört höchstens einem Konto (man meldet sich auch mit ihr an).
+pub async fn email_free(state: &AppState, email: &str, except: &str) -> ApiResult<()> {
+    if email.is_empty() {
+        return Ok(());
+    }
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id <> ? AND email <> '' AND lower(email) = lower(?))").bind(except).bind(email).fetch_one(&state.db).await?;
+    if taken {
+        return Err(ApiError::Conflict("Diese E-Mail-Adresse gehört schon zu einem anderen Konto".into()));
+    }
+    Ok(())
+}
+
 pub async fn create_user(state: &AppState, username: &str, email: &str, password: &str, is_admin: bool) -> ApiResult<String> {
     validate_username(username)?;
     validate_password(password)?;
+    email_free(state, email.trim(), "").await?;
     let id = new_id();
     let mut tx = state.db.begin().await?;
     sqlx::query("INSERT INTO users (id, username, email, display_name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")

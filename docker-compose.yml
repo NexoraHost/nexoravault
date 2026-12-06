@@ -11,6 +11,8 @@ services:
       # (Docker umgeht sonst die Firewall und stellt den Port direkt ins Internet.)
       - "127.0.0.1:8090:8090"
     environment:
+      # Hinter HTTPS unbedingt auf die https://-Adresse ändern: Erst dann ist das Anmelde-Cookie
+      # nur über HTTPS gültig („Secure“) und der Browser bleibt bei HTTPS (HSTS).
       NV_PUBLIC_URL: "http://localhost:8090"
       # Zeitzone des Servers: Uhrzeiten, Fristen und der Nachtmodus richten sich danach
       TZ: "Europe/Berlin"
@@ -20,6 +22,7 @@ services:
       NV_ENCRYPTION: "true"
       # Hinter einem Reverse-Proxy (Caddy, nginx, Traefik): echte Client-IP übernehmen.
       # Nur aktivieren, wenn der Port wirklich nur für den Proxy erreichbar ist (wie oben).
+      # Der Proxy muss X-Forwarded-For anhängen (Caddy, nginx mit proxy_add_x_forwarded_for, Traefik tun das).
       NV_TRUST_PROXY: "true"
       # Update per Knopfdruck (Einstellungen → Über & Update) über den Dienst „updater“ unten.
       # Den geheimen Token legt NexoraVault selbst an (data/update-token) – nichts einzutragen.

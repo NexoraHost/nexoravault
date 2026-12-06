@@ -80,6 +80,32 @@ export default function ContractEdit() {
         api<{ document: { id: string; title: string; has_thumb: boolean; doc_date: string | null } }>(`/documents/${doc}`)
           .then((d) => setDocs([d.document]))
           .catch(() => {})
+        // Alles, was im Dokument steht, vom Server ausfüllen lassen (auch Anschrift des Anbieters)
+        api<Partial<Contract>>(`/documents/${doc}/contract-draft`)
+          .then((d) =>
+            setForm((prev) => {
+              if (!prev) return prev
+              const n: Form = { ...prev }
+              const text = (k: 'title' | 'provider' | 'provider_address' | 'contract_number' | 'customer_number') => {
+                const v = d[k]
+                if (typeof v === 'string' && v.trim()) n[k] = v
+              }
+              ;(['title', 'provider', 'provider_address', 'contract_number', 'customer_number'] as const).forEach(text)
+              if (d.category && d.category in CATEGORIES) n.category = d.category
+              if (d.amount_cents && d.amount_cents > 0) {
+                n.amount = (d.amount_cents / 100).toFixed(2).replace('.', ',')
+                if (d.billing_interval) n.billing_interval = d.billing_interval
+              }
+              if (d.start_date) n.start_date = d.start_date
+              if (d.initial_term_months) n.initial_term_months = d.initial_term_months
+              if (d.renewal_mode) n.renewal_mode = d.renewal_mode
+              if (d.renewal_months) n.renewal_months = d.renewal_months
+              if (d.notice_value) n.notice_value = d.notice_value
+              if (d.notice_unit) n.notice_unit = d.notice_unit
+              return n
+            }),
+          )
+          .catch(() => {})
       }
       setForm(f)
       return

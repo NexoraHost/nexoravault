@@ -230,13 +230,17 @@ pub async fn remove_member(State(state): State<AppState>, user: CurrentUser, Pat
 // Farbe, Regel und Löschen wirken in allen eigenen Bereichen. Bereiche anderer, in denen man nur
 // mitarbeitet, bekommen die eigenen Tags nicht.
 
-/// Die anderen Bereiche, die mit `space` gleiche Tags haben: alle, die `user` gehören – aber nur,
-/// wenn `space` selbst ihm gehört.
+/// Die anderen Bereiche, die mit `space` gleiche Tags haben: nur Bereiche, in denen `user`
+/// ganz allein ist – und nur, wenn er auch in `space` allein ist. Sobald jemand anderes Mitglied
+/// ist (auch ungefragt hinzugefügt), fließt nichts mehr hinein oder heraus: Absendernamen aus
+/// privaten Bereichen dürfen nie in geteilten Bereichen auftauchen.
 pub async fn tag_siblings(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiResult<Vec<String>> {
     Ok(sqlx::query_scalar(
         "SELECT m.space_id FROM space_members m
          WHERE m.user_id = ?1 AND m.role = 'owner' AND m.space_id <> ?2
-           AND EXISTS (SELECT 1 FROM space_members o WHERE o.space_id = ?2 AND o.user_id = ?1 AND o.role = 'owner')",
+           AND (SELECT COUNT(*) FROM space_members x WHERE x.space_id = m.space_id) = 1
+           AND EXISTS (SELECT 1 FROM space_members o WHERE o.space_id = ?2 AND o.user_id = ?1 AND o.role = 'owner')
+           AND (SELECT COUNT(*) FROM space_members y WHERE y.space_id = ?2) = 1",
     )
     .bind(user)
     .bind(space)
@@ -254,9 +258,11 @@ struct TagDef {
     is_inbox: bool,
 }
 
-/// Tags und Absender gelten in allen eigenen Bereichen
+/// Nur Tags gelten in allen eigenen (allein genutzten) Bereichen. Absender bleiben in ihrem
+/// Bereich: Namen wie Arzt, Anwalt oder Inkasso sollen nie in einen anderen Bereich wandern,
+/// der später vielleicht geteilt wird.
 fn shared(meta: Meta) -> bool {
-    matches!(meta, Meta::Tags | Meta::Correspondents)
+    matches!(meta, Meta::Tags)
 }
 
 async fn tag_def(db: &sqlx::SqlitePool, meta: Meta, id: &str) -> ApiResult<Option<TagDef>> {
@@ -338,7 +344,7 @@ async fn copy_tags_into(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiRe
     let defs: Vec<TagDef> = sqlx::query_as(
         "SELECT t.name, t.color, t.match_algo, t.match_text, t.match_insensitive, t.is_inbox FROM tags t
          JOIN space_members m ON m.space_id = t.space_id AND m.user_id = ? AND m.role = 'owner'
-         WHERE t.space_id <> ? ORDER BY t.rowid",
+         WHERE t.space_id <> ? AND (SELECT COUNT(*) FROM space_members x WHERE x.space_id = t.space_id) = 1 ORDER BY t.rowid",
     )
     .bind(user)
     .bind(space)
@@ -352,28 +358,6 @@ async fn copy_tags_into(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiRe
                 .bind(&d.match_text)
                 .bind(d.match_insensitive)
                 .bind(d.is_inbox)
-                .bind(&id)
-                .execute(db)
-                .await?;
-        }
-    }
-    // Absender genauso
-    let defs: Vec<TagDef> = sqlx::query_as(
-        "SELECT c.name, '' AS color, c.match_algo, c.match_text, c.match_insensitive, 0 AS is_inbox FROM correspondents c
-         JOIN space_members m ON m.space_id = c.space_id AND m.user_id = ? AND m.role = 'owner'
-         WHERE c.space_id <> ? ORDER BY c.rowid",
-    )
-    .bind(user)
-    .bind(space)
-    .fetch_all(db)
-    .await?;
-    for d in defs {
-        let (id, created) = insert_row(db, space, Meta::Correspondents, &d.name, None).await?;
-        if created {
-            sqlx::query("UPDATE correspondents SET match_algo = ?, match_text = ?, match_insensitive = ? WHERE id = ?")
-                .bind(&d.match_algo)
-                .bind(&d.match_text)
-                .bind(d.match_insensitive)
                 .bind(&id)
                 .execute(db)
                 .await?;

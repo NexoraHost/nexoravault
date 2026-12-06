@@ -283,6 +283,50 @@ fn same_company_ignores_ocr_accents() {
     assert!(same_company("Telefönica Germany GmbH & Co. OHG", "Telefónica Germany GmbH & Co. OHG"));
 }
 
+/// Postanschrift des Absenders aus dem Briefkopf, Absenderzeile oder Fußzeile:
+/// „Telekom Deutschland GmbH · Landgrabenweg 151 · 53227 Bonn“ → „Landgrabenweg 151\n53227 Bonn“.
+/// Gesucht wird nur in Zeilen mit dem Namen des Absenders (und den drei darunter) –
+/// die eigene Anschrift im Adressfeld wird so nie genommen.
+pub fn sender_address(text: &str, provider: &str) -> Option<String> {
+    static STREET: OnceLock<Regex> = OnceLock::new();
+    static ZIP: OnceLock<Regex> = OnceLock::new();
+    static SPLIT: OnceLock<Regex> = OnceLock::new();
+    let street = re(
+        &STREET,
+        r"(?i)^(?:postfach\s+\d[\d ]{1,9}|[\p{L}][\p{L}.\- ]{1,40}?(?:stra(?:ß|ss)e|str\.|weg|platz|allee|ring|gasse|damm|ufer|chaussee|markt|park|hof|pfad|steig|berg|feld|kamp)\s*\d{1,4}\s?[a-z]?(?:\s*[-–/]\s*\d{1,4}[a-z]?)?)$",
+    );
+    let zip = re(&ZIP, r"^\d{5}\s+\p{Lu}[\p{L} .()/\-]{1,40}$");
+    let split = re(&SPLIT, r"\s*(?:[·•|,;]|\s[-–]\s)\s*");
+    let key: String = provider
+        .split(|c: char| !c.is_alphanumeric() && c != '&')
+        .find(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3)?
+        .to_lowercase();
+    let text = crate::ocrfix::clean(text);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let pick = |parts: &[&str]| -> Option<String> {
+        let s = parts.iter().position(|p| street.is_match(p))?;
+        let z = parts[s + 1..].iter().find(|p| zip.is_match(p))?;
+        Some(format!("{}\n{}", parts[s], z))
+    };
+    // Erst Kopf (40 Zeilen), dann Fußzeile (letzte 25)
+    let head = 0..lines.len().min(40);
+    let foot = lines.len().saturating_sub(25).max(head.end)..lines.len();
+    for i in head.chain(foot) {
+        if !lines[i].to_lowercase().contains(&key) {
+            continue;
+        }
+        let one: Vec<&str> = split.split(lines[i]).map(str::trim).filter(|p| !p.is_empty()).collect();
+        if let Some(a) = pick(&one) {
+            return Some(a);
+        }
+        let below: Vec<&str> = lines[i + 1..lines.len().min(i + 4)].iter().flat_map(|l| split.split(l)).map(str::trim).filter(|p| !p.is_empty()).collect();
+        if let Some(a) = pick(&below) {
+            return Some(a);
+        }
+    }
+    None
+}
+
 /// Dokumentart aus Überschrift und Anfang des Textes. Spezielle Arten zuerst
 /// („Mahnung“ steht oft neben „Rechnung“, gemeint ist aber die Mahnung).
 pub fn doc_type(title: &str, text: &str, kind: &str) -> Option<&'static str> {
@@ -321,6 +365,18 @@ pub fn doc_type(title: &str, text: &str, kind: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn address_of_sender() {
+        let t = "Telekom Deutschland GmbH · Landgrabenweg 151 · 53227 Bonn\nHerrn\nMax Muster\nHauptstraße 5\n12345 Musterstadt\nIhr Mobilfunkvertrag";
+        assert_eq!(super::sender_address(t, "Telekom Deutschland GmbH").as_deref(), Some("Landgrabenweg 151\n53227 Bonn"));
+        let t = "Allianz Versicherungs-AG\nKundenservice\nKöniginstraße 28\n80802 München\n\nMax Muster\nHauptstraße 5\n12345 Musterstadt";
+        assert_eq!(super::sender_address(t, "Allianz Versicherungs-AG").as_deref(), Some("Königinstraße 28\n80802 München"));
+        let t = "Max Muster\nHauptstraße 5\n12345 Musterstadt\nVertrag\n…\nStadtwerke Musterstadt GmbH, Postfach 1234, 12300 Musterstadt";
+        assert_eq!(super::sender_address(t, "Stadtwerke Musterstadt").as_deref(), Some("Postfach 1234\n12300 Musterstadt"));
+        // Nur die eigene Anschrift: nichts
+        assert_eq!(super::sender_address("Max Muster\nHauptstraße 5\n12345 Musterstadt\nTelekom", "Telekom"), None);
+    }
+
     use super::*;
 
     #[test]

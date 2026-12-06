@@ -39,6 +39,8 @@ mod views;
 mod web;
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod sectest;
 
 use anyhow::Context;
 use axum::{
@@ -338,6 +340,7 @@ fn router(state: AppState) -> Router {
         .route("/settings/features", get(features::get).put(features::put))
         .route("/notices", get(smart::list))
         .route("/suggestions", get(suggest::list))
+        .route("/documents/{id}/contract-draft", get(suggest::document_draft))
         .route("/suggestions/accept", post(suggest::accept))
         .route("/notices/dismiss", post(smart::dismiss))
         .route("/import/paperless", post(paperless::start))

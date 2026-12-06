@@ -121,6 +121,11 @@ pub async fn start(State(state): State<AppState>, user: CurrentUser, Json(b): Js
     if running {
         return Err(ApiError::Conflict("In diesen Bereich läuft schon ein Import".into()));
     }
+    // Ein Import hält große Dateien im Speicher: auf der ganzen Installation höchstens zwei gleichzeitig
+    let all: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM import_jobs WHERE status = 'running'").fetch_one(&state.db).await?;
+    if all >= 2 {
+        return Err(ApiError::Conflict("Gerade laufen schon zwei Importe – bitte warte, bis einer fertig ist".into()));
+    }
     let client = Client::new(&b.url, &b.token, user.is_admin).await?;
     let probe = client.json("/api/documents/?page_size=1").await.map_err(|e| bad(format!("Verbindung zu Paperless fehlgeschlagen: {}", crate::net::explain(&e))))?;
     let total = probe["count"].as_i64().ok_or_else(|| bad("Das sieht nicht nach Paperless-ngx aus (keine Dokumentenliste)"))?;

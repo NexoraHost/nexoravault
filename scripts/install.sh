@@ -209,17 +209,23 @@ EOF
 # systemd startet daraufhin dieses Skript als root. Es installiert ausschließlich eine NEUERE,
 # offizielle Version aus den GitHub-Releases (Prüfsummen werden kontrolliert).
 install -d -m 0755 /usr/local/lib/nexoravault
+# Rückmeldung (Status, Protokoll) schreibt root nur in einen eigenen Ordner, der root gehört –
+# nie in den Datenordner des Dienstes: dort könnte ein Symlink root auf fremde Dateien umlenken.
+install -d -m 0755 -o root -g root /var/lib/nexoravault-update
 cat > /usr/local/lib/nexoravault/update.sh <<'UPDATE_SH'
 #!/bin/bash
 set -uo pipefail
 DATA=/var/lib/nexoravault
+OUT=/var/lib/nexoravault-update
 REQ="$DATA/update-request"
-STATUS="$DATA/update-status"
-LOG="$DATA/update.log"
+STATUS="$OUT/status"
+LOG="$OUT/update.log"
 [ -f "$REQ" ] || exit 0
+if [ -L "$REQ" ]; then rm -f "$REQ"; exit 1; fi
 WANT="$(head -c 32 "$REQ" | tr -cd '0-9.')"
 rm -f "$REQ"
-status() { printf '%s\n' "$*" > "$STATUS.tmp" && chown nexoravault:nexoravault "$STATUS.tmp" && chmod 0600 "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"; }
+install -d -m 0755 -o root -g root "$OUT"
+status() { local t; t="$(mktemp "$OUT/.status.XXXXXX")" && printf '%s\n' "$*" > "$t" && chmod 0644 "$t" && mv -f "$t" "$STATUS"; }
 [[ "$WANT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { status "failed Ungültige Version"; exit 1; }
 CUR="$(/usr/local/bin/nexoravault version 2>/dev/null | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1)"
 if [ "$CUR" = "$WANT" ] || [ "$(printf '%s\n%s\n' "$CUR" "$WANT" | sort -V | tail -1)" != "$WANT" ]; then
@@ -228,7 +234,7 @@ fi
 status "running $WANT"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 BASE="https://github.com/nexorahost/nexoravault/releases/download/v$WANT"
-: > "$LOG"; chown nexoravault:nexoravault "$LOG"; chmod 0600 "$LOG"
+: > "$LOG"; chmod 0644 "$LOG"
 if curl -fsSL "$BASE/install.sh" -o "$TMP/install.sh" >>"$LOG" 2>&1 \
   && curl -fsSL "$BASE/SHA256SUMS" -o "$TMP/SHA256SUMS" >>"$LOG" 2>&1 \
   && (cd "$TMP" && grep ' install.sh$' SHA256SUMS | sha256sum -c --quiet -) >>"$LOG" 2>&1 \

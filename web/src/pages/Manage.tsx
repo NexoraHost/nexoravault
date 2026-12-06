@@ -36,8 +36,8 @@ export default function Manage() {
     <>
       <PageHeader title="Verwalten" subtitle={docTypes ? 'Tags, Absender und Dokumentarten – und wann NexoraVault sie automatisch vergibt.' : 'Tags und Absender – und wann NexoraVault sie automatisch vergibt.'} />
       <div className="max-w-4xl space-y-4">
-        {/* Alles gilt ohnehin in allen eigenen Bereichen → keine Bereichsauswahl nötig */}
-        {kinds.every((k) => k.id === 'tags' || k.id === 'correspondents') && spaces.every((s) => s.role === 'owner') ? null : picker}
+        {/* Nur Tags gelten in allen allein genutzten Bereichen → sonst Bereich wählen */}
+        {kinds.every((k) => k.id === 'tags') && spaces.every((s) => s.role === 'owner' && s.members === 1) ? null : picker}
         <div className="grid grid-cols-2 gap-1 rounded-lg border border-line p-1 sm:flex">
           {kinds.map((k) => (
             <button
@@ -63,13 +63,11 @@ export default function Manage() {
             title={current.label}
             subtitle={
               shown === 'tags'
-                ? space.role === 'owner'
-                  ? 'Gelten in allen deinen Bereichen – einmal anlegen reicht'
-                  : 'Gehören zu diesem geteilten Bereich'
+                ? space.role === 'owner' && space.members === 1
+                  ? 'Gelten in allen Bereichen, die nur dir gehören – einmal anlegen reicht'
+                  : 'Gehören nur zu diesem geteilten Bereich'
                 : shown === 'correspondents'
-                  ? space.role === 'owner'
-                    ? 'Gelten in allen deinen Bereichen – einmal anlegen reicht'
-                    : 'Gehören zu diesem geteilten Bereich'
+                  ? 'Gehören nur zu diesem Bereich'
                 : shown === 'paths'
                   ? 'Nur für den Ablage-Ordner: abweichender Ordner für bestimmte Dokumente. Ohne Eintrag gilt der Ordner-Aufbau des Bereichs.'
                   : undefined
@@ -82,7 +80,7 @@ export default function Manage() {
               reload()
             }}
             canEdit={canEdit}
-            everywhere={(shown === 'tags' || shown === 'correspondents') && space.role === 'owner'}
+            everywhere={shown === 'tags' && space.role === 'owner' && space.members === 1}
           />
         )}
       </div>

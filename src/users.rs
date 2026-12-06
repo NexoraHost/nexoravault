@@ -1,7 +1,7 @@
 //! Eigenes Konto und Nutzerverwaltung (Admin).
 
 use crate::{
-    auth::{create_user, hash_password, validate_password, verify_password, AdminUser, CurrentUser},
+    auth::{create_user, hash_password, validate_password, AdminUser, CurrentUser},
     crypto::{random_token, sha256_hex},
     error::{bad, ApiError, ApiResult},
     state::AppState,
@@ -54,6 +54,7 @@ pub async fn update_me(State(state): State<AppState>, user: CurrentUser, Json(b)
     if !b.email.is_empty() && !b.email.contains('@') {
         return Err(bad("Ungültige E-Mail-Adresse"));
     }
+    crate::auth::email_free(&state, b.email.trim(), &user.id).await?;
     sqlx::query("UPDATE users SET display_name = ?, email = ?, full_name = ?, address = ?, notify_email = ? WHERE id = ?")
         .bind(b.display_name.trim())
         .bind(b.email.trim())
@@ -73,8 +74,12 @@ pub struct PasswordBody {
 }
 
 pub async fn change_password(State(state): State<AppState>, user: CurrentUser, headers: axum::http::HeaderMap, Json(b): Json<PasswordBody>) -> ApiResult<Json<Value>> {
+    // Auch mit fremder Sitzung (offenes Gerät) soll niemand das Passwort durchprobieren können
+    let key = format!("pw:{}", user.id);
+    crate::auth::check_attempts(&state, &key).await?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
-    if !verify_password(&b.current, &hash) {
+    if !crate::auth::verify_password_async(&b.current, &hash).await {
+        crate::auth::note_failure(&state, &key).await;
         return Err(bad("Das aktuelle Passwort stimmt nicht"));
     }
     validate_password(&b.new)?;

@@ -18,7 +18,7 @@ use crate::{
     state::{now, AppState},
 };
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     Json,
 };
 use chrono::{Datelike, Days, NaiveDate};
@@ -46,6 +46,11 @@ pub struct Suggestion {
     /// Was angelegt würde (zum Anpassen vor dem Anlegen)
     pub draft: Value,
 }
+
+const DOC_SELECT: &str = "SELECT d.id, d.space_id, d.title, d.correspondent_id, c.name AS correspondent, t.name AS doc_type, d.doc_date, d.added_at, d.extracted,
+                EXISTS(SELECT 1 FROM contract_documents x WHERE x.document_id = d.id) AS has_contract,
+                EXISTS(SELECT 1 FROM deadlines f WHERE f.document_id = d.id) AS has_deadline
+         FROM documents d LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN doc_types t ON t.id = d.doc_type_id";
 
 #[derive(sqlx::FromRow)]
 struct Doc {
@@ -206,6 +211,171 @@ fn contract_draft(d: &Doc, ex: &Extracted) -> Value {
     })
 }
 
+/// Anschrift des Anbieters aus dem Brief ergänzen (für das Kündigungsschreiben)
+fn add_address(draft: &mut Value, text: &str) {
+    let provider = draft["provider"].as_str().unwrap_or("").to_string();
+    if let Some(a) = crate::detect::sender_address(text, &provider).filter(|_| !provider.is_empty()) {
+        draft["provider_address"] = json!(a);
+    }
+}
+
+async fn load_doc(state: &AppState, id: &str) -> anyhow::Result<Option<(Doc, String)>> {
+    let d: Option<Doc> = sqlx::query_as(&format!("{DOC_SELECT} WHERE d.id = ?")).bind(id).fetch_optional(&state.db).await?;
+    let Some(d) = d else { return Ok(None) };
+    let text: String = sqlx::query_scalar("SELECT content FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
+    Ok(Some((d, text)))
+}
+
+/// Vertrag aus einem Dokument vorausfüllen: alles, was im Brief steht (Formular „Vertrag anlegen“)
+pub async fn document_draft(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (d, text) = load_doc(&state, &id).await.map_err(ApiError::Internal)?.ok_or(ApiError::NotFound)?;
+    require_space(&state, &user, &d.space_id, Role::Viewer).await?;
+    let ex: Extracted = serde_json::from_str(&d.extracted).unwrap_or_default();
+    let mut draft = contract_draft(&d, &ex);
+    add_address(&mut draft, &text);
+    Ok(Json(draft))
+}
+
+/// Nach dem Lesen eines Dokuments, ohne Klick:
+/// - **Zuordnen:** Steht im Brief die Vertragsnummer eines vorhandenen Vertrags (oder eine
+///   Kundennummer, die nur ein Vertrag hat), wird er dort abgelegt. Steht ein neuer regelmäßiger
+///   Betrag drin (Preisanpassung, Beitragsrechnung), wird der Vertrag angepasst und es gibt einen
+///   Hinweis auf der Übersicht.
+/// - **Anlegen:** Eindeutige Verträge werden gleich angelegt.
+///
+/// Passiert je Dokument höchstens einmal – wer die Zuordnung löst oder den Vertrag löscht,
+/// bekommt sie nicht erneut. Bei gleichem Anbieter ohne passende Nummer wird nicht geraten.
+pub async fn auto_contract(state: &AppState, doc_id: &str) -> anyhow::Result<Option<String>> {
+    let f = crate::features::load(state).await;
+    if !(f.extract && f.suggest) {
+        return Ok(None);
+    }
+    let Some((d, text)) = load_doc(state, doc_id).await? else { return Ok(None) };
+    let ex: Extracted = serde_json::from_str(&d.extracted).unwrap_or_default();
+    // Kündigungen nicht: dafür gibt es den Vorschlag „Kündigung bestätigt“
+    if d.has_contract || is_cancellation(&d, &ex) {
+        return Ok(None);
+    }
+    let similar: bool = sqlx::query_scalar("SELECT similar_to IS NOT NULL FROM documents WHERE id = ?").bind(doc_id).fetch_one(&state.db).await?;
+    let (mark, link_mark) = (format!("autocontract:{doc_id}"), format!("autolink:{doc_id}"));
+    let done: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key IN (?, ?, ?))")
+        .bind(&mark)
+        .bind(&link_mark)
+        .bind(format!("contract:{doc_id}"))
+        .fetch_one(&state.db)
+        .await?;
+    if similar || done {
+        return Ok(None);
+    }
+    let contracts: Vec<ContractRow> = sqlx::query_as(&format!("SELECT {} FROM contracts WHERE space_id = ?", contracts::COLS)).bind(&d.space_id).fetch_all(&state.db).await?;
+    if let Some(c) = matching_contract(&contracts, &ex) {
+        sqlx::query("INSERT OR IGNORE INTO contract_documents (contract_id, document_id) VALUES (?, ?)").bind(&c.id).bind(doc_id).execute(&state.db).await?;
+        sqlx::query("INSERT OR IGNORE INTO notices_dismissed (key, space_id, at) VALUES (?, ?, ?)").bind(&link_mark).bind(&d.space_id).bind(now()).execute(&state.db).await?;
+        crate::audit::log(&state.db, None, Some(&d.space_id), "contract.link", &c.id, &d.title).await;
+        update_price(state, c, &d, &ex).await?;
+        return Ok(None);
+    }
+    if !(f.auto_contract && ex.kind == "contract" && ex.contract_sure) || d.correspondent.as_deref().unwrap_or("").is_empty() {
+        return Ok(None);
+    }
+    // Gleicher Anbieter, aber ohne passende Nummer: unklar, ob derselbe Vertrag – nicht raten
+    if let Some(c) = find_contract(&contracts, &d, &ex) {
+        if ex.contract_number.is_empty() || c.contract_number.is_empty() {
+            return Ok(None);
+        }
+    }
+    let mut draft = contract_draft(&d, &ex);
+    add_address(&mut draft, &text);
+    draft["notes"] = json!(format!("Automatisch angelegt aus „{}“ – bitte kurz prüfen.", d.title));
+    let body = serde_json::from_value(draft)?;
+    let id = contracts::insert(state, body, None).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    sqlx::query("INSERT OR IGNORE INTO notices_dismissed (key, space_id, at) VALUES (?, ?, ?)").bind(&mark).bind(&d.space_id).bind(now()).execute(&state.db).await?;
+    link_earlier(state, &id, &d.space_id, &ex.contract_number).await?;
+    Ok(Some(id))
+}
+
+/// Briefe mit derselben Vertragsnummer, die schon vor dem Vertrag da waren (oder gleichzeitig
+/// gelesen wurden), auch beim neuen Vertrag ablegen.
+async fn link_earlier(state: &AppState, contract: &str, space: &str, number: &str) -> anyhow::Result<()> {
+    if number.is_empty() {
+        return Ok(());
+    }
+    let docs: Vec<Doc> = sqlx::query_as(&format!("{DOC_SELECT} WHERE d.space_id = ? AND d.similar_to IS NULL AND d.extracted LIKE '%contract_number%'")).bind(space).fetch_all(&state.db).await?;
+    for o in docs {
+        let ex: Extracted = serde_json::from_str(&o.extracted).unwrap_or_default();
+        let key = format!("autolink:{}", o.id);
+        if o.has_contract || !same_number(&ex.contract_number, number) || is_cancellation(&o, &ex) {
+            continue;
+        }
+        let done: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(&key).fetch_one(&state.db).await?;
+        if done {
+            continue;
+        }
+        sqlx::query("INSERT OR IGNORE INTO contract_documents (contract_id, document_id) VALUES (?, ?)").bind(contract).bind(&o.id).execute(&state.db).await?;
+        sqlx::query("INSERT OR IGNORE INTO notices_dismissed (key, space_id, at) VALUES (?, ?, ?)").bind(&key).bind(space).bind(now()).execute(&state.db).await?;
+        // Ein schon vorhandener neuerer Brief mit anderem Betrag (z. B. Beitragsrechnung) zählt
+        let c: ContractRow = sqlx::query_as(&format!("SELECT {} FROM contracts WHERE id = ?", contracts::COLS)).bind(contract).fetch_one(&state.db).await?;
+        update_price(state, &c, &o, &ex).await?;
+    }
+    Ok(())
+}
+
+/// Vertrag, zu dem ein Brief sicher gehört: gleiche Vertragsnummer – oder eine Kundennummer,
+/// die genau ein Vertrag im Bereich hat.
+fn matching_contract<'a>(contracts: &'a [ContractRow], ex: &Extracted) -> Option<&'a ContractRow> {
+    if !ex.contract_number.is_empty() {
+        let hits: Vec<&ContractRow> = contracts.iter().filter(|c| same_number(&c.contract_number, &ex.contract_number)).collect();
+        if let [one] = hits.as_slice() {
+            return Some(one);
+        }
+    }
+    if !ex.customer_number.is_empty() {
+        let hits: Vec<&ContractRow> = contracts.iter().filter(|c| same_number(&c.customer_number, &ex.customer_number)).collect();
+        if let [one] = hits.as_slice() {
+            return Some(one);
+        }
+    }
+    None
+}
+
+/// Neuer regelmäßiger Betrag im Brief (gleiche Zahlweise wie der Vertrag, und der Brief ist der
+/// neueste zum Vertrag): Vertrag anpassen, im Vertrag vermerken, Hinweis auf der Übersicht.
+/// Unplausible Sprünge (Lesefehler) werden nicht übernommen.
+async fn update_price(state: &AppState, c: &ContractRow, d: &Doc, ex: &Extracted) -> anyhow::Result<()> {
+    let Some(new) = ex.amount_cents.filter(|a| *a > 0) else { return Ok(()) };
+    if ex.interval.is_empty() || ex.interval != c.billing_interval || c.amount_cents <= 0 || new == c.amount_cents {
+        // Vertrag ohne Betrag: einfach ergänzen
+        if c.amount_cents <= 0 && !ex.interval.is_empty() {
+            sqlx::query("UPDATE contracts SET amount_cents = ?, billing_interval = ?, updated_at = ? WHERE id = ?").bind(new).bind(&ex.interval).bind(now()).bind(&c.id).execute(&state.db).await?;
+        }
+        return Ok(());
+    }
+    if new * 2 < c.amount_cents || new > c.amount_cents * 2 {
+        return Ok(());
+    }
+    // Nur der neueste Brief zählt (alte Beitragsrechnungen beim Nachscannen ändern nichts)
+    let newer: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM contract_documents x JOIN documents o ON o.id = x.document_id
+         WHERE x.contract_id = ? AND o.id <> ? AND COALESCE(o.doc_date, substr(o.added_at, 1, 10)) > COALESCE(?, substr(?, 1, 10)))",
+    )
+    .bind(&c.id)
+    .bind(&d.id)
+    .bind(&d.doc_date)
+    .bind(&d.added_at)
+    .fetch_one(&state.db)
+    .await?;
+    if newer {
+        return Ok(());
+    }
+    let when = d.doc_date.as_deref().map(de).unwrap_or_else(|| "jetzt".into());
+    let line = format!("{when}: Betrag von {} auf {} geändert (laut „{}“)", eur(c.amount_cents), eur(new), d.title);
+    let notes = if c.notes.trim().is_empty() { line.clone() } else { format!("{}\n{line}", c.notes.trim_end()) };
+    sqlx::query("UPDATE contracts SET amount_cents = ?, notes = ?, updated_at = ? WHERE id = ?").bind(new).bind(notes.chars().take(20_000).collect::<String>()).bind(now()).bind(&c.id).execute(&state.db).await?;
+    let detail = json!({"title": c.title, "old": c.amount_cents, "new": new, "interval": c.billing_interval, "document_id": d.id, "date": d.doc_date}).to_string();
+    crate::audit::log(&state.db, None, Some(&d.space_id), "contract.price", &c.id, &detail).await;
+    Ok(())
+}
+
 /// Letzter Tag „MM-DD“ an oder vor `base` (für die Hauptfälligkeit)
 fn last_occurrence(mmdd: &str, base: NaiveDate) -> Option<NaiveDate> {
     let (m, d) = mmdd.split_once('-')?;
@@ -330,16 +500,13 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
         return Ok(Vec::new());
     }
     let today = contracts::today();
-    let docs: Vec<Doc> = sqlx::query_as(
-        "SELECT d.id, d.space_id, d.title, d.correspondent_id, c.name AS correspondent, t.name AS doc_type, d.doc_date, d.added_at, d.extracted,
-                EXISTS(SELECT 1 FROM contract_documents x WHERE x.document_id = d.id) AS has_contract,
-                EXISTS(SELECT 1 FROM deadlines f WHERE f.document_id = d.id) AS has_deadline
-         FROM documents d LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN doc_types t ON t.id = d.doc_type_id
+    let docs: Vec<Doc> = sqlx::query_as(&format!(
+        "{DOC_SELECT}
          WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?) AND (? IS NULL OR d.space_id = ?)
            AND d.status = 'done' AND d.similar_to IS NULL AND d.extracted <> ''
            AND (d.extracted LIKE '%\"kind\":\"contract\"%' OR d.extracted LIKE '%\"end_date\"%' OR d.extracted LIKE '%\"due_date\"%' OR d.extracted LIKE '%\"action\"%')
-         ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) DESC, d.added_at DESC LIMIT 3000",
-    )
+         ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) DESC, d.added_at DESC LIMIT 3000"
+    ))
     .bind(user_id)
     .bind(space)
     .bind(space)
@@ -473,7 +640,10 @@ pub async fn accept(State(state): State<AppState>, user: CurrentUser, Json(b): J
     let space = s.space_id.clone();
     match s.kind {
         "contract" => {
-            let body = serde_json::from_value(s.draft.clone()).map_err(|e| bad(format!("Entwurf: {e}")))?;
+            let mut draft = s.draft.clone();
+            let text: String = sqlx::query_scalar("SELECT content FROM documents WHERE id = ?").bind(&s.document_id).fetch_optional(&state.db).await?.unwrap_or_default();
+            add_address(&mut draft, &text);
+            let body = serde_json::from_value(draft).map_err(|e| bad(format!("Entwurf: {e}")))?;
             let Json(r) = contracts::create(State(state.clone()), user, Json(body)).await?;
             Ok(Json(json!({"contract_id": r["id"]})))
         }

@@ -138,11 +138,16 @@ pub async fn overview(State(state): State<AppState>, user: CurrentUser, Query(q)
     .bind(&today)
     .fetch_all(&state.db)
     .await?;
-    // Alle Jahre zum Vergleich (Briefe mit Datum in der Zukunft zählen nicht)
+    // Jahre zum Vergleich: erst ab dem Jahr, in dem das erste Dokument ins Archiv kam (auch in
+    // Paperless) – ältere Briefe sind nachträglich eingescannte Unterlagen (Geburtsurkunde,
+    // alte Verträge) und sagen nichts darüber, wie viel Post noch auf Papier kommt.
+    // Nur Jahre mit Dokumenten; Briefe mit Datum in der Zukunft zählen nicht.
     let years: Vec<(String, i64, i64)> = sqlx::query_as(&format!(
         "SELECT substr({WHEN}, 1, 4) AS y, COALESCE(SUM({PAPER}), 0), COUNT(*)
          FROM documents d WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?1) AND (?2 IS NULL OR d.space_id = ?2) AND {WHEN} <= ?3
-         GROUP BY y ORDER BY y"
+           AND substr({WHEN}, 1, 4) >= (SELECT MIN(substr(e.added_at, 1, 4)) FROM documents e
+                                        WHERE e.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?1) AND (?2 IS NULL OR e.space_id = ?2))
+         GROUP BY y HAVING COUNT(*) > 0 ORDER BY y"
     ))
     .bind(&user.id)
     .bind(&q.space)

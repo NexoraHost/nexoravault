@@ -106,15 +106,31 @@ fn request_file(state: &AppState) -> PathBuf {
     state.cfg.data_dir.join("update-request")
 }
 
+/// Hier schreibt das Update-Skript (root) seine Rückmeldung hin – nicht in den Datenordner.
+const ROOT_OUT: &str = "/var/lib/nexoravault-update";
+
+/// Die neuere von zwei Dateien lesen (eigene „queued“-Meldung oder die des Update-Skripts;
+/// ältere Update-Skripte schreiben noch in den Datenordner).
+fn newest(a: PathBuf, b: PathBuf) -> String {
+    let age = |p: &PathBuf| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
+    let pick = match (age(&a), age(&b)) {
+        (Some(x), Some(y)) => if x >= y { a } else { b },
+        (Some(_), None) => a,
+        (None, Some(_)) => b,
+        (None, None) => return String::new(),
+    };
+    std::fs::read_to_string(pick).unwrap_or_default()
+}
+
 /// Rückmeldung des Update-Dienstes: „running 0.3.0“, „done 0.3.0“, „failed <Grund>“
 fn job(state: &AppState) -> Value {
-    let raw = std::fs::read_to_string(state.cfg.data_dir.join("update-status")).unwrap_or_default();
+    let raw = newest(PathBuf::from(ROOT_OUT).join("status"), state.cfg.data_dir.join("update-status"));
     let (status, detail) = raw.trim().split_once(' ').unwrap_or((raw.trim(), ""));
     if status.is_empty() {
         return Value::Null;
     }
     let pending = request_file(state).exists();
-    let log: String = std::fs::read_to_string(state.cfg.data_dir.join("update.log")).unwrap_or_default();
+    let log = newest(PathBuf::from(ROOT_OUT).join("update.log"), state.cfg.data_dir.join("update.log"));
     let tail: Vec<&str> = log.lines().rev().take(15).collect();
     json!({
         "status": if pending { "queued" } else { status },

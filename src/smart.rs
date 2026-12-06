@@ -101,7 +101,7 @@ pub async fn find_similar(db: &sqlx::SqlitePool, space: &str, id: &str, hash: i6
 #[derive(Debug, Clone, Serialize)]
 pub struct Notice {
     pub key: String,
-    /// missing | price | similar
+    /// missing | price | similar | contract_price
     pub kind: &'static str,
     pub space_id: String,
     pub title: String,
@@ -236,7 +236,7 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
     }
     if f.similar {
         let rows: Vec<(String, String, String, Option<String>, String, Option<String>)> = sqlx::query_as(
-            "SELECT d.id, d.space_id, d.title, d.doc_date, o.title, o.doc_date FROM documents d JOIN documents o ON o.id = d.similar_to
+            "SELECT d.id, d.space_id, d.title, d.doc_date, o.title, o.doc_date FROM documents d JOIN documents o ON o.id = d.similar_to AND o.space_id = d.space_id
              WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?) AND (? IS NULL OR d.space_id = ?)",
         )
         .bind(user_id)
@@ -256,6 +256,37 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
                 date: date.unwrap_or_default(),
             });
         }
+    }
+    // Vertrag hat einen neuen Betrag bekommen (aus einem Brief übernommen, letzte 60 Tage)
+    let changes: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT a.id, a.space_id, a.detail, a.at FROM audit_log a JOIN contracts c ON c.id = a.target AND c.space_id = a.space_id
+         WHERE a.action = 'contract.price' AND a.at >= ? AND a.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?) AND (? IS NULL OR a.space_id = ?)",
+    )
+    .bind((chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    .bind(user_id)
+    .bind(space)
+    .bind(space)
+    .fetch_all(&state.db)
+    .await?;
+    for (aid, space_id, detail, at) in changes {
+        let Ok(v) = serde_json::from_str::<Value>(&detail) else { continue };
+        let (old, new) = (v["old"].as_i64().unwrap_or(0), v["new"].as_i64().unwrap_or(0));
+        let per = match v["interval"].as_str().unwrap_or("") {
+            "yearly" => " im Jahr",
+            "quarterly" => " im Quartal",
+            "halfyearly" => " im Halbjahr",
+            _ => " im Monat",
+        };
+        let pct = if old > 0 { ((new - old) as f64 / old as f64 * 100.0).round() as i64 } else { 0 };
+        out.push(Notice {
+            key: format!("cprice:{aid}"),
+            kind: "contract_price",
+            space_id,
+            title: format!("{}: {} {} %", v["title"].as_str().unwrap_or("Vertrag"), if new > old { "teurer um" } else { "günstiger um" }, pct.abs()),
+            detail: format!("Bisher {}{per}, jetzt {}{per} – im Vertrag schon eingetragen. Lohnt sich ein Wechsel oder eine Kündigung?", eur(old), eur(new)),
+            document_id: v["document_id"].as_str().unwrap_or("").to_string(),
+            date: v["date"].as_str().map(String::from).unwrap_or_else(|| at.chars().take(10).collect()),
+        });
     }
     if !out.is_empty() {
         let dismissed: HashSet<String> = sqlx::query_scalar("SELECT key FROM notices_dismissed WHERE space_id IN (SELECT space_id FROM space_members WHERE user_id = ?)")
@@ -290,8 +321,24 @@ pub struct DismissBody {
 
 pub async fn dismiss(State(state): State<AppState>, user: CurrentUser, Json(b): Json<DismissBody>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &b.space_id, Role::Editor).await?;
-    if b.key.len() > 200 || !["missing:", "price:", "similar:", "contract:", "task:"].iter().any(|p| b.key.starts_with(p)) {
+    if b.key.len() > 200 || !["missing:", "price:", "similar:", "contract:", "task:", "cprice:"].iter().any(|p| b.key.starts_with(p)) {
         return Err(bad("Unbekannter Hinweis"));
+    }
+    // Hinweise zu einem Dokument: nur, wenn das Dokument in diesem Bereich liegt (sonst könnte
+    // man Hinweise und automatische Verträge in fremden Bereichen abschalten)
+    for p in ["similar:", "contract:", "task:"] {
+        if let Some(doc) = b.key.strip_prefix(p) {
+            let here: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ? AND space_id = ?)").bind(doc).bind(&b.space_id).fetch_one(&state.db).await?;
+            if !here {
+                return Err(crate::error::ApiError::NotFound);
+            }
+        }
+    }
+    if let Some(aid) = b.key.strip_prefix("cprice:") {
+        let here: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE id = ? AND space_id = ?)").bind(aid.parse::<i64>().unwrap_or(-1)).bind(&b.space_id).fetch_one(&state.db).await?;
+        if !here {
+            return Err(crate::error::ApiError::NotFound);
+        }
     }
     // „Doppelt?“ wegklicken heißt: ist kein Duplikat → Verknüpfung lösen (nur im eigenen Bereich)
     if let Some(id) = b.key.strip_prefix("similar:") {

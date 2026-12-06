@@ -52,6 +52,9 @@ pub struct Features {
     /// „Zu erledigen“: Verträge, Kündigungen und Aufgaben in Dokumenten erkennen und vorschlagen
     #[serde(default = "yes")]
     pub suggest: bool,
+    /// Eindeutige Verträge (Vertragsurkunde, Versicherungsschein, Vertragsbestätigung) gleich anlegen
+    #[serde(default = "yes")]
+    pub auto_contract: bool,
     /// Absender und Dokumentart selbst aus dem Text erkennen und bei Bedarf neu anlegen
     #[serde(default = "yes")]
     pub auto_detect: bool,

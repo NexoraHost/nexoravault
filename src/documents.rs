@@ -558,6 +558,9 @@ pub async fn access(state: &AppState, user: &CurrentUser, id: &str, min: Role) -
     Ok((space, role))
 }
 
+/// Höchstens vier Dateien gleichzeitig im Speicher (alle Uploads zusammen)
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 pub async fn upload(State(state): State<AppState>, user: CurrentUser, mut mp: Multipart) -> ApiResult<Json<Value>> {
     let mut space: Option<String> = None;
     let mut results = Vec::new();
@@ -571,9 +574,10 @@ pub async fn upload(State(state): State<AppState>, user: CurrentUser, mut mp: Mu
             Some("file") => {
                 let space = space.clone().ok_or_else(|| bad("space_id muss vor den Dateien kommen"))?;
                 let name = field.file_name().unwrap_or("dokument").to_string();
+                let _slot = UPLOAD_SLOTS.acquire().await.map_err(anyhow::Error::from)?;
                 let data = field.bytes().await.map_err(|e| bad(format!("{name}: {e}")))?;
                 let source = if name.starts_with("scan-") { "mobile" } else { "upload" };
-                match ingest(&state, &space, Some(&user.id), &name, data.to_vec(), NewDoc { source, ..Default::default() }).await? {
+                match ingest(&state, &space, Some(&user.id), &name, Vec::from(data), NewDoc { source, ..Default::default() }).await? {
                     Ingested::Created(id) => {
                         crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.upload", &id, &name).await;
                         results.push(json!({"name": name, "id": id, "duplicate": false}));
@@ -774,6 +778,8 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
         // Verknüpfungen in den alten Bereich lösen
         sqlx::query("DELETE FROM contract_documents WHERE document_id = ?").bind(&id).execute(&mut *tx).await?;
         sqlx::query("UPDATE deadlines SET document_id = NULL WHERE document_id = ? AND space_id <> ?").bind(&id).bind(&target).execute(&mut *tx).await?;
+        // „Doppelt?“-Verweise über Bereichsgrenzen lösen (in beide Richtungen)
+        sqlx::query("UPDATE documents SET similar_to = NULL WHERE id = ? OR similar_to = ?").bind(&id).bind(&id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     reindex(&state.db, &id).await?;
@@ -836,7 +842,10 @@ pub async fn file(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     crate::audit::log(&state.db, Some(&user.id), Some(&space), if download { "document.download" } else { "document.view" }, &id, "").await;
     let mut res = Response::new(Body::from(data));
     let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    // Was nicht angezeigt wird, kommt als neutrale Datei: sonst ließe sich eine hochgeladene
+    // .js-Datei von dieser Adresse als Skript laden (z. B. über eine künftige Lücke).
+    let sent_type = if safe_inline(&mime) { mime.as_str() } else { "application/octet-stream" };
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(sent_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&disposition(if download { "attachment" } else { "inline" }, &name)).unwrap_or(HeaderValue::from_static("attachment")));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     // Kein Skript aus hochgeladenen Dateien. PDFs ohne `sandbox`, sonst zeigt Chrome sie nicht an.
