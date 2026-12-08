@@ -386,7 +386,7 @@ async fn load(state: &AppState, user: &CurrentUser, id: &str, min: Role) -> ApiR
 pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (c, role) = load(&state, &user, &id, Role::Viewer).await?;
     let docs: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT d.id, d.title, d.doc_date, d.has_thumb FROM documents d JOIN contract_documents x ON x.document_id = d.id WHERE x.contract_id = ? ORDER BY COALESCE(d.doc_date, d.added_at) DESC",
+        "SELECT d.id, d.title, d.doc_date, d.has_thumb FROM documents d JOIN contract_documents x ON x.document_id = d.id WHERE x.contract_id = ? AND d.space_id <> 'trash' ORDER BY COALESCE(d.doc_date, d.added_at) DESC",
     )
     .bind(&id)
     .fetch_all(&state.db)

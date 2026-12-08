@@ -83,7 +83,7 @@ async fn worker(state: AppState, slot: usize) {
         };
         let next: Option<(String, String, bool)> = sqlx::query_as(
             "UPDATE documents SET status = 'processing', attempts = attempts + 1, needs_ocr = 0
-             WHERE id = (SELECT id FROM documents WHERE status = 'pending' OR (needs_ocr = 1 AND status = 'done' AND (? OR added_at < ? OR ocr_force = 1)) ORDER BY status = 'pending' DESC, added_at LIMIT 1)
+             WHERE id = (SELECT id FROM documents WHERE space_id <> 'trash' AND (status = 'pending' OR (needs_ocr = 1 AND status = 'done' AND (? OR added_at < ? OR ocr_force = 1))) ORDER BY status = 'pending' DESC, added_at LIMIT 1)
              RETURNING id, added_at, ocr_force",
         )
         .bind(allowed)

@@ -13,6 +13,8 @@ import Deadlines from './pages/Deadlines'
 import Settings from './pages/Settings'
 import Scan from './pages/Scan'
 import Manage from './pages/Manage'
+import Trash from './pages/Trash'
+import Shares from './pages/Shares'
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
@@ -279,6 +281,8 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <Route path="/deadlines" element={<Deadlines />} />
               <Route path="/deadlines/:id" element={<Deadlines />} />
               <Route path="/scan" element={<Scan />} />
+              <Route path="/trash" element={<Trash />} />
+              <Route path="/shares" element={<Shares />} />
               <Route path="/manage" element={<Manage />} />
               <Route path="/settings/*" element={<Settings />} />
               <Route path="*" element={<Navigate to="/" replace />} />

@@ -270,7 +270,7 @@ pub async fn get(State(state): State<AppState>, _u: CurrentUser) -> ApiResult<Js
         "ocr": {
             "busy_percent": cpu_busy(),
             "allowed_now": ocr_allowed_now(&f),
-            "waiting": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1").fetch_one(&state.db).await.unwrap_or(0),
+            "waiting": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1 AND space_id <> 'trash'").fetch_one(&state.db).await.unwrap_or(0),
         },
     })))
 }

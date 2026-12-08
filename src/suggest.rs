@@ -471,6 +471,19 @@ fn task(d: &Doc, ex: &Extracted, today: NaiveDate) -> Option<(String, NaiveDate,
             return Some((title, date, "other", remind, notes.join("\n")));
         }
     }
+    // Ausweis, Reisepass, TÜV: früh erinnern, auch wenn es noch Jahre hin ist
+    if let Some(exp) = parse(&ex.expiry).filter(|x| *x >= today) {
+        let (what, remind, hint) = match ex.expiry_kind.as_str() {
+            "id_card" => ("Personalausweis läuft ab", 90, "Neuen Ausweis rechtzeitig beim Bürgeramt beantragen – die Herstellung dauert einige Wochen."),
+            "passport" => ("Reisepass läuft ab", 120, "Neuen Pass rechtzeitig beantragen – vor Reisen an Einreiseregeln denken (oft 6 Monate Restgültigkeit)."),
+            "tuev" => ("TÜV / Hauptuntersuchung fällig", 30, "Termin bei TÜV, DEKRA, GTÜ oder KÜS vereinbaren."),
+            _ => ("", 0, ""),
+        };
+        if !what.is_empty() {
+            // Schlichter Titel – das Dokument (z. B. der Ausweis-Scan) hängt an der Frist
+            return Some((what.to_string(), exp, "renewal", remind, hint.to_string()));
+        }
+    }
     let due = parse(&ex.due_date).filter(|x| in_window(*x))?;
     match ex.due_kind.as_str() {
         "payment" if !ex.paid => {
@@ -492,6 +505,31 @@ fn task(d: &Doc, ex: &Extracted, today: NaiveDate) -> Option<(String, NaiveDate,
 fn is_cancellation(d: &Doc, ex: &Extracted) -> bool {
     let t = format!("{} {}", d.doc_type.clone().unwrap_or_default(), d.title).to_lowercase();
     t.contains("kündigung") || (ex.end_date.is_some() && ex.kind != "contract")
+}
+
+/// Einmalig: Ablaufdaten auch in schon vorhandenen Ausweis-, Pass- und TÜV-Dokumenten erkennen.
+pub async fn backfill_expiry_once(state: &AppState) {
+    let done: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'expiry_backfill_v1')").fetch_one(&state.db).await.unwrap_or(true);
+    if done {
+        return;
+    }
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, content, extracted FROM documents WHERE space_id <> 'trash'
+           AND (content LIKE '%ausweis%' OR content LIKE '%reisepass%' OR content LIKE '%passport%' OR content LIKE '%hauptuntersuchung%')",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for (id, content, extracted) in rows {
+        let Some((kind, date)) = crate::extract::expiry(&content) else { continue };
+        let mut ex: Extracted = extracted.as_deref().filter(|s| !s.is_empty()).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        ex.expiry_kind = kind.to_string();
+        ex.expiry = Some(date.to_string());
+        if let Ok(json) = serde_json::to_string(&ex) {
+            let _ = sqlx::query("UPDATE documents SET extracted = ? WHERE id = ?").bind(json).bind(&id).execute(&state.db).await;
+        }
+    }
+    let _ = sqlx::query("INSERT OR IGNORE INTO settings (key, value) VALUES ('expiry_backfill_v1', '1')").execute(&state.db).await;
 }
 
 pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> anyhow::Result<Vec<Suggestion>> {
@@ -732,6 +770,10 @@ mod tests {
         let ex = crate::extract::extract("Bitte unterschreiben Sie den Vertrag und senden ihn bis zum 15.01.2027 an uns zurück.", Some("2026-12-01"));
         let (title, date, ..) = task(&doc(Some("Bank"), &ex), &ex, today).unwrap();
         assert_eq!((title.as_str(), date.to_string().as_str()), ("Unterschreiben und zurücksenden: Bank", "2027-01-15"));
+        // Personalausweis: Ablauf in Jahren – trotzdem vorschlagen, früh erinnern
+        let ex = crate::extract::extract("PERSONALAUSWEIS / IDENTITY CARD\nGültig bis / Date of expiry\n21.04.2031", None);
+        let (title, date, kind, remind, _) = task(&doc(None, &ex), &ex, today).unwrap();
+        assert_eq!((title.as_str(), date.to_string().as_str(), kind, remind), ("Personalausweis läuft ab", "2031-04-21", "renewal", 90));
     }
 
     #[test]

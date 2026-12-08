@@ -34,6 +34,8 @@ mod stats;
 mod storage;
 mod suggest;
 mod users;
+mod share;
+mod trash;
 mod update;
 mod views;
 mod web;
@@ -46,7 +48,7 @@ use anyhow::Context;
 use axum::{
     extract::{DefaultBodyLimit, State},
     middleware,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use state::{AppState, Config};
@@ -174,6 +176,7 @@ async fn run() -> anyhow::Result<()> {
     auth::prepare_setup_code(&state).await?;
     storage::upgrade_legacy(&state).await?;
     contracts::recategorize_once(&state).await;
+    suggest::backfill_expiry_once(&state).await;
 
     tokio::spawn(process::run(state.clone()));
     tokio::spawn(mail::reminder_loop(state.clone()));
@@ -231,6 +234,8 @@ async fn housekeeping(state: AppState) {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(730)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let _ = sqlx::query("DELETE FROM reminders_sent WHERE sent_at < ?").bind(&cutoff).execute(&state.db).await;
         let _ = sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(&cutoff).execute(&state.db).await;
+        trash::expire(&state).await;
+        share::expire(&state).await;
         // Alter Arbeitsordner früherer Versionen (lag im Datenverzeichnis)
         let _ = tokio::fs::remove_dir_all(state.cfg.data_dir.join("tmp")).await;
         // Suchindex schrittweise zusammenfassen (schneller, kleiner) und Statistik auffrischen
@@ -314,6 +319,13 @@ fn router(state: AppState) -> Router {
         .route("/documents", get(documents::list).post(documents::upload).layer(DefaultBodyLimit::max(max)))
         .route("/documents/bulk", post(documents::bulk))
         .route("/documents/{id}", get(documents::get).put(documents::update).delete(documents::delete))
+        .route("/shares", get(share::list).post(share::create))
+        .route("/shares/addresses", get(share::addresses_api))
+        .route("/shares/{id}", delete(share::delete))
+        .route("/trash", get(trash::list))
+        .route("/trash/empty", post(trash::empty))
+        .route("/trash/{id}", delete(trash::delete))
+        .route("/trash/{id}/restore", post(trash::restore))
         .route("/documents/{id}/file", get(documents::file))
         .route("/documents/{id}/thumb", get(documents::thumb))
         .route("/documents/{id}/reprocess", post(documents::reprocess))
@@ -351,6 +363,8 @@ fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/calendar/{file}", get(deadlines::ics))
+        .route("/s/{token}", get(share::public_page).post(share::public_unlock))
+        .route("/s/{token}/d/{doc}", get(share::public_file))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(web::static_handler)
         .layer(middleware::from_fn(auth::csrf_guard))

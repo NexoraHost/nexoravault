@@ -36,6 +36,13 @@ export default function Scan() {
   const galRef = useRef<HTMLInputElement>(null)
   const editable = spaces.filter((s) => s.role !== 'viewer')
   const [pages, setPages] = useState<Page[]>([])
+  // Schutz vor versehentlichem Schließen/Neuladen mit noch nicht hochgeladenen Seiten
+  useEffect(() => {
+    if (!pages.length) return
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [pages.length])
   const [edit, setEdit] = useState<Edit | null>(null)
   const [queue, setQueue] = useState<File[]>([])
   const [filter, setFilter] = useState<Filter>(loadFilter)
@@ -126,9 +133,11 @@ export default function Scan() {
       const file = new File([pdf], `${clean || `Scan ${stamp}`}.pdf`, { type: 'application/pdf' })
       setBusy('Hochladen …')
       const ids = await uploadFiles([file], spaceId)
+      // Fehlgeschlagen oder abgebrochen: Seiten behalten, damit man es nochmal versuchen kann
+      if (!ids.length) return
       setPages([])
       setName('')
-      if (ids[0]) nav(`/documents/${ids[0]}`)
+      nav(`/documents/${ids[0]}`)
     } catch (e) {
       toast.error(e)
     } finally {

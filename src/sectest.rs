@@ -178,3 +178,155 @@ async fn ohne_csrf_header_wird_nichts_geaendert() {
     req.extensions_mut().insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
     assert_eq!(t.app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn papierkorb_versteckt_und_stellt_wieder_her() {
+    let t = T::new().await;
+    let (alice, a_cookie, a_priv) = t.user("alice").await;
+    let (_, m_cookie, _) = t.user("mallory").await;
+    let doc = t.doc(&a_priv, &alice, "rechnung.txt", b"Rechnung Nummer 4711").await;
+    let in_list = |v: &Value| v["items"].as_array().unwrap().iter().any(|d| d["id"] == json!(doc));
+
+    // Löschen → weg aus Liste und Zugriff, aber im eigenen Papierkorb
+    assert_eq!(t.call(&a_cookie, "DELETE", &format!("/documents/{doc}"), None, &[]).await.0, StatusCode::OK);
+    assert!(!in_list(&t.call(&a_cookie, "GET", "/documents?per_page=100", None, &[]).await.2));
+    assert!(!in_list(&t.call(&a_cookie, "GET", "/documents?per_page=100&q=4711", None, &[]).await.2));
+    assert_eq!(t.call(&a_cookie, "GET", &format!("/documents/{doc}/file"), None, &[]).await.0, StatusCode::NOT_FOUND);
+    let trash = t.call(&a_cookie, "GET", "/trash", None, &[]).await.2;
+    assert!(trash.as_array().unwrap().iter().any(|d| d["id"] == json!(doc)), "{trash}");
+
+    // Fremde sehen den Papierkorb nicht und können nichts wiederherstellen oder löschen
+    assert!(t.call(&m_cookie, "GET", "/trash", None, &[]).await.2.as_array().unwrap().is_empty());
+    assert_eq!(t.call(&m_cookie, "POST", &format!("/trash/{doc}/restore"), None, &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(t.call(&m_cookie, "DELETE", &format!("/trash/{doc}"), None, &[]).await.0, StatusCode::NOT_FOUND);
+
+    // Gleiche Datei neu hochladen geht; Wiederherstellen meldet dann den Doppelgänger
+    let again = t.doc(&a_priv, &alice, "rechnung.txt", b"Rechnung Nummer 4711").await;
+    assert_ne!(again, doc);
+    assert_eq!(t.call(&a_cookie, "POST", &format!("/trash/{doc}/restore"), None, &[]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(t.call(&a_cookie, "DELETE", &format!("/documents/{again}"), None, &[]).await.0, StatusCode::OK);
+    // Zweimal dieselbe Datei im Papierkorb: die ältere wird ersetzt
+    let trash = t.call(&a_cookie, "GET", "/trash", None, &[]).await.2;
+    assert_eq!(trash.as_array().unwrap().len(), 1, "{trash}");
+
+    // Wiederherstellen → wieder in der Liste und lesbar
+    assert_eq!(t.call(&a_cookie, "POST", &format!("/trash/{again}/restore"), None, &[]).await.0, StatusCode::OK);
+    assert!(t.call(&a_cookie, "GET", "/documents?per_page=100", None, &[]).await.2["items"].as_array().unwrap().iter().any(|d| d["id"] == json!(again)));
+    assert_eq!(t.call(&a_cookie, "GET", &format!("/documents/{again}/file"), None, &[]).await.0, StatusCode::OK);
+
+    // Endgültig löschen entfernt auch die Datei
+    assert_eq!(t.call(&a_cookie, "DELETE", &format!("/documents/{again}"), None, &[]).await.0, StatusCode::OK);
+    assert_eq!(t.call(&a_cookie, "POST", "/trash/empty", None, &[]).await.0, StatusCode::OK);
+    assert!(t.call(&a_cookie, "GET", "/trash", None, &[]).await.2.as_array().unwrap().is_empty());
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents").fetch_one(&t.state.db).await.unwrap();
+    assert_eq!(left, 0);
+    assert!(crate::storage::path(&t.state, &again, crate::storage::Variant::Original).map(|p| !p.exists()).unwrap_or(true));
+}
+
+#[tokio::test]
+async fn aufraeumen_entfernt_private_kopien_aus_geteilten_bereichen() {
+    let t = T::new().await;
+    let (alice, a_cookie, a_priv) = t.user("alice").await;
+    let (bob, _, _) = t.user("bob").await;
+    let fam = t.call(&a_cookie, "POST", "/spaces", Some(json!({"name": "Familie"})), &[]).await.2["id"].as_str().unwrap().to_string();
+    assert_eq!(t.call(&a_cookie, "PUT", &format!("/spaces/{fam}/members/{bob}"), Some(json!({"role": "editor"})), &[]).await.0, StatusCode::OK);
+    let db = &t.state.db;
+    let add = |space: &str, name: &str, id: &str| {
+        sqlx::query("INSERT INTO correspondents (id, space_id, name, match_algo, match_text, match_insensitive) VALUES (?, ?, ?, 'any', 'x', 1)")
+            .bind(id.to_string())
+            .bind(space.to_string())
+            .bind(name.to_string())
+    };
+    // Original privat, später kopiert in „Familie“ (so wie 0015 es tat)
+    add(&a_priv, "Dr. Geheim", "orig").execute(db).await.unwrap();
+    add(&fam, "Dr. Geheim", "copy").execute(db).await.unwrap();
+    // Kopie, die inzwischen benutzt wird → bleibt
+    add(&a_priv, "Hausarzt", "orig2").execute(db).await.unwrap();
+    add(&fam, "Hausarzt", "used").execute(db).await.unwrap();
+    let doc = t.doc(&fam, &alice, "a.txt", b"Befund").await;
+    sqlx::query("UPDATE documents SET correspondent_id = 'used' WHERE id = ?").bind(&doc).execute(db).await.unwrap();
+    // In „Familie“ zuerst angelegt (älter) → bleibt
+    add(&fam, "Stadtwerke", "famfirst").execute(db).await.unwrap();
+    add(&a_priv, "Stadtwerke", "privcopy").execute(db).await.unwrap();
+
+    sqlx::raw_sql(include_str!("../migrations/0017_private_names_cleanup.sql")).execute(db).await.unwrap();
+
+    let left: Vec<String> = sqlx::query_scalar("SELECT id FROM correspondents ORDER BY id").fetch_all(db).await.unwrap();
+    assert_eq!(left, vec!["famfirst", "orig", "orig2", "privcopy", "used"]);
+}
+
+impl T {
+    /// Öffentlicher Abruf ohne Anmeldung: (Status, Header, Text)
+    async fn raw(&self, method: &str, path: &str, cookie: Option<&str>, form: Option<&str>) -> (StatusCode, axum::http::HeaderMap, String) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        let mut req = match form {
+            Some(f) => req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(f.to_string())).unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        req.extensions_mut().insert(ConnectInfo("203.0.113.9:50000".parse::<SocketAddr>().unwrap()));
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let bytes = axum::body::to_bytes(res.into_body(), 10 * 1024 * 1024).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
+#[tokio::test]
+async fn teilen_links_nur_was_geteilt_wurde() {
+    let t = T::new().await;
+    let (alice, a_cookie, a_priv) = t.user("alice").await;
+    let (_, m_cookie, _) = t.user("mallory").await;
+    let shared = t.doc(&a_priv, &alice, "lohnsteuer.txt", b"Lohnsteuerbescheinigung 2026").await;
+    let secret = t.doc(&a_priv, &alice, "tagebuch.txt", b"Geheimes Tagebuch").await;
+
+    // Fremde dürfen fremde Dokumente nicht teilen
+    assert_eq!(t.call(&m_cookie, "POST", "/shares", Some(json!({"document_ids": [shared], "days": 7})), &[]).await.0, StatusCode::NOT_FOUND);
+
+    let (s, _, link) = t.call(&a_cookie, "POST", "/shares", Some(json!({"document_ids": [shared], "days": 7})), &[]).await;
+    assert_eq!(s, StatusCode::OK, "{link}");
+    let token = link["token"].as_str().unwrap().to_string();
+    let id = link["id"].as_str().unwrap().to_string();
+
+    // Ohne Anmeldung: Seite und Datei abrufbar, anderes Dokument nicht
+    let (s, _, html) = t.raw("GET", &format!("/s/{token}"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("lohnsteuer") && !html.contains("tagebuch"), "{html}");
+    let (s, _, body) = t.raw("GET", &format!("/s/{token}/d/{shared}?download=1"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, "Lohnsteuerbescheinigung 2026");
+    assert_eq!(t.raw("GET", &format!("/s/{token}/d/{secret}"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(t.raw("GET", "/s/falsch", None, None).await.0, StatusCode::NOT_FOUND);
+
+    // Zähler, und nur Alice sieht/beendet den Link
+    let mine = t.call(&a_cookie, "GET", &format!("/shares?document={shared}"), None, &[]).await.2;
+    assert_eq!(mine[0]["downloads"], json!(1));
+    assert_eq!(mine[0]["token"], json!(token));
+    assert!(t.call(&m_cookie, "GET", "/shares", None, &[]).await.2.as_array().unwrap().is_empty());
+    assert_eq!(t.call(&m_cookie, "DELETE", &format!("/shares/{id}"), None, &[]).await.0, StatusCode::NOT_FOUND);
+
+    // Im Papierkorb: nicht mehr abrufbar
+    t.call(&a_cookie, "DELETE", &format!("/documents/{shared}"), None, &[]).await;
+    assert_eq!(t.raw("GET", &format!("/s/{token}/d/{shared}"), None, None).await.0, StatusCode::NOT_FOUND);
+    t.call(&a_cookie, "POST", &format!("/trash/{shared}/restore"), None, &[]).await;
+
+    // Abgelaufen → 410
+    sqlx::query("UPDATE share_links SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?").bind(&id).execute(&t.state.db).await.unwrap();
+    assert_eq!(t.raw("GET", &format!("/s/{token}/d/{shared}"), None, None).await.0, StatusCode::GONE);
+
+    // Mit Passwort: erst nach Eingabe
+    let link = t.call(&a_cookie, "POST", "/shares", Some(json!({"document_ids": [shared], "days": 1, "password": "Steuer2026"})), &[]).await.2;
+    let token = link["token"].as_str().unwrap().to_string();
+    let (_, _, html) = t.raw("GET", &format!("/s/{token}"), None, None).await;
+    assert!(html.contains("Passwort") && !html.contains("lohnsteuer.txt"));
+    assert_eq!(t.raw("GET", &format!("/s/{token}/d/{shared}"), None, None).await.0, StatusCode::SEE_OTHER);
+    let (_, _, html) = t.raw("POST", &format!("/s/{token}"), None, Some("password=falsch")).await;
+    assert!(html.contains("stimmt nicht"));
+    let (s, h, _) = t.raw("POST", &format!("/s/{token}"), None, Some("password=Steuer2026")).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let cookie = h.get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+    let (s, _, body) = t.raw("GET", &format!("/s/{token}/d/{shared}"), Some(&cookie), None).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, "Lohnsteuerbescheinigung 2026"));
+}

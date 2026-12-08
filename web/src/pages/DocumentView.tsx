@@ -14,6 +14,7 @@ import {
   Handshake,
   ListPlus,
   Mail,
+  Link2,
   Moon,
   MoreHorizontal,
   Network,
@@ -76,6 +77,7 @@ import {
   SendModal,
   useFields,
 } from "../components/DocTools";
+import { ShareDialog } from "../components/ShareDialog";
 import { cx } from "../ui";
 import { DeadlineModal } from "./Deadlines";
 
@@ -109,7 +111,7 @@ export default function DocumentView() {
   >("details");
   const [deadline, setDeadline] = useState<Partial<Deadline> | null>(null);
   const [values, setValues] = useState<FieldValue[]>([]);
-  const [modal, setModal] = useState<"" | "send" | "pages" | "field">("");
+  const [modal, setModal] = useState<"" | "send" | "pages" | "field" | "share">("");
   const { meta, reload: reloadMeta } = useMeta(data?.document.space_id);
   const { fields, reload: reloadFields } = useFields(data?.document.space_id);
   const feats = useFeatures();
@@ -200,10 +202,10 @@ export default function DocumentView() {
   };
 
   const remove = async () => {
-    if (!confirmAction(`„${doc.title}“ endgültig löschen?`)) return;
+    if (!confirmAction(`„${doc.title}“ in den Papierkorb legen? Dort bleibt es 30 Tage.`)) return;
     try {
       await api(`/documents/${doc.id}`, { method: "DELETE" });
-      toast.ok("Gelöscht");
+      toast.ok("In den Papierkorb gelegt – dort 30 Tage wiederherstellbar");
       bump();
       nav("/documents");
     } catch (e) {
@@ -429,6 +431,14 @@ export default function DocumentView() {
                   }
                 >
                   Per E-Mail senden
+                </MenuItem>
+                <MenuItem
+                  icon={<Link2 className="size-4" />}
+                  disabled={!canEdit}
+                  onClick={() => (close(), setModal("share"))}
+                  hint="Link mit Ablaufdatum – ohne Konto, optional mit Passwort"
+                >
+                  Teilen-Link
                 </MenuItem>
                 {"share" in navigator && (
                   <MenuItem
@@ -930,6 +940,12 @@ export default function DocumentView() {
           )}
         </div>
       </div>
+      <ShareDialog
+        open={modal === "share"}
+        onClose={() => setModal("")}
+        documentIds={[doc.id]}
+        title={doc.title}
+      />
       <SendModal
         open={modal === "send"}
         onClose={() => setModal("")}

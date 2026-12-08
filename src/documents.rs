@@ -188,13 +188,6 @@ pub async fn reindex_space(db: &sqlx::SqlitePool, space: Option<&str>) -> ApiRes
     Ok(())
 }
 
-/// Aus dem Suchindex entfernen – vor dem Löschen des Dokuments aufrufen (braucht dessen Nummer).
-pub async fn unindex(db: &sqlx::SqlitePool, id: &str) {
-    for table in ["documents_fts", "documents_tri"] {
-        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE rowid = (SELECT seq FROM documents WHERE id = ?)")).bind(id).execute(db).await;
-    }
-}
-
 /// Index-Einträge ohne Dokument entfernen (nach Löschen eines Bereichs oder Nutzers)
 pub async fn unindex_orphans(db: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     for table in ["documents_fts", "documents_tri"] {
@@ -791,9 +784,15 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
 pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
     let title: String = sqlx::query_scalar("SELECT title FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
-    unindex(&state.db, &id).await;
-    sqlx::query("DELETE FROM documents WHERE id = ?").bind(&id).execute(&state.db).await?;
-    storage::remove_all(&state, &id).await;
+    // In den Papierkorb – endgültig gelöscht wird erst dort (oder nach 30 Tagen)
+    let gone = {
+        let _write = state.write_lock.lock().await;
+        let mut tx = state.db.begin().await?;
+        let gone = crate::trash::move_in(&mut tx, &id, &user.id).await?;
+        tx.commit().await?;
+        gone
+    };
+    crate::trash::remove_files(&state, &gone).await;
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.delete", &id, &title).await;
     crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
@@ -815,11 +814,11 @@ pub struct FileQuery {
 }
 
 /// Inline nur für harmlose Formate; alles andere (HTML, SVG …) immer als Download.
-fn safe_inline(mime: &str) -> bool {
+pub(crate) fn safe_inline(mime: &str) -> bool {
     mime == "application/pdf" || matches!(mime, "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "text/plain")
 }
 
-fn disposition(kind: &str, name: &str) -> String {
+pub(crate) fn disposition(kind: &str, name: &str) -> String {
     let ascii: String = name.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' }).filter(|c| *c != '"' && *c != '\\').collect();
     let encoded: String = name
         .bytes()
@@ -956,6 +955,7 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
     let _write = state.write_lock.lock().await;
     let mut tx = state.db.begin().await?;
     let mut deleted = Vec::new();
+    let mut purged: Vec<String> = Vec::new();
     for id in &ids {
         match b.action.as_str() {
             "add_tag" => {
@@ -977,10 +977,7 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
             }
             "delete" => {
                 let (space, title): (String, String) = sqlx::query_as("SELECT space_id, title FROM documents WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
-                for table in ["documents_fts", "documents_tri"] {
-                    sqlx::query(&format!("DELETE FROM {table} WHERE rowid = (SELECT seq FROM documents WHERE id = ?)")).bind(id).execute(&mut *tx).await?;
-                }
-                sqlx::query("DELETE FROM documents WHERE id = ?").bind(id).execute(&mut *tx).await?;
+                purged.extend(crate::trash::move_in(&mut tx, id, &user.id).await?);
                 deleted.push((id.clone(), space, title));
                 continue;
             }
@@ -992,8 +989,8 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
     }
     tx.commit().await?;
     drop(_write);
+    crate::trash::remove_files(&state, &purged).await;
     for (id, space, title) in &deleted {
-        storage::remove_all(&state, id).await;
         crate::audit::log(&state.db, Some(&user.id), Some(space), "document.delete", id, title).await;
     }
     if b.action == "reprocess" {

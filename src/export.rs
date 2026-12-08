@@ -540,15 +540,35 @@ pub async fn export(State(state): State<AppState>, user: CurrentUser, Query(q): 
             for (name, data) in &meta_files {
                 zip.add(&format!("{root_c}/{name}"), data, &stamp)?;
             }
+            // Eine unlesbare Datei darf nicht den ganzen Export abbrechen: Das ZIP wäre sonst ohne
+            // Inhaltsverzeichnis (kaputt), obwohl der Browser „fertig“ meldet. Fehler kommen in FEHLER.txt.
+            let mut failed: Vec<String> = Vec::new();
             for (id, main, orig, date) in jobs {
                 let has_archive = orig.is_some();
-                let main_data = handle.block_on(storage::read(&st, &id, if has_archive { Variant::Archive } else { Variant::Original }))?;
-                zip.add(&format!("{root_c}/{main}"), &main_data, &date)?;
-                drop(main_data);
-                if let Some(orig) = orig {
-                    let data = handle.block_on(storage::read(&st, &id, Variant::Original))?;
-                    zip.add(&format!("{root_c}/{orig}"), &data, &date)?;
+                match handle.block_on(storage::read(&st, &id, if has_archive { Variant::Archive } else { Variant::Original })) {
+                    Ok(data) => zip.add(&format!("{root_c}/{main}"), &data, &date)?,
+                    Err(e) => {
+                        tracing::warn!("Export: {main} nicht lesbar: {e:#}");
+                        failed.push(format!("{main} (Dokument {id}): {e:#}"));
+                    }
                 }
+                if let Some(orig) = orig {
+                    match handle.block_on(storage::read(&st, &id, Variant::Original)) {
+                        Ok(data) => zip.add(&format!("{root_c}/{orig}"), &data, &date)?,
+                        Err(e) => {
+                            tracing::warn!("Export: {orig} nicht lesbar: {e:#}");
+                            failed.push(format!("{orig} (Dokument {id}): {e:#}"));
+                        }
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                let text = format!(
+                    "Diese {} Dateien konnten nicht gelesen werden und fehlen in diesem Export:\n\n{}\n",
+                    failed.len(),
+                    failed.join("\n")
+                );
+                zip.add(&format!("{root_c}/FEHLER.txt"), text.as_bytes(), &stamp)?;
             }
             zip.finish()?;
             Ok(())

@@ -31,6 +31,8 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - **Tags in allen eigenen Bereichen** – einmal anlegen reicht (nur in Bereichen, die du allein nutzt; geteilte Bereiche und Absender bleiben getrennt); Dokumentarten lassen sich unter *Funktionen* ganz abschalten
 - **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Tags festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
 - Vorschau direkt im Browser, auch am Handy
+- **Teilen-Links:** einzelne Dokumente ohne Konto weitergeben (Steuerberater, Vermieter, Versicherung) – mit Ablaufdatum (1–90 Tage), optionalem Passwort und Zähler, wie oft geöffnet und heruntergeladen wurde. NexoraVault zeigt den Link fürs Internet und fürs Heimnetz und prüft, ob die Adressen erreichbar sind. Jederzeit beendbar
+- **Papierkorb:** Gelöschtes bleibt 30 Tage und lässt sich mit einem Klick zurückholen
 
 **Verträge & Kosten**
 - Laufzeit, Verlängerung und Kündigungsfrist eintragen – NexoraVault rechnet aus, **bis wann du kündigen musst**
@@ -43,6 +45,7 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 
 **Fristen & Erinnerungen**
 - Eigene Fristen: Garantie, TÜV, Ausweis, Rechnungen, Steuer …
+- **Ablaufdaten erkannt:** Personalausweis, Reisepass und TÜV-Bericht werden erkannt – NexoraVault schlägt rechtzeitig eine Erinnerung vor (Ausweis 3 Monate, Pass 4 Monate, TÜV 1 Monat vorher)
 - Erinnerung per E-Mail und als **Kalender-Abo** (Handy, Google, Outlook, Apple) – kommende Fristen erscheinen automatisch, je Frist abschaltbar; einzelne Fristen auch als .ics-Datei
 - Die Einstellungen zeigen, ob der Kalender verbunden ist und wann ihn welche App zuletzt abgerufen hat
 
@@ -157,7 +160,7 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 
 | Variable | Standard | Bedeutung |
 |---|---|---|
-| `NV_PUBLIC_URL` | `http://127.0.0.1:8090` | Adresse für Links in E-Mails und im Kalender |
+| `NV_PUBLIC_URL` | `http://127.0.0.1:8090` | Adresse für Links in E-Mails, im Kalender und für Teilen-Links aus dem Internet |
 | `NV_LISTEN` | `127.0.0.1:8090` | Adresse und Port des Dienstes |
 | `NV_DATA_DIR` | `/var/lib/nexoravault` | Datenverzeichnis |
 | `NV_KEY_FILE` | `/etc/nexoravault/key` | Schlüsseldatei (legt der Installer bzw. der erste Start an) |

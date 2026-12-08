@@ -34,11 +34,11 @@ pub struct DeadlineRow {
     pub in_calendar: bool,
 }
 
-const COLS: &str = "f.id, f.space_id, f.title, f.kind, f.due_date, f.remind_days, f.done_at, f.document_id, d.title AS document_title, f.contract_id, f.notes, f.in_calendar";
+const COLS: &str = "f.id, f.space_id, f.title, f.kind, f.due_date, f.remind_days, f.done_at, d.id AS document_id, d.title AS document_title, f.contract_id, f.notes, f.in_calendar";
 
 pub async fn load_for_user(state: &AppState, user_id: &str, space: Option<&str>, include_done: bool) -> ApiResult<Vec<DeadlineRow>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT {COLS} FROM deadlines f LEFT JOIN documents d ON d.id = f.document_id
+        "SELECT {COLS} FROM deadlines f LEFT JOIN documents d ON d.id = f.document_id AND d.space_id <> 'trash'
          WHERE f.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?) AND (? IS NULL OR f.space_id = ?) AND (? OR f.done_at IS NULL)
          ORDER BY f.due_date"
     ))
@@ -353,7 +353,7 @@ pub async fn ics(State(state): State<AppState>, Path(file): Path<String>, header
 pub async fn ics_one(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Response> {
     let space = space_of(&state, &id).await?;
     require_space(&state, &user, &space, Role::Viewer).await?;
-    let row: DeadlineRow = sqlx::query_as(&format!("SELECT {COLS} FROM deadlines f LEFT JOIN documents d ON d.id = f.document_id WHERE f.id = ?")).bind(&id).fetch_one(&state.db).await?;
+    let row: DeadlineRow = sqlx::query_as(&format!("SELECT {COLS} FROM deadlines f LEFT JOIN documents d ON d.id = f.document_id AND d.space_id <> 'trash' WHERE f.id = ?")).bind(&id).fetch_one(&state.db).await?;
     let events = deadline_events(std::slice::from_ref(&row));
     let name: String = row.title.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-').collect::<String>().trim().replace(' ', "-");
     Ok(calendar_response(&state, &events, &row.title, Some(&format!("{}.ics", if name.is_empty() { "frist" } else { &name }))))

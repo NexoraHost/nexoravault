@@ -74,6 +74,12 @@ pub struct Extracted {
     /// Die Stelle im Brief, gekürzt (zum Wiedererkennen)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action_hint: String,
+    /// Ablaufdatum eines Ausweises/Passes oder nächste Hauptuntersuchung (TÜV)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+    /// id_card | passport | tuev
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expiry_kind: String,
 }
 
 impl Extracted {
@@ -323,6 +329,10 @@ pub fn extract(text: &str, doc_date: Option<&str>) -> Extracted {
         e.due_kind = d.kind.to_string();
     }
     e.iban = find_iban(text);
+    if let Some((kind, date)) = expiry(text) {
+        e.expiry_kind = kind.to_string();
+        e.expiry = Some(date.format("%Y-%m-%d").to_string());
+    }
 
     static INV: OnceLock<Regex> = OnceLock::new();
     static CUST: OnceLock<Regex> = OnceLock::new();
@@ -500,6 +510,63 @@ fn is_paid(text: &str) -> bool {
         | (?:betrag\s+)?bar\s+(?:erhalten|bezahlt|kassiert|vereinnahmt)|betrag\s+(?:dankend\s+)?erhalten|barzahlung\b",
     )
     .is_match(&text.replace('\n', " "))
+}
+
+/// Ablaufdatum erkennen: Personalausweis, Reisepass (Feld „Gültig bis / Date of expiry“ oder
+/// die maschinenlesbare Zone unten) und die nächste Hauptuntersuchung aus einem TÜV-/HU-Bericht.
+/// Gewährleistung bei Kaufbelegen bewusst nicht – das wären zu viele Fristen ohne Nutzen.
+pub fn expiry(text: &str) -> Option<(&'static str, chrono::NaiveDate)> {
+    use chrono::{Datelike, NaiveDate};
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    static MRZ: OnceLock<Regex> = OnceLock::new();
+    static HU: OnceLock<Regex> = OnceLock::new();
+    let lower = text.to_lowercase();
+    let today = chrono::Local::now().date_naive();
+    let plausible = |d: NaiveDate| d.year() >= today.year() - 15 && d.year() <= today.year() + 16;
+
+    let id_kind = if lower.contains("reisepass") || lower.contains("passport") || lower.contains("passeport") {
+        Some("passport")
+    } else if lower.contains("personalausweis") || lower.contains("identity card") || lower.contains("carte d'identit") {
+        Some("id_card")
+    } else {
+        None
+    };
+    // Englische Wörter allein („passport photo“) reichen nicht: dann nur mit echtem Ausweisfeld
+    let strong = lower.contains("date of expiry") || lower.contains("date d'expiration") || lower.contains("personalausweis") || lower.contains("reisepass");
+    if let Some(kind) = id_kind.filter(|_| strong) {
+        // „Gültig bis / Date of expiry / Date d'expiration 21.04.2031“ (auch „21 04 2031“)
+        let label = re(&LABEL, r"(?is)(?:g[üu]ltig\s+bis|date\s+of\s+expiry|date\s+d.expiration|ablaufdatum)[^0-9]{0,60}?(\d{2})[.\s/](\d{2})[.\s/](\d{4}|\d{2})\b");
+        for c in label.captures_iter(text) {
+            let y: i32 = c[3].parse().ok()?;
+            let y = if y < 100 { 2000 + y } else { y };
+            if let Some(d) = NaiveDate::from_ymd_opt(y, c[2].parse().ok()?, c[1].parse().ok()?).filter(|d| plausible(*d)) {
+                return Some((kind, d));
+            }
+        }
+        // Maschinenlesbare Zone: …JJMMTT<Prüfziffer><Geschlecht>JJMMTT<Prüfziffer>… (Geburt, Ablauf)
+        let mrz = re(&MRZ, r"(\d{6})\d[MF<X](\d{2})(\d{2})(\d{2})\d");
+        for c in mrz.captures_iter(&text.replace(' ', "")) {
+            let d = NaiveDate::from_ymd_opt(2000 + c[2].parse::<i32>().ok()?, c[3].parse().ok()?, c[4].parse().ok()?);
+            if let Some(d) = d.filter(|d| plausible(*d)) {
+                return Some((kind, d));
+            }
+        }
+    }
+
+    // TÜV: „Nächste HU: 05/2027“, „nächste Hauptuntersuchung 05.27“ → Ende des Monats
+    if lower.contains("hauptuntersuchung") || lower.contains("prüfbericht") || lower.contains("untersuchungsbericht") {
+        let hu = re(&HU, r"(?is)n[äa]chste\s*(?:hu|hauptuntersuchung|untersuchung)\b[^0-9]{0,40}?(\d{1,2})\s*[./-]\s*(\d{4}|\d{2})\b");
+        if let Some(c) = hu.captures(text) {
+            let m: u32 = c[1].parse().ok()?;
+            let y: i32 = c[2].parse().ok()?;
+            let y = if y < 100 { 2000 + y } else { y };
+            let first_next = if m == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, m + 1, 1) };
+            if let Some(d) = first_next.and_then(|d| d.pred_opt()).filter(|d| (1..=12).contains(&m) && plausible(*d)) {
+                return Some(("tuev", d));
+            }
+        }
+    }
+    None
 }
 
 pub struct Action {
@@ -681,5 +748,18 @@ mod tests {
     #[test]
     fn nothing() {
         assert!(extract("Liebe Oma, danke für das Paket!", None).is_empty());
+    }
+
+    #[test]
+    fn ablaufdaten() {
+        let id = "BUNDESREPUBLIK DEUTSCHLAND\nPERSONALAUSWEIS / IDENTITY CARD / CARTE D'IDENTITÉ\nName MUSTERMANN\nGültig bis / Date of expiry / Date d'expiration\n21.04.2031";
+        assert_eq!(super::expiry(id).map(|(k, d)| (k, d.to_string())), Some(("id_card", "2031-04-21".into())));
+        let pass = "REISEPASS PASSPORT PASSEPORT\nP<DEUMUSTERMANN<<ERIKA<<<<<<<<<<<<<<<<<<<<<<\nC01X00T478D<<6408125F2702283<<<<<<<<<<<<<<<4";
+        assert_eq!(super::expiry(pass).map(|(k, d)| (k, d.to_string())), Some(("passport", "2027-02-28".into())));
+        let hu = "Untersuchungsbericht Hauptuntersuchung nach § 29 StVZO\nErgebnis: ohne Mängel\nNächste HU: 05/2027";
+        assert_eq!(super::expiry(hu).map(|(k, d)| (k, d.to_string())), Some(("tuev", "2027-05-31".into())));
+        // Erwähnt nur den Ausweis bzw. ein Passfoto, ohne Ausweisfeld: nichts
+        assert_eq!(super::expiry("Bitte senden Sie uns eine Kopie Ihres Personalausweises bis zum 15.01.2027."), None);
+        assert_eq!(super::expiry("Passport photo service – Angebot gültig bis 30.12.2026"), None);
     }
 }

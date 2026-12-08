@@ -1,4 +1,5 @@
 import { useDocTypes } from "../features";
+import { ShareDialog } from "../components/ShareDialog";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import {
@@ -22,6 +23,7 @@ import {
   Search,
   Tag,
   Trash2,
+  Link2,
   User,
   X,
   Shapes,
@@ -838,6 +840,16 @@ export default function Documents() {
         actions={
           <div className="flex flex-wrap gap-2">
             {modeSwitch}
+            <Link to="/shares" title="Geteilte Links">
+              <Button variant="ghost" icon={<Link2 className="size-4" />}>
+                Geteilt
+              </Button>
+            </Link>
+            <Link to="/trash" title="Papierkorb">
+              <Button variant="ghost" icon={<Trash2 className="size-4" />}>
+                Papierkorb
+              </Button>
+            </Link>
             <Button
               variant="secondary"
               icon={<Save className="size-4" />}
@@ -1432,6 +1444,7 @@ function BulkBar({
   onDone: () => void;
   onClear: () => void;
 }) {
+  const [sharing, setSharing] = useState(false);
   const toast = useToast();
   const docTypes = useDocTypes();
   const [busy, setBusy] = useState(false);
@@ -1441,7 +1454,7 @@ function BulkBar({
   const run = async (action: string, value: string | null, label: string) => {
     if (
       action === "delete" &&
-      !confirmAction(`${ids.length} Dokumente endgültig löschen?`)
+      !confirmAction(`${ids.length} Dokumente in den Papierkorb legen? Dort bleiben sie 30 Tage.`)
     )
       return;
     setBusy(true);
@@ -1542,9 +1555,25 @@ function BulkBar({
         Neu lesen
       </Button>
       <Button
+        variant="ghost"
+        icon={<Link2 className="size-4" />}
+        onClick={() => setSharing(true)}
+        disabled={busy || spaceIds.size !== 1}
+        className="px-2.5 py-1.5"
+        title={spaceIds.size !== 1 ? "Nur Dokumente aus einem Bereich zusammen teilen" : "Link mit Ablaufdatum erstellen"}
+      >
+        Teilen
+      </Button>
+      <ShareDialog
+        open={sharing}
+        onClose={() => setSharing(false)}
+        documentIds={ids}
+        title={rows[0]?.title ?? ""}
+      />
+      <Button
         variant="danger"
         icon={<Trash2 className="size-4" />}
-        onClick={() => run("delete", null, "Gelöscht")}
+        onClick={() => run("delete", null, "In den Papierkorb gelegt")}
         disabled={busy}
         className="px-2.5 py-1.5"
       >
