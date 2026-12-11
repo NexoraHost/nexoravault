@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { ChevronRight, FolderClosed, FolderTree, Loader2 } from 'lucide-react'
 import { api } from '../api'
@@ -6,7 +6,8 @@ import { useApp } from '../app'
 import { fmtDate } from '../format'
 import { Button, Empty, Loading, Modal, useToast } from '../ui'
 import { DocThumb } from '../pages/Documents'
-import { PathTemplate } from '../pages/Settings'
+// Erst beim Öffnen des Dialogs laden – sonst zieht die Dokumentenliste die ganzen Einstellungen mit
+const PathTemplate = lazy(() => import('../pages/Settings').then((m) => ({ default: m.PathTemplate })))
 
 type Folder = { key: string; name: string; count: number }
 type FDoc = { id: string; title: string; correspondent: string | null; doc_type: string | null; doc_date: string | null; added_at: string; mime: string; has_thumb: boolean; status: string; space_name: string }
@@ -162,7 +163,9 @@ function LayoutModal({ spaceId, spaceName, value, onClose, onSaved }: { spaceId:
       }
     >
       <p className="mb-4 text-sm text-muted">Wie sollen sich die Dokumente in Ordner sortieren? Es wird nichts verschoben – nur anders angezeigt. Ändern geht jederzeit.</p>
-      <PathTemplate value={template} onChange={setTemplate} noFile />
+      <Suspense fallback={<Loader2 className="size-4 animate-spin text-muted" />}>
+        <PathTemplate value={template} onChange={setTemplate} noFile />
+      </Suspense>
     </Modal>
   )
 }

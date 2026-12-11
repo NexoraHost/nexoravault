@@ -330,3 +330,103 @@ async fn teilen_links_nur_was_geteilt_wurde() {
     let (s, _, body) = t.raw("GET", &format!("/s/{token}/d/{shared}"), Some(&cookie), None).await;
     assert_eq!((s, body.as_str()), (StatusCode::OK, "Lohnsteuerbescheinigung 2026"));
 }
+
+#[tokio::test]
+async fn pdfa_einstellung_und_umwandeln_nur_fuer_admins() {
+    let t = T::new().await;
+    let (admin, a_cookie, _) = t.user("admin").await;
+    let (u_id, u_cookie, u_priv) = t.user("ute").await;
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?").bind(&admin).execute(&t.state.db).await.unwrap();
+    let doc = t.doc(&u_priv, &u_id, "scan.pdf", b"%PDF-1.4 kein echtes PDF").await;
+    sqlx::query("UPDATE documents SET status = 'done', needs_ocr = 0 WHERE id = ?").bind(&doc).execute(&t.state.db).await.unwrap();
+
+    // Standard: an, wie bei Paperless; offene Dokumente werden gezählt
+    let (s, _, info) = t.call(&u_cookie, "GET", "/settings/features", None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(info["features"]["pdfa"], json!(true));
+    assert_eq!(info["pdfa"]["open"], json!(1));
+
+    // Nur Administratoren dürfen alles umwandeln lassen
+    assert_eq!(t.call(&u_cookie, "POST", "/settings/pdfa/convert", None, &[]).await.0, StatusCode::FORBIDDEN);
+    let (s, _, r) = t.call(&a_cookie, "POST", "/settings/pdfa/convert", None, &[]).await;
+    if crate::process::tools().ocrmypdf {
+        assert_eq!(s, StatusCode::OK, "{r}");
+        assert_eq!(r["queued"], json!(1));
+    } else {
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    }
+}
+
+#[tokio::test]
+async fn automatische_titel_nur_fuer_nichtssagende_und_zuruecknehmbar() {
+    let t = T::new().await;
+    let (admin, a_cookie, _) = t.user("admin").await;
+    let (u_id, u_cookie, u_priv) = t.user("ute").await;
+    let (_m_id, m_cookie, _) = t.user("mallory").await;
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?").bind(&admin).execute(&t.state.db).await.unwrap();
+    let letter = "Vodafone GmbH · Ferdinand-Braun-Platz 1 · 40549 Düsseldorf\n\nHerrn Paul Muster\nMusterweg 1\n12345 Musterstadt\n\nDüsseldorf, 03.12.2026\nKundennummer 112233445\n\nIhre Rechnung für Dezember 2026\n\nSehr geehrter Herr Muster,\nGesamtbetrag 39,99 €";
+    let scan = t.doc(&u_priv, &u_id, "scan_0001.pdf", b"%PDF-1.4 a").await;
+    let named = t.doc(&u_priv, &u_id, "Mietvertrag Wohnung.pdf", b"%PDF-1.4 b").await;
+    for d in [&scan, &named] {
+        sqlx::query("UPDATE documents SET status = 'done', content = ?, doc_date = '2026-12-03' WHERE id = ?").bind(letter).bind(d).execute(&t.state.db).await.unwrap();
+    }
+
+    // Vorschau und Anwenden nur für Administratoren; nur der nichtssagende Titel wird ersetzt
+    assert_eq!(t.call(&u_cookie, "GET", "/settings/titles/preview", None, &[]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(t.call(&u_cookie, "POST", "/settings/titles/apply", Some(json!({})), &[]).await.0, StatusCode::FORBIDDEN);
+    let (s, _, p) = t.call(&a_cookie, "GET", "/settings/titles/preview", None, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["total"], json!(1), "{p}");
+    assert_eq!(p["items"][0]["id"], json!(scan));
+    let new = p["items"][0]["new"].as_str().unwrap().to_string();
+    assert!(new.contains("Vodafone") && new.contains("Rechnung") && new.contains("Dezember 2026") && !new.contains("112233445"), "{new}");
+    let (s, _, r) = t.call(&a_cookie, "POST", "/settings/titles/apply", Some(json!({})), &[]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["changed"], json!(1));
+    let (_, _, d) = t.call(&u_cookie, "GET", &format!("/documents/{scan}"), None, &[]).await;
+    assert_eq!(d["document"]["title"], json!(new));
+    assert_eq!(d["document"]["title_before"], json!("scan 0001"));
+    let (_, _, d) = t.call(&u_cookie, "GET", &format!("/documents/{named}"), None, &[]).await;
+    assert_eq!(d["document"]["title"], json!("Mietvertrag Wohnung"));
+
+    // Fremde dürfen nicht zurücksetzen; die Besitzerin schon – danach bleibt der alte Titel für immer
+    assert_ne!(t.call(&m_cookie, "POST", &format!("/documents/{scan}/title/restore"), None, &[]).await.0, StatusCode::OK);
+    let (s, _, r) = t.call(&u_cookie, "POST", &format!("/documents/{scan}/title/restore"), None, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["title"], json!("scan 0001"));
+    let (_, _, r) = t.call(&a_cookie, "POST", "/settings/titles/apply", Some(json!({})), &[]).await;
+    assert_eq!(r["changed"], json!(0));
+    assert_eq!(t.call(&u_cookie, "POST", &format!("/documents/{scan}/title/restore"), None, &[]).await.0, StatusCode::BAD_REQUEST);
+
+    // Von Hand vergebener Titel (auch ein knapper) wird nie ersetzt
+    let (_, _, d) = t.call(&u_cookie, "GET", &format!("/documents/{named}"), None, &[]).await;
+    let body = json!({"title": "Scan 7", "doc_date": null, "correspondent_id": null, "doc_type_id": null, "tag_ids": [], "notes": "", "space_id": d["document"]["space_id"]});
+    assert_eq!(t.call(&u_cookie, "PUT", &format!("/documents/{named}"), Some(body), &[]).await.0, StatusCode::OK);
+    let (_, _, p) = t.call(&a_cookie, "GET", "/settings/titles/preview", None, &[]).await;
+    assert_eq!(p["total"], json!(0), "{p}");
+}
+
+#[tokio::test]
+async fn automatische_titel_lernen_eigenes_muster() {
+    let t = T::new().await;
+    let (admin, a_cookie, _) = t.user("admin").await;
+    let (u_id, _u_cookie, u_priv) = t.user("ute").await;
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?").bind(&admin).execute(&t.state.db).await.unwrap();
+    let (cid, _) = crate::spaces::insert_meta_new(&t.state.db, &u_priv, crate::spaces::Meta::Correspondents, "Vodafone GmbH", None).await.unwrap();
+    let letter = |m: &str, d: &str| format!("Vodafone GmbH · Ferdinand-Braun-Platz 1 · 40549 Düsseldorf\n\nHerrn Paul Muster\nMusterweg 1\n12345 Musterstadt\n\nDüsseldorf, {d}\nKundennummer 112233445\n\nIhre Rechnung für {m} 2026\n\nSehr geehrter Herr Muster,\nGesamtbetrag 39,99 €");
+    // Zwei Rechnungen, die die Nutzerin selbst so benannt hat
+    for (name, m, d, date) in [("Handy Rechnung 10-2026.pdf", "Oktober", "03.10.2026", "2026-10-03"), ("Handy Rechnung 11-2026.pdf", "November", "03.11.2026", "2026-11-03")] {
+        let doc = t.doc(&u_priv, &u_id, name, name.as_bytes()).await;
+        sqlx::query("UPDATE documents SET status = 'done', content = ?, doc_date = ?, correspondent_id = ?, title = ? WHERE id = ?")
+            .bind(letter(m, d)).bind(date).bind(&cid).bind(name.trim_end_matches(".pdf").replace('-', "/")).bind(&doc)
+            .execute(&t.state.db).await.unwrap();
+    }
+    let scan = t.doc(&u_priv, &u_id, "scan_0042.pdf", b"%PDF-1.4 c").await;
+    sqlx::query("UPDATE documents SET status = 'done', content = ?, doc_date = '2026-12-03', correspondent_id = ? WHERE id = ?")
+        .bind(letter("Dezember", "03.12.2026")).bind(&cid).bind(&scan).execute(&t.state.db).await.unwrap();
+
+    let (s, _, p) = t.call(&a_cookie, "GET", "/settings/titles/preview", None, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["total"], json!(1), "{p}");
+    assert_eq!(p["items"][0]["new"], json!("Handy Rechnung 12/2026"), "{p}");
+}

@@ -1,20 +1,20 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
 import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2 } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Modal, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
-import Overview from './pages/Overview'
-import Documents from './pages/Documents'
-import DocumentView from './pages/DocumentView'
-import Contracts from './pages/Contracts'
-import ContractEdit from './pages/ContractEdit'
-import Deadlines from './pages/Deadlines'
-import Settings from './pages/Settings'
-import Scan from './pages/Scan'
-import Manage from './pages/Manage'
-import Trash from './pages/Trash'
-import Shares from './pages/Shares'
+const Overview = lazy(() => import('./pages/Overview'))
+const Documents = lazy(() => import('./pages/Documents'))
+const DocumentView = lazy(() => import('./pages/DocumentView'))
+const Contracts = lazy(() => import('./pages/Contracts'))
+const ContractEdit = lazy(() => import('./pages/ContractEdit'))
+const Deadlines = lazy(() => import('./pages/Deadlines'))
+const Settings = lazy(() => import('./pages/Settings'))
+const Scan = lazy(() => import('./pages/Scan'))
+const Manage = lazy(() => import('./pages/Manage'))
+const Trash = lazy(() => import('./pages/Trash'))
+const Shares = lazy(() => import('./pages/Shares'))
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
@@ -271,6 +271,8 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
             <div className="md:hidden">
               <SpacePicker className="mb-4" />
             </div>
+            {/* Seiten werden erst beim Öffnen geladen – der Start bleibt klein */}
+            <Suspense fallback={<Loading />}>
             <Routes>
               <Route path="/" element={<Overview />} />
               <Route path="/documents" element={<Documents />} />
@@ -287,6 +289,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <Route path="/settings/*" element={<Settings />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            </Suspense>
           </div>
         </main>
         <BottomNav />

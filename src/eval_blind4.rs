@@ -1,0 +1,498 @@
+// Blind evaluation set 4 for the automatic document-title generator.
+// Written independently of the implementation and the earlier sets.
+// Tuple: (case name, document text, required parts, own names)
+// Required parts: plain = must appear, "A|B" = one of them, "!x" = must not appear.
+
+pub fn cases() -> Vec<(&'static str, &'static str, &'static [&'static str], &'static [&'static str])> {
+    vec![
+        // ------------------------------------------------------------------
+        // PRIVATE (30)
+        // ------------------------------------------------------------------
+        (
+            "p01 Finanzamt Einkommensteuerbescheid 2025",
+            "Finanzamt Passau\nInnstraße 36 · 94032 Passau\nFinanzamt Passau · Postfach 1450 · 94004 Passau\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nSteuernummer 153/245/61873\nIdNr. 48 213 765 904\nDatum 14.11.2026\nBescheid für 2025\nüber Einkommensteuer, Solidaritätszuschlag und Kirchensteuer\nFestsetzung\nEinkommensteuer 7.412,00 EUR\nSolidaritätszuschlag 0,00 EUR\nKirchensteuer rk 593,04 EUR\nAbrechnung\nBereits getilgt 8.100,00 EUR\nVerbleibende Beträge: Erstattung 94,96 EUR\nDer Erstattungsbetrag wird auf das Konto DE12 7405 0000 0001 2345 67 überwiesen.\nErläuterungen\nBei der Festsetzung wurden die Aufwendungen für das häusliche Arbeitszimmer berücksichtigt.\nRechtsbehelfsbelehrung\nDer Bescheid kann mit dem Einspruch angefochten werden. Der Einspruch ist beim Finanzamt Passau schriftlich einzureichen.\nBankverbindung Finanzamt: Bundesbank Regensburg IBAN DE53 7500 0000 0075 0015 01",
+            &["Finanzamt", "Einkommensteuer", "2025", "!153/245/61873", "!Paul Muster"],
+            &["Paul Muster"],
+        ),
+        (
+            "p02 Techniker Krankenkasse Beitragsanpassung 2027",
+            "Techniker Krankenkasse\nDie TK · 22291 Hamburg\nPaul Muster\nMusterweg 12\n94032 Passau\nVersichertennummer M482917365\nIhr Ansprechpartner: Team Mitgliedschaft\nTel. 040 - 46 06 61 00\n27. November 2026\nIhr Beitrag ab 1. Januar 2027\nSehr geehrter Herr Muster,\nzum 1. Januar 2027 ändert sich der Zusatzbeitrag der TK. Für Sie als freiwillig versichertes Mitglied ergibt sich damit folgender monatlicher Beitrag:\nKrankenversicherung 812,47 Euro\nPflegeversicherung 192,33 Euro\nGesamtbeitrag 1.004,80 Euro\nDer Beitrag wird wie bisher zum 15. des Folgemonats von Ihrem Konto abgebucht.\nIhr Sonderkündigungsrecht: Sie können Ihre Mitgliedschaft bis zum Ende des Monats kündigen, für den der höhere Zusatzbeitrag erstmals erhoben wird.\nFreundliche Grüße\nIhre Techniker Krankenkasse\nTechniker Krankenkasse, Bramfelder Straße 140, 22305 Hamburg, Körperschaft des öffentlichen Rechts",
+            &["Techniker|TK", "Beitrag", "2027", "!M482917365", "!Sehr geehrte"],
+            &["Paul Muster"],
+        ),
+        (
+            "p03 HUK Kfz-Versicherung Beitragsrechnung 2027",
+            "HUK-COBURG\nVersicherungsgruppe\nHUK-COBURG · 96444 Coburg\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nVersicherungsschein-Nr. 812/447391-K\nKennzeichen PA-PM 412\nCoburg, 02.11.2026\nBeitragsrechnung zum 01.01.2027\nKraftfahrtversicherung\nSehr geehrter Herr Muster,\nhiermit erhalten Sie Ihre Beitragsrechnung für das Versicherungsjahr 2027.\nKfz-Haftpflicht SF 14 (32 %) 241,58 EUR\nVollkasko SF 12 (35 %) 318,90 EUR\nselbst. 300 EUR / Teilkasko 150 EUR\nJahresbeitrag 2027 560,48 EUR\nDen Betrag buchen wir am 02.01.2027 von Ihrem Konto ab.\nIhre Typklasse hat sich geändert: Haftpflicht 17 (bisher 16).\nMit freundlichen Grüßen\nHUK-COBURG Haftpflicht-Unterstützungs-Kasse kraftfahrender Beamter Deutschlands a. G. in Coburg\nVorstand: Klaus-Jürgen Heitmann · Sitz Coburg · Registergericht Coburg HRB 100",
+            &["HUK", "Kfz|Kraftfahrt|Auto", "Beitragsrechnung|Beitrag|Rechnung", "2027", "!812/447391-K"],
+            &["Paul Muster"],
+        ),
+        (
+            "p04 Sparkasse Kontoauszug Oktober 2026",
+            "Sparkasse Passau\nKontoauszug 10/2026\nPaul Muster\nMusterweg 12, 94032 Passau\nGirokonto IBAN DE12 7405 0000 0001 2345 67\nBIC BYLADEM1PAS\nAuszug Nr. 10 Blatt 1 von 2\nDatum Erläuterung Betrag\n01.10.2026 Kontostand alt 2.347,12\n01.10.2026 Lastschrift Hausverwaltung Bergmann Miete Oktober -980,00\n02.10.2026 Lastschrift Stadtwerke Passau Abschlag -86,00\n05.10.2026 Gutschrift NexoraHost Privatentnahme 2.500,00\n12.10.2026 Kartenzahlung EDEKA Passau -64,31\n18.10.2026 Lastschrift Vodafone Kabel -39,99\n29.10.2026 Gutschrift Familienkasse Kindergeld 255,00\n31.10.2026 Kontostand neu 3.931,82\nRechnungsabschluss zum 31.10.2026: Kontoführungsentgelt 6,90 EUR\nSparkasse Passau · Anstalt des öffentlichen Rechts · Nibelungenplatz 1 · 94032 Passau · Amtsgericht Passau HRA 1234",
+            &["Sparkasse", "Kontoauszug", "Oktober 2026|10/2026|10.2026|Okt 2026", "!DE12 7405"],
+            &["Paul Muster"],
+        ),
+        (
+            "p05 Zahnarzt Privatliquidation",
+            "Zahnarztpraxis Dr. med. dent. Katrin Weber\nLudwigstraße 8 · 94032 Passau · Tel. 0851 / 34 12 77\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nRechnungsnummer 2026-1184\nRechnungsdatum 19.11.2026\nRechnung\nfür zahnärztliche Leistungen nach GOZ\nPatient: Paul Muster, geb. 03.05.1984\nBehandlungszeitraum 22.10.2026 bis 05.11.2026\nDatum GOZ Leistung Faktor Betrag\n22.10.2026 1040 Professionelle Zahnreinigung 2,3 103,49\n22.10.2026 0010 Eingehende Untersuchung 2,3 12,94\n05.11.2026 2060 Kompositfüllung einflächig 2,3 68,75\nRechnungsbetrag 185,18 EUR\nBitte überweisen Sie den Betrag bis zum 10.12.2026 unter Angabe der Rechnungsnummer.\nBankverbindung: VR-Bank Passau IBAN DE44 7409 0000 0000 4412 88",
+            &["Weber|Zahnarzt", "Rechnung|Liquidation", "!2026-1184", "!Paul Muster"],
+            &["Paul Muster"],
+        ),
+        (
+            "p06 Gymnasium Elternbrief Klassenfahrt",
+            "Gymnasium Leopoldinum Passau\nLeopoldstraße 3 · 94032 Passau\nAn die Erziehungsberechtigten der Klasse 7b\nPassau, 06.11.2026\nElternbrief: Klassenfahrt nach Berchtesgaden vom 15. bis 19. März 2027\nLiebe Eltern,\nauch in diesem Schuljahr findet für die 7. Jahrgangsstufe eine Skiwoche statt. Untergebracht sind die Schülerinnen und Schüler in der Jugendherberge Berchtesgaden.\nDie Kosten betragen voraussichtlich 385,00 Euro pro Kind inklusive Fahrt, Vollpension, Skipass und Leihausrüstung.\nBitte überweisen Sie eine Anzahlung von 150,00 Euro bis zum 15.12.2026 auf das Konto des Fördervereins.\nVerwendungszweck: Skiwoche 7b, Name des Kindes\nBitte geben Sie den unten stehenden Abschnitt bis 20.11.2026 bei der Klassenleitung ab.\nMit freundlichen Grüßen\nM. Seidl, OStRin (Klassenleitung)\nDr. H. Brunner, OStD (Schulleiter)\n- - - - - - - - - - - - - - - - - -\nRückmeldung: Mein Kind ______ nimmt an der Skiwoche teil.",
+            &["Leopoldinum|Gymnasium", "Klassenfahrt|Skiwoche|Elternbrief"],
+            &["Paul Muster"],
+        ),
+        (
+            "p07 Hausverwaltung Nebenkostenabrechnung 2025",
+            "Hausverwaltung Bergmann GmbH\nBahnhofstraße 22, 94032 Passau\nHerrn Paul Muster\nMusterweg 12, Whg. 3 OG links\n94032 Passau\nObjekt: Musterweg 12\nMieternummer 0412-03\nPassau, 28.10.2026\nBetriebskostenabrechnung für den Zeitraum 01.01.2025 bis 31.12.2025\nSehr geehrter Herr Muster,\nwir übersenden Ihnen die Abrechnung der Betriebskosten für das Jahr 2025.\nKostenart Gesamtkosten Ihr Anteil\nGrundsteuer 2.412,00 241,20\nWasser/Abwasser 4.980,55 512,30\nMüllabfuhr 1.320,00 132,00\nHausmeister 3.600,00 360,00\nHeizung lt. Ista-Abrechnung 1.044,87\nSumme Ihrer Kosten 2.290,37 EUR\nIhre Vorauszahlungen 2.160,00 EUR\nNachzahlung 130,37 EUR\nBitte überweisen Sie den Nachzahlungsbetrag bis 30.11.2026.\nDie monatliche Vorauszahlung wird ab Januar 2027 auf 195,00 EUR angepasst.\nMit freundlichen Grüßen\nHausverwaltung Bergmann GmbH\nGeschäftsführer: Thomas Bergmann · HRB 7712 Amtsgericht Passau",
+            &["Bergmann|Hausverwaltung", "Nebenkosten|Betriebskosten", "2025", "!0412-03"],
+            &["Paul Muster"],
+        ),
+        (
+            "p08 Stadtwerke Jahresabrechnung Strom",
+            "Stadtwerke Passau GmbH\nRegensburger Straße 29 · 94036 Passau\nPaul Muster\nMusterweg 12\n94032 Passau\nKundennummer 2004178823\nVertragskonto 300 418 772\nZählernummer 1ESY1160459872\n3. Dezember 2026\nIhre Jahresabrechnung Strom 2026\nAbrechnungszeitraum 01.12.2025 - 30.11.2026\nZählerstand alt 41.233 kWh\nZählerstand neu 43.871 kWh\nVerbrauch 2.638 kWh\nArbeitspreis 2.638 kWh x 31,42 ct = 828,86 EUR\nGrundpreis 12 Monate x 13,90 EUR = 166,80 EUR\nGesamtbetrag brutto 995,66 EUR\nGeleistete Abschläge 1.032,00 EUR\nGuthaben 36,34 EUR\nIhr neuer monatlicher Abschlag ab Januar 2027: 84,00 EUR\nStadtwerke Passau GmbH · Sitz Passau · Amtsgericht Passau HRB 3011 · Geschäftsführer: Dr. Stefan Lang",
+            &["Stadtwerke", "Abrechnung", "Strom|2026", "!2004178823"],
+            &["Paul Muster"],
+        ),
+        (
+            "p09 Amazon Bestellbestätigung",
+            "amazon.de\nBestellbestätigung\nBestellung #302-4418273-9917634\nHallo Paul Muster,\nvielen Dank für Ihre Bestellung. Wir senden Ihnen eine Bestätigung, sobald Ihr Artikel versandt wurde.\nVoraussichtliche Lieferung: Donnerstag, 10. Dezember 2026\nLieferadresse:\nPaul Muster\nMusterweg 12\n94032 Passau\nDeutschland\nBestellübersicht\nLEGO Technic 42161 Lamborghini Huracán Tecnica 1 x 39,99 EUR\nPhilips Hue White Ambiance E27 2er-Pack 1 x 44,90 EUR\nZwischensumme 84,89 EUR\nVersand 0,00 EUR\nGesamtsumme 84,89 EUR\nZahlungsart: Visa endet auf 4417\nBestellt am 6. Dezember 2026\nAmazon EU S.à r.l., 38 avenue John F. Kennedy, L-1855 Luxemburg",
+            &["Amazon", "Bestellung|Bestellbestätigung", "!302-4418273-9917634", "!Paul Muster"],
+            &["Paul Muster"],
+        ),
+        (
+            "p10 Privatbrief Tante Einladung Geburtstag",
+            "Erika Huber\nAm Kirchberg 4\n84347 Pfarrkirchen\nPfarrkirchen, den 20. November 2026\nLieber Paul, liebe Anna,\nkaum zu glauben, aber im Januar werde ich tatsächlich 70! Das möchte ich gerne mit der ganzen Familie feiern und lade Euch und die Kinder herzlich zu meinem Geburtstag ein.\nWann: Samstag, 16. Januar 2027, ab 12 Uhr\nWo: Gasthaus zum Hirschen, Marktplatz 7, Pfarrkirchen\nEs gibt Mittagessen und am Nachmittag Kaffee und Kuchen. Geschenke braucht Ihr keine mitzubringen, Eure Anwesenheit ist mir das größte Geschenk.\nBitte gebt mir bis Weihnachten Bescheid, ob Ihr kommen könnt, damit ich beim Wirt die Personenzahl durchgeben kann.\nIch freu mich auf Euch!\nHerzliche Grüße\nEure Tante Erika",
+            &["Erika|Huber", "Einladung|Geburtstag"],
+            &["Paul Muster"],
+        ),
+        (
+            "p11 Rentenversicherung Renteninformation 2026",
+            "Deutsche Rentenversicherung\nBayern Süd\nDeutsche Rentenversicherung Bayern Süd · 84024 Landshut\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nVersicherungsnummer 12 030584 M 017\nLandshut, 09.10.2026\nRenteninformation 2026\nSehr geehrter Herr Muster,\nwir informieren Sie über Ihre bisher erreichten Rentenanwartschaften.\nRente wegen voller Erwerbsminderung\nWären Sie heute wegen gesundheitlicher Einschränkungen voll erwerbsgemindert, bekämen Sie von uns eine monatliche Rente von 1.042,33 Euro.\nHöhe Ihrer künftigen Regelaltersrente\nIhre Regelaltersrente würde ab 01.06.2051 monatlich 1.287,90 Euro betragen, wenn ...\nRentenanpassung\nDa die Renten in der Vergangenheit regelmäßig angepasst wurden ...\nDeutsche Rentenversicherung Bayern Süd, Am Alten Viehmarkt 2, 84028 Landshut",
+            &["Rentenversicherung|DRV", "Renteninformation", "2026", "!12 030584 M 017"],
+            &["Paul Muster"],
+        ),
+        (
+            "p12 ADAC Mitgliedsbeitrag 2027",
+            "ADAC\nADAC e.V. · 81360 München\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nMitgliedsnummer 418 772 931\nMünchen, im November 2026\nIhre ADAC Mitgliedschaft 2027\nBeitragsrechnung\nLieber Herr Muster,\nvielen Dank, dass Sie ADAC Mitglied sind. Für das Mitgliedsjahr 2027 berechnen wir Ihnen:\nADAC Plus-Mitgliedschaft inkl. Partner und Kinder 139,00 EUR\nGesamtbetrag 139,00 EUR\nDer Beitrag wird zum 02.01.2027 per SEPA-Lastschrift eingezogen. Gläubiger-ID DE69ADA00000025466, Mandatsreferenz 418772931.\nAuf Ihre Mitgliedskarte ist Verlass: Pannenhilfe, Abschleppen und Rücktransport weltweit.\nIhr ADAC\nAllgemeiner Deutscher Automobil-Club e.V., Hansastraße 19, 80686 München, Vereinsregister AG München VR 1056",
+            &["ADAC", "Beitrag|Mitglied", "2027", "!418 772 931"],
+            &["Paul Muster"],
+        ),
+        (
+            "p13 Vodafone Kabel Rechnung November 2026",
+            "Vodafone\nVodafone Deutschland GmbH · 40875 Ratingen\nPaul Muster\nMusterweg 12\n94032 Passau\nKundennummer 117 448 209\nRechnungsnummer 912 3384 7721\nRechnungsdatum 04.11.2026\nIhre Rechnung für November 2026\nKabel Internet & Phone\nGigaZuhause 250 Kabel 01.11.-30.11.2026 39,99 EUR\nTV Connect Start 01.11.-30.11.2026 0,00 EUR\nVerbindungen Festnetz 0,00 EUR\nRechnungsbetrag inkl. 19 % USt 39,99 EUR\nDarin enthaltene Umsatzsteuer 6,38 EUR\nDen Betrag buchen wir frühestens am 11.11.2026 von Ihrem Konto ab.\nVodafone Deutschland GmbH, Ferdinand-Braun-Platz 1, 40549 Düsseldorf, Amtsgericht Düsseldorf HRB 38062",
+            &["Vodafone", "Rechnung", "November 2026|11/2026|11.2026|Nov 2026", "!912 3384 7721"],
+            &["Paul Muster"],
+        ),
+        (
+            "p14 Stadt Grundsteuerbescheid 2027",
+            "Stadt Passau\nStadtkämmerei – Steueramt\nRathausplatz 2 · 94032 Passau\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nAktenzeichen 22-GrSt-041877\nPassau, 30.11.2026\nGrundsteuerbescheid für das Kalenderjahr 2027\nGrundstück: Waldweg 7, 94034 Passau, Flurstück 1123/4\nSehr geehrter Herr Muster,\nauf Grund des Grundsteuermessbescheides des Finanzamts Passau wird die Grundsteuer B für 2027 wie folgt festgesetzt:\nGrundsteuermessbetrag 112,40 EUR x Hebesatz 450 % = 505,80 EUR Jahresbetrag\nFälligkeiten: 15.02., 15.05., 15.08. und 15.11.2027 je 126,45 EUR\nDieser Bescheid gilt auch für die folgenden Kalenderjahre, bis ein neuer Bescheid ergeht.\nRechtsbehelfsbelehrung: Gegen diesen Bescheid kann innerhalb eines Monats Widerspruch eingelegt werden.\nStadt Passau · Sparkasse Passau IBAN DE07 7405 0000 0000 0012 34",
+            &["Passau", "Grundsteuer", "2027", "!22-GrSt-041877"],
+            &["Paul Muster"],
+        ),
+        (
+            "p15 Beitragsservice Rundfunkbeitrag",
+            "ARD ZDF Deutschlandradio\nBeitragsservice\n50656 Köln\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nBeitragsnummer 517 884 213\nDatum 15.10.2026\nZahlungsaufforderung\nSehr geehrter Herr Muster,\nfür Ihre Wohnung ist der Rundfunkbeitrag für den Zeitraum 01.10.2026 bis 31.12.2026 in Höhe von 55,08 Euro fällig.\nBitte überweisen Sie den Betrag bis zum 15.11.2026.\nKonto: Rundfunk ARD, ZDF, DRadio\nIBAN DE78 7007 0010 0192 2100 00\nVerwendungszweck: 517884213\nTipp: Mit einem SEPA-Lastschriftmandat müssen Sie sich um nichts mehr kümmern.\nMit freundlichen Grüßen\nIhr Beitragsservice\nDer Beitragsservice ist eine öffentlich-rechtliche, nicht rechtsfähige Gemeinschaftseinrichtung der Landesrundfunkanstalten.",
+            &["Beitragsservice|Rundfunkbeitrag|Rundfunk", "Zahlungsaufforderung|Rundfunkbeitrag", "!517 884 213"],
+            &["Paul Muster"],
+        ),
+        (
+            "p16 Allianz Hausrat Versicherungsschein",
+            "Allianz Versicherungs-AG\n10850 Berlin\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nVersicherungsschein\nHausratversicherung\nVersicherungsnummer AS-7721843-099\nVersicherungsbeginn 01.12.2026, 0 Uhr\nVersicherungsort: Musterweg 12, 94032 Passau\nWohnfläche 92 m²\nVersicherungssumme 59.800 EUR (650 EUR je m²)\nEingeschlossen: Feuer, Leitungswasser, Sturm/Hagel, Einbruchdiebstahl, Fahrraddiebstahl bis 1.500 EUR, Überspannung durch Blitz\nSelbstbeteiligung: keine\nJahresbeitrag inkl. 19 % Versicherungsteuer 148,92 EUR\nZahlweise jährlich per Lastschrift\nIhr Vermittler: Allianz Generalvertretung Josef Rieder, Passau\nAllianz Versicherungs-AG, Königinstraße 28, 80802 München, Amtsgericht München HRB 75727",
+            &["Allianz", "Hausrat", "Versicherungsschein|Police|Vertrag", "!AS-7721843-099"],
+            &["Paul Muster"],
+        ),
+        (
+            "p17 ING Jahressteuerbescheinigung 2025",
+            "ING\nING-DiBa AG · 60628 Frankfurt am Main\nPaul Muster\nMusterweg 12\n94032 Passau\nDepotnummer 5501 884 213\nFrankfurt, 18.02.2026\nJahressteuerbescheinigung 2025\nfür Privatkonten und/oder Privatdepots\nZeile 7: Höhe der Kapitalerträge 1.288,44 EUR\nZeile 9: Gewinn aus Kapitalerträgen i.S.d. § 20 Abs. 2 EStG 412,10 EUR\nZeile 13: in Anspruch genommener Sparer-Pauschbetrag 1.000,00 EUR\nKapitalertragsteuer 72,11 EUR\nSolidaritätszuschlag 3,96 EUR\nKirchensteuer 5,76 EUR\nDiese Bescheinigung ist maschinell erstellt und wird nicht unterschrieben.\nING-DiBa AG, Theodor-Heuss-Allee 2, 60486 Frankfurt am Main, HRB 7727 Amtsgericht Frankfurt",
+            &["ING", "Steuerbescheinigung|Jahressteuerbescheinigung", "2025", "!5501 884 213"],
+            &["Paul Muster"],
+        ),
+        (
+            "p18 Familienkasse Kindergeld Bescheid",
+            "Bundesagentur für Arbeit\nFamilienkasse Bayern Süd\n90306 Nürnberg\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nKindergeld-Nr. 112FK448210\nDatum 23.09.2026\nBescheid über Kindergeld\nSehr geehrter Herr Muster,\nfür Ihr Kind Lena Muster, geboren am 14.08.2026, wird Kindergeld ab August 2026 festgesetzt.\nDie Höhe des Kindergeldes beträgt derzeit 255 Euro monatlich je Kind.\nDie Zahlung erfolgt auf das Konto mit der IBAN DE12 ... 4567.\nBitte teilen Sie uns alle Änderungen, die für den Anspruch auf Kindergeld von Bedeutung sind, unverzüglich mit.\nRechtsbehelfsbelehrung\nGegen diesen Bescheid kann innerhalb eines Monats nach Bekanntgabe Einspruch eingelegt werden.\nMit freundlichen Grüßen\nIhre Familienkasse",
+            &["Familienkasse", "Kindergeld", "!112FK448210"],
+            &["Paul Muster"],
+        ),
+        (
+            "p19 Klinikum Entlassbrief",
+            "Klinikum Passau\nKlinik für Unfallchirurgie und Orthopädie\nChefarzt Prof. Dr. med. Andreas Kaiser\nInnstraße 76 · 94032 Passau\nKlinikum Passau · Innstraße 76 · 94032 Passau\nHerrn Dr. med. Florian Reiter\nFacharzt für Allgemeinmedizin\nSchustergasse 4\n94032 Passau\nPassau, 12.11.2026\nPatient: Muster, Paul, geb. 03.05.1984, Musterweg 12, 94032 Passau\nStationärer Aufenthalt vom 08.11.2026 bis 12.11.2026\nSehr geehrter Herr Kollege,\nwir berichten über den o.g. Patienten, der sich in unserer stationären Behandlung befand.\nDiagnosen: Distale Radiusfraktur rechts (S52.51)\nTherapie: Offene Reposition und Plattenosteosynthese am 09.11.2026\nVerlauf: komplikationslos, Wundverhältnisse reizlos.\nProcedere: Fadenzug am 12. postoperativen Tag, Physiotherapie, Wiedervorstellung in unserer Sprechstunde in 6 Wochen.\nMit freundlichen kollegialen Grüßen\nProf. Dr. med. A. Kaiser  Dr. med. S. Lindner, Assistenzärztin",
+            &["Klinikum", "Entlass|Arztbrief|Bericht", "!Sehr geehrte"],
+            &["Paul Muster"],
+        ),
+        (
+            "p20 Zalando Retourenbestätigung",
+            "Zalando\nWir haben deine Rücksendung erhalten\nHallo Paul,\ndeine Rücksendung ist bei uns angekommen und wird gerade bearbeitet. Die Erstattung erfolgt innerhalb von 3 Werktagen über deine ursprüngliche Zahlungsart.\nBestellnummer 10108847726531\nRücksendung vom 30.11.2026\nArtikel\nJack & Jones JJIGLENN Slim Fit Jeans, Größe 32/32 49,99 EUR\nNike Air Max SC, Größe 44 89,95 EUR\nErstattungsbetrag 139,94 EUR\nZahlungsart: PayPal\nFragen? Besuche unser Hilfe-Center.\nZalando SE, Valeska-Gert-Straße 5, 10243 Berlin, Amtsgericht Charlottenburg HRB 158855 B",
+            &["Zalando", "Rücksendung|Retoure|Erstattung", "!10108847726531"],
+            &["Paul Muster"],
+        ),
+        (
+            "p21 Kindergarten Elternbeitrag",
+            "Katholischer Kindergarten St. Anna\nTräger: Kath. Kirchenstiftung St. Anna Passau\nAnnagasse 3 · 94034 Passau\nFamilie\nPaul und Anna Muster\nMusterweg 12\n94032 Passau\nPassau, 25.11.2026\nAnpassung der Elternbeiträge zum 01.01.2027\nLiebe Eltern,\naufgrund der gestiegenen Personal- und Sachkosten hat der Kirchenverwaltungsrat beschlossen, die Elternbeiträge zum 1. Januar 2027 moderat anzupassen.\nBuchungszeit 6-7 Stunden: bisher 168,00 EUR, neu 182,00 EUR\nabzüglich staatlicher Beitragszuschuss 100,00 EUR\nIhr Elternbeitrag für Jonas: 82,00 EUR monatlich\nSpielgeld/Getränke unverändert 8,00 EUR\nDer Betrag wird wie gewohnt zum Monatsanfang abgebucht.\nWir danken Ihnen für Ihr Verständnis.\nHerzliche Grüße\nMaria Schreiner, Kindergartenleitung\nPfarrer Georg Ammer, Kirchenverwaltungsvorstand",
+            &["St. Anna|Kindergarten", "Beitrag|Gebühr"],
+            &["Paul Muster"],
+        ),
+        (
+            "p22 Vermieter Mieterhöhung",
+            "Gerhard und Monika Hofmann\nKapuzinerstraße 15\n94032 Passau\nEinschreiben\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nPassau, 21.10.2026\nMieterhöhungsverlangen gemäß § 558 BGB\nWohnung Waldweg 7, EG rechts\nSehr geehrter Herr Muster,\nhiermit bitten wir Sie, einer Erhöhung der Nettokaltmiete von derzeit 720,00 EUR auf 790,00 EUR mit Wirkung zum 01.01.2027 zuzustimmen.\nZur Begründung verweisen wir auf den qualifizierten Mietspiegel der Stadt Passau 2026. Für Ihre Wohnung (Baujahr 1998, 78 m², gute Lage) ergibt sich eine ortsübliche Vergleichsmiete von 10,40 EUR/m².\nDie Kappungsgrenze von 15 % wird eingehalten.\nBitte erklären Sie Ihre Zustimmung bis zum 31.12.2026 schriftlich.\nMit freundlichen Grüßen\nGerhard Hofmann   Monika Hofmann",
+            &["Hofmann", "Mieterhöhung", "!Sehr geehrte"],
+            &["Paul Muster"],
+        ),
+        (
+            "p23 Kaminkehrer Feuerstättenschau Rechnung",
+            "Bezirkskaminkehrermeister\nStefan Ortner\nKehrbezirk Passau 7\nHauptstraße 18 · 94036 Passau\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nRechnung Nr. 26-0731\nDatum 17.09.2026\nLiegenschaft Musterweg 12, 94032 Passau\nFür die am 15.09.2026 durchgeführten Arbeiten berechne ich nach KÜGebO:\nFeuerstättenschau 1 Gebäude 22,80 EUR\nKehrung Abgasanlage Gasfeuerung 14,20 EUR\nAbgaswegüberprüfung / CO-Messung 31,50 EUR\nArbeitswert gesamt 68,50 EUR\nzzgl. 19 % MwSt. 13,02 EUR\nGesamtbetrag 81,52 EUR\nZahlbar innerhalb von 14 Tagen ohne Abzug.\nSteuer-Nr. 153/221/40118 · VR-Bank Passau IBAN DE89 7409 0000 0001 7731 00",
+            &["Kaminkehrer|Ortner|Schornsteinfeger", "Rechnung|Feuerstättenschau", "!26-0731"],
+            &["Paul Muster"],
+        ),
+        (
+            "p24 E.ON Abschlagsänderung Gas",
+            "E.ON Energie Deutschland GmbH\nPostfach 14 47 · 84024 Landshut\nPaul Muster\nMusterweg 12\n94032 Passau\nVertragskonto 4001 7723 1098\nKundennummer 2088 4412\nLandshut, 11.11.2026\nNeuer Abschlag für Ihr Erdgas\nSehr geehrter Herr Muster,\nwie gewünscht haben wir Ihren monatlichen Abschlag für E.ON ErdgasÖko angepasst.\nBisheriger Abschlag 112,00 EUR\nNeuer Abschlag ab 01.12.2026 94,00 EUR\nWir buchen den neuen Betrag jeweils zum 1. eines Monats von Ihrem Konto ab.\nIhre Zählernummer: 7GMT0072184411\nViele Grüße\nIhr E.ON Kundenservice\nE.ON Energie Deutschland GmbH, Arnulfstraße 203, 80634 München, Amtsgericht München HRB 209212",
+            &["E.ON|EON", "Abschlag", "!4001 7723 1098"],
+            &["Paul Muster"],
+        ),
+        (
+            "p25 BZSt Steuer-ID Mitteilung Kind",
+            "Bundeszentralamt für Steuern\n53221 Bonn\nAn\nLena Muster\nbei Paul Muster\nMusterweg 12\n94032 Passau\nBonn, 02.09.2026\nMitteilung über die Zuteilung Ihrer Identifikationsnummer gemäß § 139b der Abgabenordnung\nIhre Identifikationsnummer lautet:\n57 118 492 036\nDiese Nummer wurde Ihnen vom Bundeszentralamt für Steuern zugeteilt. Sie gilt lebenslang und ändert sich auch bei Umzug oder Namensänderung nicht.\nBitte bewahren Sie dieses Schreiben sorgfältig auf. Sie benötigen die Identifikationsnummer zum Beispiel für den Kindergeldantrag.\nZu Ihrer Person sind folgende Daten gespeichert: Familienname Muster, Vorname Lena, Geburtsdatum 14.08.2026, Geburtsort Passau\nBundeszentralamt für Steuern, An der Küppe 1, 53225 Bonn",
+            &["Bundeszentralamt|BZSt", "Identifikationsnummer|Steuer-ID|Steuer-Identifikationsnummer|IdNr", "!57 118 492 036"],
+            &["Paul Muster"],
+        ),
+        (
+            "p26 Bußgeldbescheid",
+            "Bayerisches Polizeiverwaltungsamt\nZentrale Bußgeldstelle\nPostfach 1155 · 94300 Straubing\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nAktenzeichen 7.41.884213.6\nStraubing, 26.10.2026\nBußgeldbescheid\nSehr geehrter Herr Muster,\nIhnen wird vorgeworfen, am 03.10.2026 um 14:22 Uhr in Passau, B12 Höhe Hals, Fahrtrichtung Freyung, als Führer des PKW PA-PM 412 folgende Ordnungswidrigkeit begangen zu haben:\nSie überschritten die zulässige Höchstgeschwindigkeit außerhalb geschlossener Ortschaften um 23 km/h.\nZulässige Geschwindigkeit: 70 km/h. Festgestellte Geschwindigkeit (nach Toleranzabzug): 93 km/h.\nGeldbuße 150,00 EUR\nGebühren 28,50 EUR\nAuslagen 3,50 EUR\nGesamtbetrag 182,00 EUR\nEintragung im Fahreignungsregister: 1 Punkt\nBankverbindung: Staatsoberkasse Bayern IBAN DE34 7005 0000 0001 1902 15",
+            &["Bußgeld", "Polizeiverwaltungsamt|Bußgeldstelle|Polizei", "!7.41.884213.6"],
+            &["Paul Muster"],
+        ),
+        (
+            "p27 FitX Kündigungsbestätigung",
+            "FitX Deutschland GmbH\nMemmingerstraße 1 · 45141 Essen\nPaul Muster\nMusterweg 12\n94032 Passau\nMitgliedsnummer 3381-224713\nEssen, 19.11.2026\nBestätigung deiner Kündigung\nHallo Paul,\nschade, dass du gehst! Hiermit bestätigen wir den Eingang deiner Kündigung vom 15.11.2026.\nDeine Mitgliedschaft im Studio Passau-Neustift endet zum 28.02.2027.\nBis dahin kannst du natürlich weiterhin trainieren. Der letzte Beitrag in Höhe von 24,99 EUR wird am 01.02.2027 eingezogen.\nDu willst doch bleiben? Melde dich einfach im Studio.\nSportliche Grüße\nDein FitX Team\nFitX Deutschland GmbH · Amtsgericht Essen HRB 22011 · Geschäftsführer: Michael Becker",
+            &["FitX", "Kündigung", "!3381-224713"],
+            &["Paul Muster"],
+        ),
+        (
+            "p28 Eigene Kündigung Zeitschriftenabo",
+            "Paul Muster\nMusterweg 12\n94032 Passau\nTelefon 0851 / 98 77 12\nDER SPIEGEL\nKundenservice\n20637 Hamburg\nPassau, 01.12.2026\nKündigung meines Abonnements\nKundennummer 88 214 731\nSehr geehrte Damen und Herren,\nhiermit kündige ich mein Abonnement DER SPIEGEL Digital zum nächstmöglichen Zeitpunkt.\nBitte bestätigen Sie mir die Kündigung sowie das Vertragsende schriftlich.\nDie Einzugsermächtigung widerrufe ich zum Vertragsende.\nMit freundlichen Grüßen\nPaul Muster",
+            &["Kündigung", "Spiegel|SPIEGEL", "!88 214 731"],
+            &["Paul Muster"],
+        ),
+        (
+            "p29 DKB Kreditkartenabrechnung November",
+            "DKB\nDeutsche Kreditbank AG\nPaul Muster\nMusterweg 12\n94032 Passau\nKreditkartenabrechnung\nDKB Visa Debitkarte / Kreditkarte 4930 **** **** 2281\nAbrechnungszeitraum 01.11.2026 - 30.11.2026\nAbrechnungsdatum 01.12.2026\nBelegdatum Buchungsdatum Umsatz Betrag EUR\n03.11.2026 04.11.2026 DB Vertrieb GmbH Frankfurt -89,90\n09.11.2026 10.11.2026 SPOTIFY P2D4F1 Stockholm -17,99\n14.11.2026 15.11.2026 Hotel Adlon Berlin -312,00\n22.11.2026 23.11.2026 IKEA Regensburg -147,85\nSaldo der Abrechnung -567,74\nDer Betrag wird am 05.12.2026 von Ihrem Girokonto ausgeglichen.\nDeutsche Kreditbank AG, Taubenstraße 7-9, 10117 Berlin, Amtsgericht Berlin-Charlottenburg HRB 34165 B",
+            &["DKB", "Kreditkarte|Kreditkartenabrechnung|Abrechnung", "November 2026|11/2026|11.2026|Nov 2026", "!2281"],
+            &["Paul Muster"],
+        ),
+        (
+            "p30 VHS Anmeldebestätigung Kurs",
+            "Volkshochschule Passau e.V.\nNikolastraße 18 · 94032 Passau\nHerrn Paul Muster\nMusterweg 12\n94032 Passau\nTeilnehmernummer 41887\nPassau, 24.11.2026\nAnmeldebestätigung\nSehr geehrter Herr Muster,\nvielen Dank für Ihre Anmeldung. Wir bestätigen Ihnen verbindlich folgenden Kurs:\nKurs 27-412 Italienisch A1 für Anfänger\nKursleitung: Giulia Romano\n10 Termine, mittwochs 18:30-20:00 Uhr, ab 13.01.2027\nOrt: VHS-Haus, Raum 2.04\nKursgebühr 119,00 EUR\nDie Gebühr wird 14 Tage vor Kursbeginn per Lastschrift eingezogen.\nRücktritt ist bis 7 Tage vor Kursbeginn kostenfrei möglich.\nMit freundlichen Grüßen\nIhr VHS-Team",
+            &["VHS|Volkshochschule", "Anmeld|Italienisch|Kurs", "!41887"],
+            &["Paul Muster"],
+        ),
+        // ------------------------------------------------------------------
+        // BUSINESS (30)
+        // ------------------------------------------------------------------
+        (
+            "b01 Hetzner Rechnung November 2026",
+            "Hetzner Online GmbH\nIndustriestr. 25\n91710 Gunzenhausen\nNexoraHost\nInh. Paul Muster\nInnstraße 5\n94032 Passau\nRechnung\nRechnungsnr. R0024418723\nKundennummer K0817734221\nDatum 01.12.2026\nLeistungszeitraum 01.11.2026 - 30.11.2026\nPos. Bezeichnung Menge Einzelpreis Betrag\n1 Dedicated Server AX102 #2184417 1 104,00 104,00\n2 Dedicated Server AX52 #2190083 1 59,00 59,00\n3 Cloud Server CX32 nx-mon-01 1 6,80 6,80\n4 Storage Box BX21 #412887 1 10,90 10,90\n5 Zusätzliche IPv4-Adresse 2 1,70 3,40\nSumme netto 184,10 EUR\nUSt. 19 % 34,98 EUR\nGesamtbetrag 219,08 EUR\nDer Rechnungsbetrag wird per Lastschrift von Ihrem Konto eingezogen.\nHetzner Online GmbH · Geschäftsführer: Martin Hetzner, Stephan Konvickova, Günther Müller · Amtsgericht Ansbach HRB 6089 · USt-IdNr. DE812871812",
+            &["Hetzner", "Rechnung", "November 2026|11/2026|11.2026|Nov 2026", "!R0024418723", "!NexoraHost"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b02 IONOS Rechnung Oktober 2026",
+            "IONOS SE · Elgendorfer Str. 57 · 56410 Montabaur\nNexoraHost\nPaul Muster\nInnstraße 5\n94032 Passau\nRechnung\nKundennummer 412887341\nVertragsnummer 88123774\nRechnungsnummer 200087441129\nRechnungsdatum 03.10.2026\nAbrechnungszeitraum 01.10.2026 bis 31.10.2026\nProdukt Menge Preis\nMicrosoft 365 Business Basic 3 3 x 6,00 18,00\nDomain nexorahost.de 1 1,00 1,00\nMail Business 50 GB 2 2 x 3,00 6,00\nNettobetrag 25,00 EUR\nzzgl. 19 % USt 4,75 EUR\nRechnungsbetrag 29,75 EUR\nDer Betrag wird von Ihrem Konto DE.. 7731 abgebucht.\nIONOS SE, Amtsgericht Montabaur HRB 24498, Vorstand: Achim Weiß, Aufsichtsratsvorsitzender: Markus Kadelke",
+            &["IONOS", "Rechnung", "Oktober 2026|10/2026|10.2026|Okt 2026", "!200087441129"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b03 netcup Rechnung November 2026",
+            "netcup GmbH\nDaimlerstraße 25\nD-76185 Karlsruhe\nNexoraHost - Paul Muster\nInnstraße 5\n94032 Passau\nKundennummer: 241877\nRechnungsnummer: 1009847712\nRechnungsdatum: 05.11.2026\nRechnung\nPos. Artikel Laufzeit Betrag\n1 Root-Server RS 2000 G11 (v2202611882217744) 01.11.2026 - 30.11.2026 15,59 EUR\n2 VPS 1000 G11 (v2202611882219031) 01.11.2026 - 30.11.2026 6,59 EUR\n3 Failover-IP 01.11.2026 - 30.11.2026 1,00 EUR\nZwischensumme 23,18 EUR\nMwSt. 19 % 4,40 EUR\nGesamtbetrag 27,58 EUR\nZahlung per SEPA-Lastschrift.\nnetcup GmbH · Geschäftsführer: Felix Preuß, Oliver Werner · Amtsgericht Mannheim HRB 705547 · USt-ID DE 238 994 811",
+            &["netcup", "Rechnung", "November 2026|11/2026|11.2026|Nov 2026", "!1009847712"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b04 OVHcloud Rechnung Oktober 2026",
+            "OVHcloud\nOVH GmbH\nSt. Johanner Str. 41-43\n66111 Saarbrücken\nRechnung Nr. DE4418723\nDatum: 01.10.2026\nKunde: mp412887-ovh\nNexoraHost\nPaul Muster\nInnstraße 5\n94032 Passau\nDeutschland\nBeschreibung Zeitraum Menge Preis HT\nAdvance-2 Gen 2 Server ns3182447.ip-51-77-81.eu 01/10/2026 - 31/10/2026 1 89,99 EUR\nAdditional IP Block /29 01/10/2026 - 31/10/2026 1 0,00 EUR\nBackup Storage 500 GB 01/10/2026 - 31/10/2026 1 5,00 EUR\nGesamtpreis ohne MwSt. 94,99 EUR\nMwSt. 19 % 18,05 EUR\nGesamtbetrag 113,04 EUR\nZahlungsart: Kreditkarte\nOVH GmbH, Amtsgericht Saarbrücken HRB 16702, USt-IdNr. DE231425214",
+            &["OVH", "Rechnung|Invoice", "Oktober 2026|10/2026|10.2026|Okt 2026", "!DE4418723"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b05 Cloudflare Invoice November 2026",
+            "Cloudflare, Inc.\n101 Townsend St\nSan Francisco, CA 94107\nUnited States\nINVOICE\nInvoice number IN-41887234\nDate of issue November 1, 2026\nDate due November 1, 2026\nBill to\nNexoraHost\nPaul Muster\nInnstrasse 5\n94032 Passau\nGermany\nDE341887234\nDescription Qty Unit price Amount\nPro Plan - nexorahost.de Nov 1 - Dec 1, 2026 1 $25.00 $25.00\nPro Plan - nexoragamepanel.com Nov 1 - Dec 1, 2026 1 $25.00 $25.00\nArgo Smart Routing Nov 1 - Dec 1, 2026 1 $5.00 $5.00\nSubtotal $55.00\nTax (reverse charge) $0.00\nTotal $55.00\nAmount paid $55.00\nPaid with Visa ending 9012\nQuestions? Contact billing@cloudflare.com",
+            &["Cloudflare", "Invoice|Rechnung", "November 2026|11/2026|Nov 2026|2026-11", "!IN-41887234"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b06 JetBrains Jahreslizenz Invoice",
+            "JetBrains s.r.o.\nNa Hřebenech II 1718/10\n140 00 Prague 4, Czech Republic\nVAT ID CZ26502275\nInvoice\nInvoice No. 21884471-INV\nOrder No. A4418872\nInvoice Date: 2026-10-14\nCustomer:\nNexoraHost, Paul Muster\nInnstraße 5, 94032 Passau, Germany\nVAT ID: DE341887234\nProduct Subscription period Qty Price\nAll Products Pack - Commercial annual subscription (continuity discount, 3rd year) 2026-10-14 to 2027-10-13 1 EUR 539.00\nRustRover Commercial annual subscription 2026-10-14 to 2027-10-13 1 EUR 207.00\nSubtotal EUR 746.00\nVAT 0% (reverse charge, Art. 196 Council Directive 2006/112/EC) EUR 0.00\nTotal EUR 746.00\nPaid by credit card on 2026-10-14.\nThank you for choosing JetBrains!",
+            &["JetBrains", "Invoice|Rechnung|Lizenz|Subscription|Abo", "!21884471-INV"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b07 GitHub Receipt November 2026",
+            "GitHub\nReceipt\nGitHub, Inc.\n88 Colin P. Kelly Jr. Street\nSan Francisco, CA 94107\nDate 2026-11-08\nAccount nexorahost\nBilled to: Paul Muster, NexoraHost, Innstraße 5, 94032 Passau, Germany\nVAT DE341887234\nReceipt # 7HJ4KX2Q\nFor service through 2026-12-07\nGitHub Team (3 seats) $12.00\nGitHub Actions additional minutes $3.84\nGitHub Copilot Business (2 seats) $38.00\nTotal $53.84 USD\nCharged to Visa ending 9012\nTransaction ID ch_3Q8xK2LkdIwHu7ix0P9a1BcD\nIf you have any questions, visit https://github.com/contact",
+            &["GitHub", "Receipt|Rechnung|Beleg|Quittung", "November 2026|11/2026|Nov 2026|2026-11", "!ch_3Q8xK2LkdIwHu7ix0P9a1BcD"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b08 Microsoft 365 Rechnung November 2026",
+            "Microsoft\nMicrosoft Ireland Operations Ltd\nOne Microsoft Place, South County Business Park\nLeopardstown, Dublin 18, D18 P521, Ireland\nRechnung\nRechnungsnummer G071844721\nRechnungsdatum 12.11.2026\nAbrechnungszeitraum 12.11.2026 - 11.12.2026\nRechnungsadresse\nNexoraHost\nPaul Muster\nInnstraße 5\n94032 Passau, DE\nAbrechnungskonto 4f8a21c7-0c2d-4b1e-9e41-87d2a3c11f90\nProdukt Menge Betrag\nMicrosoft 365 Business Standard 3 37,50 EUR\nExchange Online (Plan 1) 2 8,00 EUR\nZwischensumme 45,50 EUR\nSteuer 0,00 EUR (Steuerschuldnerschaft des Leistungsempfängers)\nGesamt 45,50 EUR\nZahlung: Kreditkarte endend auf 9012",
+            &["Microsoft", "Rechnung", "November 2026|11/2026|11.2026|Nov 2026", "!G071844721"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b09 Telekom Business Rechnung November 2026",
+            "Telekom Deutschland GmbH\nGeschäftskunden\nTelekom Deutschland GmbH · Postfach 20 15 · 48010 Münster\nNexoraHost\nHerrn Paul Muster\nInnstraße 5\n94032 Passau\nIhre Rechnung November 2026\nKundennummer 4 418 872 341\nRechnungsnummer 7712 4418 8723\nBuchungskonto 3184 4721 7712\nDatum 06.11.2026\nBeträge in EUR netto\nMagentaZuhause Business XL (Glasfaser 1000) 89,95\nBusinessKonto Mobilfunk Business Mobil L 2 x 42,02 84,04\nFeste IP-Adresse (Block /29) 15,00\nSumme netto 188,99\nUmsatzsteuer 19 % 35,91\nRechnungsbetrag 224,90\nDer Rechnungsbetrag wird am 13.11.2026 abgebucht.\nTelekom Deutschland GmbH, Landgrabenweg 151, 53227 Bonn, Amtsgericht Bonn HRB 5919",
+            &["Telekom", "Rechnung", "November 2026|11/2026|11.2026|Nov 2026", "!7712 4418 8723"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b10 Steuerberater Rechnung Jahresabschluss 2025",
+            "Kanzlei Huber & Kollegen\nSteuerberatungsgesellschaft mbH\nResidenzplatz 9 · 94032 Passau\nNexoraHost\nHerrn Paul Muster\nInnstraße 5\n94032 Passau\nMandant 10442\nRechnung 2026/1887\nPassau, 18.11.2026\nSehr geehrter Herr Muster,\nfür unsere Tätigkeit berechnen wir Ihnen gemäß Steuerberatervergütungsverordnung (StBVV):\nErstellung der Einnahmenüberschussrechnung 2025, § 25 StBVV, Gegenstandswert 186.420 EUR, 15/20 1.128,00\nGewerbesteuererklärung 2025, § 24 Abs. 1 Nr. 5 StBVV 214,00\nUmsatzsteuererklärung 2025, § 24 Abs. 1 Nr. 8 StBVV 296,00\nAuslagenpauschale § 16 StBVV 20,00\nZwischensumme 1.658,00 EUR\n19 % USt 315,02 EUR\nRechnungsbetrag 1.973,02 EUR\nZahlbar bis 02.12.2026.\nMit freundlichen Grüßen\nAndrea Huber, Steuerberaterin\nAmtsgericht Passau HRB 9932 · Sparkasse Passau IBAN DE61 7405 0000 0000 8812 33",
+            &["Huber|Steuerberat|Kanzlei", "Rechnung", "2025", "!2026/1887"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b11 IHK Beitragsbescheid 2026",
+            "IHK Niederbayern\nIndustrie- und Handelskammer für Niederbayern in Passau\nNibelungenstraße 15 · 94032 Passau\nNexoraHost\nInh. Paul Muster\nInnstraße 5\n94032 Passau\nIdentnummer 2018847712\nPassau, 15.05.2026\nBeitragsbescheid 2026\nSehr geehrter Herr Muster,\nauf Grundlage der Beitragsordnung und der Wirtschaftssatzung der IHK Niederbayern für das Geschäftsjahr 2026 setzen wir folgenden Beitrag fest:\nGrundbeitrag 2026 (Gewerbeertrag bis 50.000 EUR) 90,00 EUR\nUmlage 2026: 0,18 % von 21.400 EUR (Bemessungsgrundlage nach Freibetrag) 38,52 EUR\nVorläufiger Beitrag 2026 128,52 EUR\nAbrechnung 2024 (endgültig) -12,10 EUR\nZu zahlen 116,42 EUR\nFällig am 15.06.2026\nRechtsbehelfsbelehrung: Gegen diesen Bescheid kann innerhalb eines Monats Klage beim Verwaltungsgericht Regensburg erhoben werden.",
+            &["IHK", "Beitrag", "2026", "!2018847712"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b12 VBG Beitragsbescheid 2025",
+            "VBG\nIhre gesetzliche Unfallversicherung\nVBG · 22281 Hamburg\nNexoraHost\nPaul Muster\nInnstraße 5\n94032 Passau\nMitgliedsnummer 418.87.7231-4\nUnternehmensnummer 112 884 213 0417\nHamburg, 21.04.2026\nBeitragsbescheid für das Jahr 2025\nSehr geehrter Herr Muster,\nauf Grund Ihres Lohnnachweises für das Jahr 2025 berechnen wir den Beitrag wie folgt:\nGefahrtarifstelle 01 Unternehmensart Software/IT-Dienstleistung, Gefahrklasse 0,55\nArbeitsentgelte 38.400 EUR\nBeitragsfuß 2025: 3,02\nBeitrag 638,43 EUR\nAnteil Insolvenzgeld-Umlage 2025 57,60 EUR\nLastenverteilung 21,40 EUR\nGesamtbetrag 717,43 EUR\nabzüglich Vorschüsse 690,00 EUR\nNachzahlung 27,43 EUR, fällig am 15.05.2026\nVBG – Verwaltungs-Berufsgenossenschaft, Massaquoipassage 1, 22305 Hamburg",
+            &["VBG|Berufsgenossenschaft", "Beitrag", "2025", "!418.87.7231-4"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b13 ELSTER UStVA Oktober 2026",
+            "ELSTER - Ihr Online-Finanzamt\nÜbertragungsprotokoll\nUmsatzsteuer-Voranmeldung 2026\nDatenübermittlung vom 09.11.2026 um 22:14:07 Uhr\nTransferticket et4418872341ab7c0e19\nAn Finanzamt Passau (9153)\nSteuernummer 153/245/61873\nUnternehmer: Paul Muster, NexoraHost, Innstraße 5, 94032 Passau\nVoranmeldungszeitraum: Oktober 2026\nZeile Kz Bezeichnung Bemessungsgrundlage Steuer\n12 81 Steuerpflichtige Umsätze 19 % 14.218,00 2.701,42\n17 21 Nicht steuerbare sonstige Leistungen (EU) 1.840,00\n37 66 Vorsteuerbeträge aus Rechnungen 612,77\n40 46 Steuerpflichtige Leistungen nach § 13b (Leistender im übrigen Gemeinschaftsgebiet) 388,40 73,80\n41 67 Vorsteuer aus Leistungen nach § 13b 73,80\n65 83 Verbleibende Umsatzsteuer-Vorauszahlung 2.088,65\nDie Daten wurden erfolgreich übermittelt.",
+            &["Umsatzsteuer-Voranmeldung|UStVA|Voranmeldung", "Oktober 2026|10/2026|10.2026|Okt 2026", "!et4418872341ab7c0e19", "!153/245/61873"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b14 Finanzamt Umsatzsteuerbescheid 2025",
+            "Finanzamt Passau\nFinanzamt Passau · Postfach 1450 · 94004 Passau\nHerrn\nPaul Muster\nNexoraHost\nInnstraße 5\n94032 Passau\nSteuernummer 153/245/61873\nDatum 02.12.2026\nBescheid für 2025 über Umsatzsteuer\nFestsetzung\nDie Umsatzsteuer wird festgesetzt auf 24.118,37 EUR.\nBerechnung der Umsatzsteuer\nSteuerpflichtige Umsätze 19 % 168.420 EUR, Steuer 31.999,80 EUR\nAbziehbare Vorsteuerbeträge 7.881,43 EUR\nAbrechnung\nfestgesetzt 24.118,37 EUR\nabzüglich Vorauszahlungen 24.118,37 EUR\nverbleibende Beträge 0,00 EUR\nDer Bescheid entspricht Ihrer Steuererklärung.\nDer Bescheid ist nach § 164 AO unter dem Vorbehalt der Nachprüfung ergangen.\nRechtsbehelfsbelehrung: Die Festsetzung kann mit dem Einspruch angefochten werden.",
+            &["Finanzamt", "Umsatzsteuer", "2025", "!153/245/61873", "!NexoraHost"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b15 Gewerbeamt Ummeldung",
+            "Stadt Passau\nAmt für Wirtschaft und Gewerbe\nGewerbeangelegenheiten\nRathausplatz 2 · 94032 Passau\nHerrn Paul Muster\nInnstraße 5\n94032 Passau\nAktenzeichen 32.1-GewA-2026-01884\nPassau, 07.07.2026\nGewerbe-Ummeldung\nEmpfangsbestätigung nach § 15 Abs. 1 GewO\nSehr geehrter Herr Muster,\nwir bestätigen den Eingang Ihrer Gewerbeummeldung vom 01.07.2026.\nBetrieb: NexoraHost\nBetriebsstätte neu: Innstraße 5, 94032 Passau (bisher Musterweg 12, 94032 Passau)\nAngemeldete Tätigkeit: Webhosting, Serververmietung, Entwicklung und Vertrieb von Software, IT-Dienstleistungen\nBeginn der neuen Tätigkeit: 01.07.2026\nGebühr 30,00 EUR\nDie Daten werden an Finanzamt, IHK, Berufsgenossenschaft und Statistisches Landesamt übermittelt.\nMit freundlichen Grüßen\nIm Auftrag\nKerstin Pöschl",
+            &["Gewerbe", "Ummeldung|Gewerbeummeldung|Gewerbe-Ummeldung", "!32.1-GewA-2026-01884"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b16 Handelsregister Eintragungsmitteilung",
+            "Amtsgericht Passau\n- Registergericht -\nAmtsgericht Passau, Zengergasse 1, 94032 Passau\nHerrn\nPaul Muster\nInnstraße 5\n94032 Passau\nGeschäftszeichen HRA 7712\nPassau, 14.08.2026\nEintragungsmitteilung\nIn das Handelsregister Abteilung A wurde am 13.08.2026 eingetragen:\nHRA 7712: NexoraHost e.K., Passau, Innstraße 5, 94032 Passau.\nEinzelkaufmann. Inhaber: Muster, Paul, Passau, *03.05.1984.\nGegenstand: Betrieb von Rechenzentrumsdiensten, Hosting und Softwareentwicklung.\nDie Eintragung wird im gemeinsamen Registerportal der Länder bekanntgemacht.\nKostenrechnung folgt gesondert durch die Landesjustizkasse Bamberg.\nDiese Mitteilung wurde maschinell erstellt und ist ohne Unterschrift gültig.",
+            &["Handelsregister|Amtsgericht|Registergericht", "Eintragung"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b17 DATEV Rechnung November 2026",
+            "DATEV eG\n90329 Nürnberg\nNexoraHost\nPaul Muster\nInnstraße 5\n94032 Passau\nRechnung\nRechnungsnummer 8841-77231-2611\nBeraternummer 41887 / Mandantennummer 10442\nRechnungsdatum 30.11.2026\nLeistungszeitraum November 2026\nLeistung Menge Betrag\nDATEV Unternehmen online Basis 1 9,90\nBelege online Speicher (pro 1.000 Belege) 2 4,40\nBank online Kontoabruf 2 Konten 2,80\nNettobetrag 17,10 EUR\nUmsatzsteuer 19 % 3,25 EUR\nGesamtbetrag 20,35 EUR\nDer Betrag wird per Lastschrift eingezogen.\nDATEV eG, Paumgartnerstr. 6-14, 90429 Nürnberg, Genossenschaftsregister Nürnberg GnR 70, Vorstand: Prof. Dr. Robert Mayr (Vorsitzender)",
+            &["DATEV", "Rechnung", "November 2026|11/2026|11.2026|Nov 2026", "!8841-77231-2611"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b18 VR-Bank Kontoauszug Geschäftskonto November",
+            "VR-Bank Passau-Freyung eG\nKontoauszug Nr. 11/2026\nGeschäftskonto\nNexoraHost e.K. Inh. Paul Muster\nIBAN DE89 7409 0000 0004 4188 72\nAuszugsdatum 30.11.2026\nBu-Tag Wert Vorgang Betrag EUR\n01.11. 01.11. Kontostand alt 18.431,22\n02.11. 02.11. SEPA-Lastschrift Hetzner Online GmbH R0024312877 -219,08\n04.11. 04.11. Gutschrift Kanzlei Wagner RE-2026-0412 1.428,00\n06.11. 06.11. SEPA-Lastschrift Telekom Deutschland -224,90\n10.11. 10.11. Überweisung Finanzamt Passau UStVA 10/2026 -2.088,65\n15.11. 15.11. Gutschrift Bäckerei Schmid GmbH Hosting Nov 238,00\n28.11. 28.11. Überweisung Privatentnahme -2.500,00\n30.11. 30.11. Kontostand neu 15.064,59\nVR-Bank Passau-Freyung eG · Genossenschaftsregister Passau GnR 112",
+            &["VR-Bank|VR Bank|Volksbank", "Kontoauszug", "November 2026|11/2026|11.2026|Nov 2026", "!DE89 7409"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b19 Grenke Leasing Rechnung",
+            "GRENKE\nGRENKELEASING AG · Neuer Markt 2 · 76532 Baden-Baden\nNexoraHost e.K.\nHerrn Paul Muster\nInnstraße 5\n94032 Passau\nLeasingvertrag Nr. 088-4418723-001\nRechnungsnummer 2611884721\nBaden-Baden, 01.11.2026\nRechnung Leasingrate\nSehr geehrter Herr Muster,\nfür den oben genannten Leasingvertrag berechnen wir Ihnen die Leasingrate für den Zeitraum 01.11.2026 - 30.11.2026.\nLeasingobjekt: 2 x Dell PowerEdge R660xs, 1 x Netgear Switch XS728T\nLeasingrate netto 312,40 EUR\nUSt 19 % 59,36 EUR\nGesamt 371,76 EUR\nDer Betrag wird am 05.11.2026 per Lastschrift eingezogen.\nGRENKELEASING AG, Amtsgericht Mannheim HRB 201836, Vorstand: Dr. Sebastian Hirsch (Vorsitzender)",
+            &["Grenke|GRENKE", "Leasing", "November 2026|11/2026|11.2026|Nov 2026", "!088-4418723-001"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b20 Autohaus Inspektion Firmenwagen",
+            "Autohaus Brandl GmbH & Co. KG\nVW · Audi · Skoda Service\nSpitalhofstraße 88 · 94032 Passau\nNexoraHost e.K.\nPaul Muster\nInnstraße 5\n94032 Passau\nRechnung Nr. W-26-18847\nAuftrag 441887 vom 24.11.2026\nFahrzeug: Skoda Octavia Combi iV, PA-NX 100, FIN TMBJR7NX4P1184472, km-Stand 48.213\nPos. Leistung Betrag\n1 Inspektionsservice nach Herstellervorgabe 189,00\n2 Bremsflüssigkeit wechseln 64,50\n3 Pollenfilter erneuern inkl. Material 48,90\n4 Scheibenwischer vorne 39,80\nSumme netto 342,20 EUR\nMwSt. 19 % 65,02 EUR\nGesamtbetrag 407,22 EUR\nBetrag erhalten per EC-Karte am 25.11.2026.\nAutohaus Brandl GmbH & Co. KG · Amtsgericht Passau HRA 3312 · Kompl.: Brandl Verwaltungs GmbH HRB 5521",
+            &["Brandl|Autohaus", "Inspektion|Rechnung|Werkstatt", "!W-26-18847", "!TMBJR7NX4P1184472"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b21 INWX Domain-Rechnung November 2026",
+            "INWX GmbH\nPrinzessinnenstr. 30 · 10969 Berlin\nNexoraHost, Paul Muster, Innstraße 5, 94032 Passau\nRechnung\nRechnungsnummer: 2026-441872\nKunden-ID: 188472\nDatum: 02.11.2026\nDomain-Verlängerungen\nnexorahost.de 12 Monate 01.11.2026 - 31.10.2027 4,49\nnexoragamepanel.com 12 Monate 05.11.2026 - 04.11.2027 11,90\nbaeckerei-schmid-passau.de 12 Monate 08.11.2026 - 07.11.2027 4,49\nzur-post-gasthof.de 12 Monate 19.11.2026 - 18.11.2027 4,49\nSumme netto 25,37 EUR\nUSt. 19 % 4,82 EUR\nSumme brutto 30,19 EUR\nDer Betrag wurde Ihrem Guthaben belastet.\nINWX GmbH · Amtsgericht Charlottenburg HRB 225164 B · Geschäftsführer: Lutz Nickel",
+            &["INWX", "Rechnung|Domain", "November 2026|11/2026|11.2026|Nov 2026", "!2026-441872"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b22 PSW Group SSL-Zertifikat Rechnung",
+            "PSW GROUP GmbH & Co. KG\nFlemingstraße 20-22 · 36041 Fulda\nNexoraHost e.K.\nPaul Muster\nInnstraße 5\n94032 Passau\nRechnung Nr. RE-2610-4418\nKundennummer 77231\nDatum 21.10.2026\nPos. Artikel Laufzeit Netto\n1 Sectigo PositiveSSL Wildcard *.nexorahost.de 1 Jahr 69,00\n2 Sectigo OV SSL kanzlei-wagner-passau.de 1 Jahr 89,00\nZwischensumme 158,00 EUR\nMwSt. 19 % 30,02 EUR\nGesamtbetrag 188,02 EUR\nZahlbar innerhalb 14 Tagen ohne Abzug auf IBAN DE57 5305 0180 0000 1188 47.\nPSW GROUP GmbH & Co. KG · Amtsgericht Fulda HRA 4441 · Persönlich haftende Gesellschafterin: PSW Verwaltungs GmbH",
+            &["PSW", "SSL|Zertifikat|Rechnung", "!RE-2610-4418"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b23 Eigener Hostingvertrag mit Kunde",
+            "NexoraHost e.K. · Inh. Paul Muster · Innstraße 5 · 94032 Passau\nHosting- und Wartungsvertrag\nzwischen\nNexoraHost e.K., Innstraße 5, 94032 Passau, vertreten durch den Inhaber Paul Muster\n- nachfolgend Anbieter -\nund\nBäckerei Schmid GmbH, Am Schanzl 12, 94032 Passau, vertreten durch den Geschäftsführer Johann Schmid\n- nachfolgend Kunde -\n§ 1 Vertragsgegenstand\nDer Anbieter stellt dem Kunden Speicherplatz auf einem Webserver für die Website baeckerei-schmid-passau.de, fünf E-Mail-Postfächer sowie den Onlineshop für Vorbestellungen bereit.\n§ 2 Leistungen\nVerfügbarkeit 99,5 % im Jahresmittel, tägliche Datensicherung mit 30 Tagen Aufbewahrung, Sicherheitsupdates.\n§ 3 Vergütung\nMonatlich 200,00 EUR netto zzgl. gesetzlicher USt, zahlbar monatlich im Voraus.\n§ 4 Laufzeit\nDer Vertrag beginnt am 01.01.2027 und läuft 24 Monate. Er verlängert sich jeweils um 12 Monate, wenn er nicht mit einer Frist von 3 Monaten gekündigt wird.\nPassau, den 30.11.2026\n_____________________ _____________________\nPaul Muster, NexoraHost Johann Schmid, Bäckerei Schmid GmbH",
+            &["Vertrag|Hostingvertrag|Hosting-Vertrag|Wartungsvertrag", "Schmid"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b24 Eigene Ausgangsrechnung an Kanzlei",
+            "NexoraHost e.K.\nHosting · Server · Software\nInnstraße 5 · 94032 Passau · Tel. 0851 / 98 77 00 · info@nexorahost.de\nNexoraHost · Innstraße 5 · 94032 Passau\nRechtsanwaltskanzlei Wagner\nHerrn RA Dr. Markus Wagner\nGrabengasse 11\n94032 Passau\nRechnung RE-2026-0471\nKundennummer 10017\nRechnungsdatum 01.12.2026\nLeistungszeitraum Dezember 2026\nSehr geehrter Herr Dr. Wagner,\nfür unsere Leistungen erlauben wir uns zu berechnen:\nPos. Leistung Menge Einzelpreis Gesamt\n1 Managed Server Business (inkl. Backup) 1 89,00 89,00\n2 Microsoft 365 Business Standard Lizenzen 6 12,50 75,00\n3 Fernwartung Arbeitsplätze (Pauschale) 1 150,00 150,00\n4 SSL-Zertifikat OV (anteilig) 1 8,50 8,50\nNettobetrag 322,50 EUR\nUSt 19 % 61,28 EUR\nRechnungsbetrag 383,78 EUR\nBitte überweisen Sie den Betrag bis zum 15.12.2026 auf unser Konto.\nNexoraHost e.K. · Inhaber Paul Muster · Amtsgericht Passau HRA 7712 · USt-IdNr. DE341887234 · VR-Bank Passau-Freyung IBAN DE89 7409 0000 0004 4188 72",
+            &["Rechnung", "Wagner", "!RE-2026-0471"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b25 Eigenes Angebot an Physiopraxis",
+            "NexoraHost e.K. · Innstraße 5 · 94032 Passau\nPhysiotherapie Lehner\nFrau Sabine Lehner\nBahnhofstraße 40\n94032 Passau\nAngebot AN-2026-118\nDatum 26.11.2026\ngültig bis 31.12.2026\nIhr Ansprechpartner: Paul Muster\nNeue IT-Ausstattung und Praxis-Hosting\nSehr geehrte Frau Lehner,\nvielen Dank für das freundliche Gespräch am Montag. Wie besprochen bieten wir Ihnen an:\n1 Einrichtung DSGVO-konformer E-Mail-Postfächer (5 Stück) 250,00\n2 Website-Hosting inkl. Terminbuchungs-Plugin, monatlich 29,00\n3 NAS Synology DS224+ inkl. 2 x 4 TB, Einrichtung und Verschlüsselung 890,00\n4 Verschlüsseltes Offsite-Backup, monatlich 15,00\nEinmalig netto 1.140,00 EUR, monatlich netto 44,00 EUR\nAlle Preise zzgl. 19 % USt.\nWir freuen uns auf Ihren Auftrag.\nMit freundlichen Grüßen\nPaul Muster\nNexoraHost e.K. · Amtsgericht Passau HRA 7712 · USt-IdNr. DE341887234",
+            &["Angebot", "Lehner|Physio", "!AN-2026-118"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b26 Eigene Mahnung an Gasthof",
+            "NexoraHost e.K. · Innstraße 5 · 94032 Passau\nGasthof zur Post\nHerrn Alois Bauer\nMarktplatz 3\n94104 Tittling\nPassau, 04.12.2026\n2. Mahnung\nRechnung RE-2026-0398 vom 01.10.2026 über 178,50 EUR\nSehr geehrter Herr Bauer,\nleider konnten wir trotz unserer Zahlungserinnerung vom 03.11.2026 noch keinen Zahlungseingang zu oben genannter Rechnung feststellen.\nOffener Betrag 178,50 EUR\nMahngebühr 5,00 EUR\nGesamt 183,50 EUR\nBitte überweisen Sie den Gesamtbetrag bis spätestens 14.12.2026. Sollte bis dahin kein Zahlungseingang erfolgen, sehen wir uns gezwungen, die Website zur-post-gasthof.de sowie die E-Mail-Postfächer vorübergehend zu sperren.\nSollten Sie die Zahlung bereits veranlasst haben, betrachten Sie dieses Schreiben bitte als gegenstandslos.\nMit freundlichen Grüßen\nPaul Muster\nNexoraHost e.K. · VR-Bank Passau-Freyung IBAN DE89 7409 0000 0004 4188 72",
+            &["Mahnung", "Gasthof|zur Post", "!RE-2026-0398"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b27 Eigener AV-Vertrag mit Arztpraxis",
+            "Vertrag zur Auftragsverarbeitung gemäß Art. 28 DSGVO\nzwischen\nPraxis Dr. med. Christine Kern, Fachärztin für Innere Medizin, Ludwigsplatz 2, 94032 Passau\n- Verantwortlicher -\nund\nNexoraHost e.K., Inhaber Paul Muster, Innstraße 5, 94032 Passau\n- Auftragsverarbeiter -\n1. Gegenstand und Dauer\nGegenstand des Auftrags ist der Betrieb der E-Mail-Infrastruktur und die verschlüsselte Datensicherung der Praxis. Die Dauer entspricht der Laufzeit des Hauptvertrags vom 15.11.2026.\n2. Art der Daten\nKontaktdaten, Kommunikationsdaten, Gesundheitsdaten (besondere Kategorien nach Art. 9 DSGVO) in verschlüsselter Form.\n3. Technische und organisatorische Maßnahmen\nSiehe Anlage 1 (TOM): Verschlüsselung at rest (AES-256), Rechenzentrum in Deutschland (ISO 27001), Zwei-Faktor-Authentifizierung.\n4. Unterauftragsverarbeiter\nHetzner Online GmbH, Gunzenhausen (Rechenzentrum Falkenstein)\n5. Weisungsrecht\n...\nPassau, 15.11.2026\nDr. med. C. Kern                Paul Muster",
+            &["Auftragsverarbeitung|AV-Vertrag|AVV|DSGVO", "Kern"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b28 Kündigung durch Kunde Fahrschule",
+            "Fahrschule Maier\nInh. Robert Maier\nNeuburger Straße 77\n94036 Passau\nNexoraHost\nz. Hd. Herrn Muster\nInnstraße 5\n94032 Passau\nPassau, 28.11.2026\nKündigung Hosting-Vertrag Kundennummer 10023\nSehr geehrter Herr Muster,\nhiermit kündige ich den Vertrag über das Webhosting für fahrschule-maier-passau.de sowie die drei E-Mail-Postfächer fristgerecht zum 28.02.2027.\nWir wechseln zu einem Komplettanbieter für Fahrschulsoftware, der das Hosting mit übernimmt. Bitte stellen Sie mir den Auth-Code für die Domain rechtzeitig zur Verfügung.\nMit Ihrer Arbeit waren wir immer sehr zufrieden, vielen Dank dafür.\nBitte bestätigen Sie mir den Eingang der Kündigung.\nMit freundlichen Grüßen\nRobert Maier",
+            &["Maier|Fahrschule", "Kündigung", "!NexoraHost"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b29 Support-Mail Kunde Hotel",
+            "Von: Claudia Reiter <rezeption@hotel-seeblick-ilzstadt.de>\nAn: support@nexorahost.de\nDatum: Mo., 07.12.2026, 07:41\nBetreff: DRINGEND - keine E-Mails seit gestern Abend\nGuten Morgen Herr Muster,\nseit gestern Abend ca. 21 Uhr kommen bei uns an der Rezeption keine E-Mails mehr an. Gäste sagen, dass ihre Buchungsanfragen mit einer Fehlermeldung zurückkommen (Mailbox full?). Ausgehende Mails funktionieren noch.\nBetroffen ist vor allem das Postfach info@hotel-seeblick-ilzstadt.de. Wir haben heute 14 Anreisen und sind auf die Anfragen angewiesen.\nKönnen Sie sich das bitte so schnell wie möglich anschauen? Ich bin bis 14 Uhr unter 0851 / 7 22 18 erreichbar.\nVielen Dank und viele Grüße\nClaudia Reiter\nHotel Seeblick Ilzstadt\nIlzleite 3, 94034 Passau",
+            &["Seeblick|Hotel", "E-Mail|Mail|Support|Störung|Problem|Ausfall|Postfach"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "b30 Stadt Gewerbesteuerbescheid 2025",
+            "Stadt Passau\nStadtkämmerei – Steueramt\nStadt Passau · 94030 Passau\nHerrn\nPaul Muster\nFirma NexoraHost\nInnstraße 5\n94032 Passau\nKassenzeichen 6.0412.887231.4\nPassau, 19.11.2026\nBescheid über Gewerbesteuer für das Kalenderjahr 2025 und über Vorauszahlungen ab 2027\nSehr geehrter Herr Muster,\nauf Grund des Gewerbesteuermessbescheides des Finanzamts Passau vom 04.11.2026 wird festgesetzt:\nSteuermessbetrag 1.142,00 EUR x Hebesatz 400 % = Gewerbesteuer 2025 4.568,00 EUR\nabzüglich bisher festgesetzter Vorauszahlungen 3.600,00 EUR\nNachzahlung 968,00 EUR, fällig am 22.12.2026\nVorauszahlungen ab 2027: vierteljährlich 1.142,00 EUR zum 15.02., 15.05., 15.08., 15.11.\nRechtsbehelfsbelehrung: Gegen diesen Bescheid kann innerhalb eines Monats Widerspruch erhoben werden.",
+            &["Gewerbesteuer", "2025", "Passau|Stadt", "!6.0412.887231.4", "!NexoraHost"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        // ------------------------------------------------------------------
+        // HARD CASES (20)
+        // ------------------------------------------------------------------
+        (
+            "h01 OCR noise Stadtwerke Rechnung Wasser",
+            "St adtwerke Passa u GmbH\nRegensb urger Str. 29 94036 Pas sau\nP aul Mu5ter\nMu sterweg l2\n94O32 Passau\nKundennr. 2OO4l78823\nDatum O2.ll.2O26\nRechnunq Wasser / Abwasser\nAbrechnungszeitr aum Ol.ll.2O25 - 3l.lO.2O26\nVerbrauch 8 4 m³\nWasserpreis 84 m³ x 2,l3 = l78,92 EUR\nAbwasser 84 m³ x 2,9O = 243,6O EUR\nGrundgeb ühr l2 x 4,5O = 54,OO EUR\nSumme 476,52 EUR\nab zgl. Abschläge 48O,OO EUR\nGuthaben 3,48 EUR\nNeuer Absch1ag ab Jan uar 2O27: 4O,OO EUR\nStadtwer ke Passau GmbH Amtsger icht Passau HRB 3Oll",
+            &["Stadtwerke", "Rechnung|Abrechnung", "Wasser", "!2OO4l78823"],
+            &["Paul Muster"],
+        ),
+        (
+            "h02 OCR noise Finanzamt Vorauszahlung",
+            "F1nanzamt Pa ssau\nPostfach l45O · 94OO4 Passau\nH errn\nPaul Mus ter\nInnstra ße 5\n94O32 Passau\nSteuernumrner l53/245/6l873\nDatum 2l.O9.2O26\nBesche id über Vorauszah1ungen zur Einkommen steuer\nund Solidari tätszuschlag ab 2O27\nD ie Vorausza hlungen werden w ie folgt festgesetzt:\nFälligke it Einkommensteuer Soli\nlO.O3.2O27 l.85O,OO O,OO\nlO.O6.2O27 l.85O,OO O,OO\nlO.O9.2O27 l.85O,OO O,OO\nlO.l2.2O27 l.85O,OO O,OO\nBegrün dung: Die Vorauszahlungen wurden an die Ergebn isse der Veranlagung 2O25 angepasst.\nRechtsbe helfsbelehrung ...",
+            &["Finanzamt", "Vorauszahlung", "2027|2O27", "!l53/245/6l873"],
+            &["Paul Muster"],
+        ),
+        (
+            "h03 Photo receipt Bauhaus partial",
+            "BAU HAUS\nFiliale Passau\nKundenservice 0800 3 90 50 00\n...\n4 x Spax Univ. 4x40 500St 12,99 51,96 A\n1 x Bosch Bohrer-Set 7tlg 24,95 A\n1 x Silikon transp. 310ml 6,49 A\n2 x Kabelbinder 200mm 100St 4,29 8,58 A\n----------\nSUMME EUR 91,98\nGeg. EC-Karte 91,98\nMwSt A 19% netto 77,29 MwSt 14,69\nBon 4412 Kasse 07 03.12.2026 16:42\nVielen Dank für Ihren Einkauf\n[unleserlich]",
+            &["Bauhaus|BAUHAUS|BAU HAUS", "Kassenbon|Beleg|Quittung|Bon|Einkauf|Kassenzettel", "!4412"],
+            &["Paul Muster"],
+        ),
+        (
+            "h04 Tankbeleg Aral",
+            "ARAL\nTankstelle Passau-Hacklberg\nInh. Johann Wimmer\nNeuburger Str. 141\n94036 Passau\nSt.-Nr. 153/230/11872\n*** BELEG ***\nSäule 4 Super E10\n48,37 l x 1,749 EUR/l\nBetrag 84,60 EUR A\nNetto 71,09 MwSt 19% 13,51\nGESAMT 84,60 EUR\nKartenzahlung girocard\nBeleg-Nr. 0441 Terminal 58821774\n05.12.2026 08:12\nVielen Dank und gute Fahrt!",
+            &["Aral|ARAL", "Tank|Beleg|Quittung|Kassenbon", "!58821774"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h05 Bewirtungsbeleg Restaurant",
+            "Gasthaus Zur Linde\nLindenweg 2 · 94032 Passau\nSt.Nr. 153/231/44187\nRechnung Nr. 88412\nTisch 7 Bed. Sabine\n02.12.2026 19:58\n2 Schweinebraten m. Knödel 15,90 31,80\n1 Zwiebelrostbraten 24,50 24,50\n3 Helles 0,5 4,40 13,20\n1 Apfelschorle 0,5 3,80 3,80\n1 Kaiserschmarrn 9,80 9,80\nSumme 83,10\ndarin MwSt 7% Speisen 66,10 / 4,32\ndarin MwSt 19% Getränke 17,00 / 2,71\nGegeben EC 83,10\nAngaben zum Nachweis der Höhe und der betrieblichen Veranlassung von Bewirtungsaufwendungen\nBewirtete Personen: Dr. Markus Wagner, Robert Maier, Paul Muster\nAnlass: Projektbesprechung Serverumzug Kanzlei\nOrt, Datum, Unterschrift: Passau, 02.12.2026 P. Muster",
+            &["Linde", "Bewirtung|Beleg|Rechnung|Quittung", "!88412"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h06 Zwei Spalten DEVK Beitragsrechnung",
+            "DEVK Versicherungen Ihre Ansprechpartnerin\nDEVK · 50735 Köln Frau Jasmin Krüger\nHerrn Paul Muster Telefon 0221 757-4418\nMusterweg 12 Fax 0221 757-2000\n94032 Passau kundenservice@devk.de\nVersicherungsnummer 4 418 872 31 Köln, 12.11.2026\nBeitragsrechnung 2027 Privat-Haftpflichtversicherung\nSehr geehrter Herr Muster, Ihre Vorteile bei der DEVK:\nzum 01.01.2027 wird Ihr Jahresbeitrag fällig. - Schadenservice rund um die Uhr\nPrivat-Haftpflicht Komfort Familie 74,88 EUR - Deckung 50 Mio. EUR\nVersicherungsteuer 19 % 14,23 EUR - Ausfalldeckung inklusive\nZu zahlen 89,11 EUR\nWir buchen den Betrag zum Fälligkeitstermin ab.\nDEVK Allgemeine Versicherungs-AG · Riehler Straße 190 · 50735 Köln · Amtsgericht Köln HRB 9381",
+            &["DEVK", "Haftpflicht|Beitragsrechnung|Beitrag", "2027", "!4 418 872 31"],
+            &["Paul Muster"],
+        ),
+        (
+            "h07 Zwei Spalten Commerzbank Preisänderung",
+            "COMMERZBANK Filiale Passau\nCommerzbank AG · 94030 Passau Ludwigstraße 22\nNexoraHost e.K. 94032 Passau\nHerrn Paul Muster Ihr Berater: Herr Florian Aigner\nInnstraße 5 Telefon 0851 50 44-187\n94032 Passau Datum 30.10.2026\nKontonummer 4418872 00 BLZ 740 400 82\nWichtige Information: Änderung Ihres Kontomodells zum 01.02.2027\nSehr geehrter Herr Muster,\nzum 1. Februar 2027 passen wir die Preise für das Geschäftskonto Klassik an: Was ändert sich?\nKontoführung bisher 9,90 EUR neu 12,90 EUR monatlich Kontoführung +3,00 EUR\nBeleglose Buchungen weiterhin 0,10 EUR Debitkarte unverändert\nWenn Sie nicht bis zum 31.01.2027 widersprechen, gilt Ihre Zustimmung als erteilt.\nCommerzbank AG · Vorsitzende des Vorstands: Bettina Orlopp · Amtsgericht Frankfurt am Main HRB 32000",
+            &["Commerzbank", "Preis|Entgelt|Konto|Änderung", "!4418872 00", "!NexoraHost"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h08 English AWS invoice November 2026",
+            "Amazon Web Services EMEA SARL\n38 Avenue John F. Kennedy, L-1855, Luxembourg\nTax Invoice\nInvoice Number: EUINDE26-4418872\nInvoice Date: December 2, 2026\nAccount number: 4418 8723 1774\nBill to Address:\nATTN: Paul Muster\nNexoraHost\nInnstrasse 5\nPassau, 94032, DE\nThis invoice is for the billing period November 1 - November 30, 2026\nSummary\nAmazon Simple Storage Service charges EUR 18.42\nAmazon Route 53 charges EUR 3.10\nAmazon CloudFront charges EUR 1.77\nTotal pre-tax EUR 23.29\nVAT 0% EUR 0.00\nTotal for this invoice EUR 23.29\nThis transaction is subject to reverse charge VAT. Customer VAT ID DE341887234.",
+            &["AWS|Amazon Web Services", "Invoice|Rechnung", "November 2026|11/2026|Nov 2026|2026-11", "!EUINDE26-4418872"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h09 English Backblaze invoice November 2026",
+            "Backblaze, Inc.\n201 Baldwin Ave.\nSan Mateo, CA 94401 USA\nInvoice\nInvoice #: BB-2026-11-441887\nInvoice date: 12/01/2026\nAccount: billing@nexorahost.de\nGroup: NexoraHost Backups\nService period: 11/01/2026 - 11/30/2026\nItem Quantity Rate Amount\nB2 Cloud Storage (avg. TB stored) 3.84 TB $6.00/TB $23.04\nB2 Download (beyond free tier) 0.12 TB $10.00/TB $1.20\nClass B transactions 1,880,000 $0.004/10k $0.75\nSubtotal $24.99\nTax $0.00\nTotal Due $24.99\nCharged to card ending 9012 on 12/01/2026.\nThank you for using Backblaze!",
+            &["Backblaze", "Invoice|Rechnung", "November 2026|11/2026|Nov 2026|2026-11", "!BB-2026-11-441887"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h10 English NDA from US company",
+            "MUTUAL NON-DISCLOSURE AGREEMENT\nThis Mutual Non-Disclosure Agreement (the Agreement) is entered into as of November 23, 2026 (the Effective Date) by and between:\nAcme Gaming LLC, a Delaware limited liability company with offices at 500 Congress Ave, Suite 1200, Austin, TX 78701, USA (Acme), and\nNexoraHost e.K., a sole proprietorship organized under the laws of Germany, with its principal place of business at Innstrasse 5, 94032 Passau, Germany (NexoraHost).\n1. Purpose. The parties wish to explore a business relationship concerning managed game server hosting for Acme titles in the European Union (the Purpose).\n2. Confidential Information. Confidential Information means any non-public information disclosed by either party ...\n3. Term. This Agreement shall remain in effect for two (2) years from the Effective Date.\n4. Governing Law. This Agreement shall be governed by the laws of the State of Delaware.\nIN WITNESS WHEREOF, the parties have executed this Agreement.\nAcme Gaming LLC NexoraHost e.K.\nBy: Jennifer Walsh, COO By: Paul Muster, Owner",
+            &["NDA|Non-Disclosure|Geheimhaltung|Vertraulichkeit", "Acme"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h11 Weitergeleitete Hetzner Abuse-Meldung",
+            "---------- Weitergeleitete Nachricht ---------\nVon: Paul Muster <paul@nexorahost.de>\nDatum: Sa., 5. Dez. 2026 um 09:12\nBetreff: WG: Abuse Message [AbuseID:8F41C2:1A]: Netscan from 88.198.44.17\nAn: <archiv@nexorahost.de>\nzur Ablage, Kunde informiert, Container gestoppt.\n---------- Forwarded message ---------\nFrom: Hetzner Abuse Team <abuse@hetzner.com>\nDate: Fri, 4 Dec 2026 at 23:47\nSubject: Abuse Message [AbuseID:8F41C2:1A]: Netscan from 88.198.44.17\nDear Sir or Madam,\nwe have received a report regarding your server 88.198.44.17 (AX52 #2190083). Please take all necessary measures to avoid this in the future and send us a statement within 24 hours.\nIf you do not react, we reserve the right to block the IP address.\n> Reported: port scanning on TCP 22 against 4,812 hosts\nKind regards\nAbuse Team\nHetzner Online GmbH\nIndustriestr. 25, 91710 Gunzenhausen",
+            &["Hetzner", "Abuse|Missbrauch|Netscan", "!8F41C2", "!WG:"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h12 Weitergeleitete Hotelbuchung",
+            "Von: Anna Muster <anna.muster@posteo.de>\nGesendet: Mittwoch, 2. Dezember 2026 20:15\nAn: Paul Muster <paul.muster@posteo.de>\nBetreff: Fwd: Ihre Buchung ist bestätigt: Berghotel Sonnalm\nHier die Bestätigung für Ostern, kannst du's ablegen? LG Anna\n-------- Original-Nachricht --------\nVon: Booking.com <noreply@booking.com>\nBetreff: Ihre Buchung ist bestätigt: Berghotel Sonnalm\nVielen Dank, Anna! Ihre Buchung im Berghotel Sonnalm in Saalbach-Hinterglemm ist bestätigt.\nBuchungsnummer: 4418.872.317\nPIN-Code: 7721\nAnreise: Samstag, 27. März 2027 (ab 15:00)\nAbreise: Samstag, 3. April 2027 (bis 10:00)\n1 Familienzimmer mit Balkon, Halbpension, 2 Erwachsene, 2 Kinder\nGesamtpreis: EUR 2.184,00\nZahlung: vor Ort im Hotel\nKostenlose Stornierung bis 27. Februar 2027",
+            &["Sonnalm|Booking", "Buchung|Reservierung|Hotel", "!4418.872.317", "!Fwd"],
+            &["Paul Muster"],
+        ),
+        (
+            "h13 Absender nur im Fußzeile Elektriker",
+            "Herrn\nPaul Muster\nMusterweg 12\n94032 Passau\nPassau, 26.11.2026\nRechnung Nr. 2026-0884\nBauvorhaben: Musterweg 12, Arbeitszimmer / Serverschrank Keller\nSehr geehrter Herr Muster,\nfür die ausgeführten Arbeiten erlauben wir uns zu berechnen:\n1 Verlegen NYM-J 5x2,5 inkl. Material, 18 m 142,20\n2 CEE-Steckdose 16A, 3-polig, Aufputz 68,40\n3 FI/LS-Schalter B16 30mA 89,00\n4 Arbeitszeit Monteur 4,5 Std. à 62,00 279,00\n5 Anfahrtspauschale 25,00\nNetto 603,60 EUR\nMwSt. 19 % 114,68 EUR\nGesamt 718,28 EUR\nZahlbar innerhalb 14 Tagen ohne Abzug.\nVielen Dank für Ihren Auftrag.\nElektro Gruber GmbH · Meisterbetrieb · Am Industriepark 9 · 94036 Passau · Tel. 0851 75 21 40 · Amtsgericht Passau HRB 4410 · GF Martin Gruber · Sparkasse Passau DE22 7405 0000 0008 8412 00",
+            &["Gruber|Elektro", "Rechnung", "!2026-0884", "!Paul Muster"],
+            &["Paul Muster"],
+        ),
+        (
+            "h14 Absender nur im Fußzeile Eigentümerversammlung",
+            "Herrn\nPaul Muster\nWaldweg 7\n94034 Passau\n10. November 2026\nEinladung zur ordentlichen Eigentümerversammlung 2026\nWEG Waldweg 5-9, Passau\nSehr geehrte Damen und Herren,\nhiermit laden wir Sie zur ordentlichen Eigentümerversammlung ein.\nTermin: Donnerstag, 3. Dezember 2026, 18:30 Uhr\nOrt: Pfarrsaal St. Peter, Peterweg 2, Passau\nTagesordnung\nTOP 1 Begrüßung und Feststellung der Beschlussfähigkeit\nTOP 2 Jahresabrechnung 2025 und Entlastung des Verwalters\nTOP 3 Wirtschaftsplan 2027\nTOP 4 Sanierung der Tiefgaragenzufahrt, Angebote siehe Anlage\nTOP 5 Verschiedenes\nSollten Sie verhindert sein, können Sie sich mit beiliegender Vollmacht vertreten lassen.\nMit freundlichen Grüßen\ni. A. Claudia Fischer\nWohnbau Passau Immobilienverwaltung GmbH · Theresienstraße 4 · 94032 Passau · HRB 5823 · zertifizierter Verwalter nach § 26a WEG",
+            &["Eigentümerversammlung", "Wohnbau|WEG|Waldweg", "!Sehr geehrte"],
+            &["Paul Muster"],
+        ),
+        (
+            "h15 Mehrere Firmen Inkasso fuer Vodafone",
+            "EOS Deutscher Inkasso-Dienst GmbH\nSteindamm 71 · 20099 Hamburg\nHerrn\nPaul Muster\nMusterweg 12\n94032 Passau\nUnser Zeichen 77 441 887 231\nHamburg, 01.12.2026\nZahlungsaufforderung\nGläubiger: Vodafone GmbH, Ferdinand-Braun-Platz 1, 40549 Düsseldorf\nUrsprüngliche Forderung aus Kundenkonto 117 448 209\nSehr geehrter Herr Muster,\ndie Vodafone GmbH hat uns mit der Einziehung der nachstehenden Forderung beauftragt:\nHauptforderung Rechnung vom 04.09.2026 39,99 EUR\nMahnkosten des Gläubigers 5,00 EUR\nInkassokosten 31,40 EUR\nZinsen 0,84 EUR\nGesamtforderung 77,23 EUR\nBitte zahlen Sie den Betrag bis 15.12.2026 auf das Konto der EOS bei der Deutschen Bank IBAN DE19 2007 0000 0412 8872 00.\nSollten Sie die Forderung bestreiten, teilen Sie uns dies bitte mit.\nEOS Deutscher Inkasso-Dienst GmbH · Registriert gemäß § 10 RDG · Amtsgericht Hamburg HRB 41722",
+            &["EOS|Inkasso", "Zahlungsaufforderung|Forderung|Inkasso|Mahnung", "!77 441 887 231"],
+            &["Paul Muster"],
+        ),
+        (
+            "h16 Mehrere Firmen Cyberport Rechnung Lenovo",
+            "cyberport\nCyberport GmbH · Am Brauhaus 5 · 01099 Dresden\nRechnung\nRechnungsnr. 2611884723\nAuftragsnr. 1188-4472-31\nRechnungsdatum 27.11.2026\nRechnungsadresse: NexoraHost e.K., Paul Muster, Innstraße 5, 94032 Passau\nLieferadresse: wie Rechnungsadresse\nVersand: DHL Paket, Sendungsnr. 00340434188720004418\nArt.-Nr. Bezeichnung Menge Preis\n1G24-0J1 Lenovo ThinkPad T14 Gen 6 AMD, Ryzen 7 PRO, 32GB, 1TB SSD 1 1.343,70\n2E04-1M2 Lenovo ThinkPad USB-C Dock Gen 2 1 159,66\n3A11-0K7 Logitech MX Keys S 1 92,35\nZwischensumme netto 1.595,71 EUR\nzzgl. 19 % MwSt. 303,18 EUR\nGesamtbetrag 1.898,89 EUR\nBezahlt mit PayPal am 27.11.2026, Transaktionscode 8KJ44188723PX.\nCyberport GmbH · Amtsgericht Dresden HRB 17913 · Geschäftsführer: Olaf Siegel",
+            &["Cyberport", "Rechnung", "!2611884723", "!DHL", "!PayPal"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h17 Mehrere Firmen Makler Gothaer Haftpflicht",
+            "Versicherungsmakler Fuchs GmbH\nunabhängige Versicherungsberatung für Gewerbe\nDomplatz 6 · 94032 Passau\nNexoraHost e.K.\nHerrn Paul Muster\nInnstraße 5\n94032 Passau\nPassau, 16.11.2026\nIhre Betriebshaftpflicht- und IT-Haftpflichtversicherung bei der Gothaer\nSehr geehrter Herr Muster,\nanbei erhalten Sie den Versicherungsschein der Gothaer Allgemeine Versicherung AG, Vertragsnummer 41.887.231-0, zur Kenntnisnahme und Ablage. Im Vergleich zum bisherigen Vertrag bei der R+V konnten wir folgende Verbesserungen erreichen:\nDeckungssumme Personen-/Sachschäden 5 Mio. EUR (bisher 3 Mio.)\nVermögensschäden IT-Dienstleister 1 Mio. EUR (neu)\nCyber-Eigenschaden-Baustein 250.000 EUR\nJahresbeitrag netto 1.184,00 EUR zzgl. VersSt\nBeginn 01.01.2027\nBitte kündigen Sie den R+V-Vertrag nicht selbst, dies haben wir bereits für Sie übernommen.\nMit freundlichen Grüßen\nThomas Fuchs\nVersicherungsmakler mit Erlaubnis nach § 34d Abs. 1 GewO, Register-Nr. D-4ZH8-KX441-18",
+            &["Haftpflicht|Betriebshaftpflicht", "Gothaer|Fuchs", "!41.887.231-0"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h18 Heavy OCR noise AOK Beitragsbescheid",
+            "A O K B a y e r n\nDie G esundheitskas se.\nAOK Bayem - Direktion Passau - 94O3O Passau\nNexoraH ost e.K.\nHerrn Pau1 Muster\nlnnstr. 5\n94O32 Passau\nBetriebsnumrner 44l88723\nPassau, l8.ll.2O26\nBe itragsbescheid / Bei tragsnachweis\nfür lhre Beschäft igte Frau Lisa W i n k l e r\nBeitragsgruppe l-l-l-l\nZeitraum Ol.l2.2O26 - 3l.l2.2O26\nKV a llg. 14,6 % ... 248,2O\nZusatzbeitr. ... 42,5O\nRV 18,6 % ... 316,2O\nAV 2,6 % ... 44,2O\nPV ... 61,2O\nUmlage Ul/U2/U3 ... 3O,94\nGes amt 743,24 EUR\nFäll ig am 22.l2.2O26\nAOK Bayern Körpersch aft d. öff. Rechts",
+            &["AOK", "Beitrag|Sozialversicherung", "!44l88723", "!NexoraHost"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+        (
+            "h19 Partial photo 1und1 Kündigungsbestätigung",
+            "...ster\n...erweg 12\n...32 Passau\n\n1&1 Telecom GmbH\n...\nKündigungsbestätigung\n...vielen Dank für Ihre Nachricht. Hiermit bestätigen wir die Kündigung Ihres Vertrags 1&1 Glasfaser 500 zum 31.12.2026.\nIhre Rufnummer 0851 98771... wird zu Ihrem neuen Anbieter portiert, sofern dieser uns einen Portierungsauftrag rechtzeitig übermittelt...\n...ckgabe des Routers (AVM FRITZ!Box 5590 Fiber) innerhalb von 14 Tagen nach Vertragsende...\n...dlichen Grüßen\nIhr 1&1 Kun...",
+            &["1&1|1und1|1 & 1", "Kündigung"],
+            &["Paul Muster"],
+        ),
+        (
+            "h20 English Google Workspace invoice November 2026",
+            "Google Workspace\nGoogle Cloud EMEA Limited\nVelasco, Clanwilliam Place\nDublin 2, Ireland\nVAT number IE 3668997OH\nInvoice\nInvoice number: 5288441872\nInvoice date: Nov 30, 2026\nBilling ID: 4418-8723-1774\nDomain: nexoragamepanel.com\nBill to\nNexoraHost\nPaul Muster\nInnstraße 5\n94032 Passau, Germany\nVAT ID DE341887234\nSummary for Nov 1, 2026 - Nov 30, 2026\nGoogle Workspace Business Starter, 2 users, Commitment: flexible plan EUR 14.00\nSubtotal in EUR 14.00\nVAT (0%) EUR 0.00\nTotal in EUR 14.00\nVAT reverse charge applies.\nYou will be automatically charged for any amount due.",
+            &["Google", "Invoice|Rechnung", "November 2026|11/2026|Nov 2026|2026-11", "!5288441872"],
+            &["NexoraHost", "Paul Muster"],
+        ),
+    ]
+}

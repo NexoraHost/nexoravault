@@ -30,7 +30,7 @@ pub fn spans(text: &str) -> Vec<Span> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let r = re(
         &RE,
-        r"(?i)\b(?:(\d{1,2})\s?[./]\s?(\d{1,2})\s?[./]\s?(\d{4}|\d{2})|(\d{1,2})\.?\s?(jan(?:uar)?|feb(?:ruar)?|märz|mär|maerz|mrz|apr(?:il)?|mai|juni?|juli?|aug(?:ust)?|sept?(?:ember)?|okt(?:ober)?|nov(?:ember)?|dez(?:ember)?)\.?\s+(\d{4})|(\d{4})-(\d{2})-(\d{2}))\b",
+        r"(?i)\b(?:(\d{1,2})\s?[./]\s?(\d{1,2})\s?[./]\s?(\d{4}|\d{2})|(\d{1,2})\.?\s?(jan(?:uar)?|feb(?:ruar)?|märz|mär|maerz|mrz|apr(?:il)?|mai|juni?|juli?|june|july|may|march|oct(?:ober)?|dec(?:ember)?|aug(?:ust)?|sept?(?:ember)?|okt(?:ober)?|nov(?:ember)?|dez(?:ember)?)\.?\s+(\d{4})|(\d{4})-(\d{2})-(\d{2}))\b",
     );
     let max_year = today().year() + 1;
     let mut out = Vec::new();
@@ -55,7 +55,9 @@ pub fn spans(text: &str) -> Vec<Span> {
                     "jul" => 7,
                     "aug" => 8,
                     "sep" => 9,
-                    "okt" => 10,
+                    "okt" | "oct" => 10,
+                    "may" => 5,
+                    "mar" => 3,
                     "nov" => 11,
                     _ => 12,
                 }

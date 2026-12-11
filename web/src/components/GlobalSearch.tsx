@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router'
 import { ArrowRight, FileText, Loader2, Search, X } from 'lucide-react'
 import { api, type DocRow } from '../api'
 import { fmtDate } from '../format'
-import { Snippet } from '../pages/Documents'
+import { Snippet } from './Snippet'
 import { cx } from '../ui'
 
 /**

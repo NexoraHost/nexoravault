@@ -56,7 +56,7 @@ pub fn guess_mime(name: &str, data: &[u8]) -> String {
     mime_guess::from_path(name).first_or_octet_stream().essence_str().to_string()
 }
 
-fn title_from_name(name: &str) -> String {
+pub(crate) fn title_from_name(name: &str) -> String {
     let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let t: String = stem.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
     if t.is_empty() { "Dokument".into() } else { t.chars().take(200).collect() }
@@ -611,12 +611,13 @@ pub struct DocDetail {
     extracted: String,
     needs_ocr: bool,
     similar_to: Option<String>,
+    title_before: Option<String>,
 }
 
 pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (_, role) = access(&state, &user, &id, Role::Viewer).await?;
     let doc: DocDetail = sqlx::query_as(
-        "SELECT id, space_id, title, correspondent_id, doc_type_id, storage_path_id, doc_date, added_at, updated_at, original_name, mime, size, has_archive, has_thumb, content, status, error, notes, source, extracted, needs_ocr, similar_to FROM documents WHERE id = ?",
+        "SELECT id, space_id, title, correspondent_id, doc_type_id, storage_path_id, doc_date, added_at, updated_at, original_name, mime, size, has_archive, has_thumb, content, status, error, notes, source, extracted, needs_ocr, similar_to, title_before FROM documents WHERE id = ?",
     )
     .bind(&id)
     .fetch_one(&state.db)
@@ -747,7 +748,8 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
         tags = mapped;
     }
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE documents SET title = ?, doc_date = ?, correspondent_id = ?, doc_type_id = ?, storage_path_id = ?, notes = ?, space_id = ?, updated_at = ? WHERE id = ?")
+    // Von Hand geänderter Titel: nie mehr automatisch ersetzen, kein „Zurücksetzen“ mehr
+    sqlx::query("UPDATE documents SET title_locked = title_locked OR title <> ?1, title_before = CASE WHEN title <> ?1 THEN NULL ELSE title_before END, title = ?1, doc_date = ?2, correspondent_id = ?3, doc_type_id = ?4, storage_path_id = ?5, notes = ?6, space_id = ?7, updated_at = ?8 WHERE id = ?9")
         .bind(title)
         .bind(&doc_date)
         .bind(&correspondent)

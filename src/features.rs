@@ -61,6 +61,15 @@ pub struct Features {
     /// Regelmäßig auf GitHub nach einer neuen Version sehen (überträgt keine Daten)
     #[serde(default = "yes")]
     pub update_check: bool,
+    /// Archivfassung jedes PDFs und Bildes im Langzeitformat PDF/A (wie Paperless)
+    #[serde(default = "yes")]
+    pub pdfa: bool,
+    /// Nichtssagende Titel („Scan 2026-12-01“, „IMG_4711“) durch passende ersetzen („Vodafone – Rechnung Dezember 2026“)
+    #[serde(default = "yes")]
+    pub auto_title: bool,
+    /// Auch PDFs, die schon Text enthalten (Scanner mit eigener Texterkennung), selbst neu lesen
+    #[serde(default = "yes")]
+    pub ocr_redo: bool,
     /// Leistung: auto | eco | normal
     #[serde(default = "auto")]
     pub power: String,
@@ -272,7 +281,53 @@ pub async fn get(State(state): State<AppState>, _u: CurrentUser) -> ApiResult<Js
             "allowed_now": ocr_allowed_now(&f),
             "waiting": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1 AND space_id <> 'trash'").fetch_one(&state.db).await.unwrap_or(0),
         },
+        "reread": {
+            "total": sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE {REREAD_ANY}")).fetch_one(&state.db).await.unwrap_or(0),
+            "queued": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE reread = 1 AND space_id <> 'trash'").fetch_one(&state.db).await.unwrap_or(0),
+        },
+        "pdfa": {
+            // ocrmypdf fehlt (z. B. schlanke Installation auf kleinen Geräten): kein PDF/A möglich
+            "available": crate::process::tools().ocrmypdf,
+            "open": sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE {PDFA_OPEN}")).fetch_one(&state.db).await.unwrap_or(0),
+            "queued": sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1 AND {PDFA_OPEN}")).fetch_one(&state.db).await.unwrap_or(0),
+        },
     })))
+}
+
+/// Dokumente, die noch keine PDF/A-Fassung haben, aber eine bekommen könnten
+const PDFA_OPEN: &str = "pdfa = 0 AND status = 'done' AND space_id <> 'trash' AND (mime = 'application/pdf' OR mime LIKE 'image/%')";
+
+/// Vorhandene Dokumente nachträglich in PDF/A umwandeln: Sie kommen in die Warteschlange und
+/// werden im Hintergrund mit niedriger Priorität umgewandelt – neue Uploads gehen vor.
+pub async fn pdfa_convert(State(state): State<AppState>, _a: AdminUser) -> ApiResult<Json<Value>> {
+    let f = load(&state).await;
+    if !f.pdfa {
+        return Err(bad("PDF/A ist ausgeschaltet"));
+    }
+    if !crate::process::tools().ocrmypdf {
+        return Err(bad("Für PDF/A fehlt ocrmypdf auf dem Server"));
+    }
+    let n = sqlx::query(&format!("UPDATE documents SET needs_ocr = 1 WHERE needs_ocr = 0 AND {PDFA_OPEN}")).execute(&state.db).await?.rows_affected();
+    state.worker.notify_waiters();
+    Ok(Json(json!({"queued": n})))
+}
+
+/// Dokumente, die NexoraVault neu lesen kann (PDFs und Bilder)
+const REREAD_ANY: &str = "status = 'done' AND space_id <> 'trash' AND (mime = 'application/pdf' OR mime LIKE 'image/%')";
+
+/// Alle vorhandenen PDFs und Bilder neu lesen – im Hintergrund, nach der Einstellung „Wann
+/// gescannte Dokumente gelesen werden“; neue Uploads gehen vor.
+pub async fn reread_existing(State(state): State<AppState>, _a: AdminUser) -> ApiResult<Json<Value>> {
+    let f = load(&state).await;
+    if !f.ocr_redo {
+        return Err(bad("„Text immer selbst neu lesen“ ist ausgeschaltet"));
+    }
+    if !crate::process::tools().ocrmypdf {
+        return Err(bad("Zum Neulesen fehlt ocrmypdf auf dem Server"));
+    }
+    let n = sqlx::query(&format!("UPDATE documents SET needs_ocr = 1, reread = 1 WHERE reread = 0 AND {REREAD_ANY}")).execute(&state.db).await?.rows_affected();
+    state.worker.notify_waiters();
+    Ok(Json(json!({"queued": n})))
 }
 
 pub async fn put(State(state): State<AppState>, _a: AdminUser, Json(f): Json<Features>) -> ApiResult<Json<Value>> {

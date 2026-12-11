@@ -1,6 +1,7 @@
 //! NexoraVault – Dokumente, Verträge und Fristen an einem Ort. Ein Projekt von NexoraHost.
 
 mod audit;
+mod autotitle;
 mod auth;
 mod contracts;
 mod crypto;
@@ -35,12 +36,19 @@ mod storage;
 mod suggest;
 mod users;
 mod share;
+mod title;
 mod trash;
 mod update;
 mod views;
 mod web;
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod eval_blind2;
+#[cfg(test)]
+mod eval_blind3;
+#[cfg(test)]
+mod eval_blind4;
 #[cfg(test)]
 mod sectest;
 
@@ -58,6 +66,30 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Prüft beim Start, ob wir in `dir` schreiben dürfen – sonst eine Meldung, die sagt, was zu tun ist,
+/// statt eines rätselhaften Datenbankfehlers. Typischer Fall: Docker legt fehlende Ordner für
+/// Bind-Mounts (`./data:/data`) als root an, der Container läuft aber als Nutzer 10001.
+fn ensure_writable(dir: &std::path::Path) -> anyhow::Result<()> {
+    let probe = dir.join(".nv-schreibtest");
+    let res = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe);
+    let _ = std::fs::remove_file(&probe);
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let uid = unsafe { libc::geteuid() };
+            let hint = if std::env::var_os("NV_DOCKER").is_some_and(|v| !v.is_empty()) {
+                format!(
+                    "Der Ordner auf dem Host gehört nicht dem Container-Nutzer {uid}. Einmalig auf dem Host ausführen (im Ordner mit der docker-compose.yml):\n  sudo chown -R {uid}:{uid} ./data ./key\nDanach: docker compose up -d. Die aktuelle docker-compose.yml aus dem Repository erledigt das automatisch."
+                )
+            } else {
+                format!("Der Ordner muss dem Dienst-Nutzer gehören, z. B.: sudo chown -R nexoravault:nexoravault {}", dir.display())
+            };
+            anyhow::bail!("Keine Schreibrechte für {} (läuft als Nutzer {uid}).\n{hint}", dir.display())
+        }
+        Err(e) => Err(e).with_context(|| format!("Ordner {} nicht beschreibbar", dir.display())),
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     // Vor dem Start der Laufzeit-Threads: Umgebungsvariablen aus der Konfigurationsdatei setzen.
@@ -108,6 +140,13 @@ async fn run() -> anyhow::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    ensure_writable(&cfg.data_dir)?;
+    if !cfg.key_file.exists() {
+        if let Some(dir) = cfg.key_file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            ensure_writable(dir)?;
+        }
     }
     let vault = crypto::Vault::load_or_create(&cfg.key_file)?;
     let db_path = cfg.data_dir.join("nexoravault.db");
@@ -329,6 +368,11 @@ fn router(state: AppState) -> Router {
         .route("/documents/{id}/file", get(documents::file))
         .route("/documents/{id}/thumb", get(documents::thumb))
         .route("/documents/{id}/reprocess", post(documents::reprocess))
+        .route("/settings/pdfa/convert", post(features::pdfa_convert))
+        .route("/settings/ocr/reread", post(features::reread_existing))
+        .route("/settings/titles/preview", get(autotitle::preview))
+        .route("/settings/titles/apply", post(autotitle::apply_existing))
+        .route("/documents/{id}/title/restore", post(autotitle::restore))
         .route("/documents/{id}/history", get(docextra::history))
         .route("/documents/{id}/permissions", get(docextra::permissions))
         .route("/documents/{id}/send", post(docextra::send))

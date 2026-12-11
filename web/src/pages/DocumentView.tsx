@@ -117,6 +117,16 @@ export default function DocumentView() {
   const feats = useFeatures();
   const docTypes = feats?.features.doc_types !== false;
 
+  const restoreTitle = async () => {
+    try {
+      await api(`/documents/${id}/title/restore`, { method: "POST" });
+      toast.ok("Alter Titel ist zurück – er wird nicht mehr automatisch ersetzt");
+      await load();
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
   const load = async () => {
     try {
       const d = await api<DocDetail>(`/documents/${id}`);
@@ -643,6 +653,21 @@ export default function DocumentView() {
                     onChange={(e) => set("title", e.target.value)}
                     disabled={!canEdit}
                   />
+                  {doc.title_before && form.title === doc.title && (
+                    <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-muted">
+                      <Sparkles className="size-3 text-accent" />
+                      Automatisch vergeben – vorher „{doc.title_before}“
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className="font-medium text-accent hover:underline"
+                          onClick={restoreTitle}
+                        >
+                          Zurücksetzen
+                        </button>
+                      )}
+                    </p>
+                  )}
                 </Field>
                 <div className={docTypes ? "grid grid-cols-2 gap-3" : ""}>
                   <Field label="Datum">

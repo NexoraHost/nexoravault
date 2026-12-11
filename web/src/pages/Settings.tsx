@@ -10,6 +10,8 @@ import {
   UserRound,
   Calculator,
   Cpu,
+  FileCheck,
+  ScanText,
   Lightbulb,
   Moon,
   CalendarPlus,
@@ -2290,6 +2292,11 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
     text: "Liest Absender (Briefkopf, Firmenname, Internetadresse) und Dokumentart (Rechnung, Mahnung, Vertrag, Bescheid …) aus dem Text und legt sie bei Bedarf neu an. Eigene Regeln haben immer Vorrang.",
   },
   {
+    key: "auto_title",
+    title: "Passende Titel vergeben",
+    text: "Ersetzt nichtssagende Titel wie „Scan 2026-12-01“, „IMG_4711“, „Angebot 2026903854“ oder nur den Absendernamen durch einen, der zum Inhalt passt – z. B. „Vodafone – Rechnung Dezember 2026“. Lernt dabei von dir: Benennst du z. B. deine Vodafone-Rechnungen „Handy Rechnung 11/2026“, heißt die nächste „Handy Rechnung 12/2026“ – und jede Änderung von Hand wird zum neuen Vorbild. Selbst vergebene und sprechende Dateinamen bleiben immer. Der alte Titel lässt sich am Dokument zurückholen.",
+  },
+  {
     key: "extract",
     title: "Angaben automatisch erkennen",
     text: "Betrag, Fälligkeit, IBAN, Rechnungs-, Kunden- und Vertragsnummer, Laufzeit und Kündigungsfrist – mit Vorschlag per Klick (Frist eintragen, Vertrag anlegen).",
@@ -2394,6 +2401,7 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
             </li>
           ))}
         </ul>
+        {f.auto_title && <AutoTitleExisting />}
       </Card>
       )}
       {part === "power" && (
@@ -2433,7 +2441,7 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
                 gelesen werden
               </span>
             }
-            hint="Neue Scans sind sofort da und über Titel und Dateiname auffindbar – den Text liest NexoraVault dann, wenn es laut Einstellung darf. PDFs, die schon Text enthalten, brauchen gar keine Texterkennung."
+            hint="Neue Scans sind sofort da und über Titel und Dateiname auffindbar – den Text liest NexoraVault dann, wenn es laut Einstellung darf."
           >
             <Select
               value={f.ocr_schedule}
@@ -2552,10 +2560,12 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
                 {info.ocr.waiting === 1
                   ? "Dokument wartet"
                   : "Dokumente warten"}{" "}
-                auf Texterkennung
+                auf Texterkennung oder PDF/A
               </span>
             )}
           </div>
+          <RereadSetting info={info} onToggle={(v) => save({ ...f, ocr_redo: v })} onQueued={async () => setInfo(await loadFeatures(true))} />
+          <PdfaSetting info={info} onToggle={(v) => save({ ...f, pdfa: v })} onQueued={async () => setInfo(await loadFeatures(true))} />
           <p className="text-xs text-muted">
             Die Texterkennung läuft immer mit niedriger Priorität und nimmt sich
             nur die Prozessorkerne, die andere Programme gerade nicht brauchen –
@@ -2565,6 +2575,211 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
           </p>
         </div>
       </Card>
+      )}
+    </div>
+  );
+}
+
+/** Passende Titel für vorhandene Dokumente: Vorschau, dann alle oder einzelne übernehmen */
+function AutoTitleExisting() {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [list, setList] = useState<{ total: number; items: { id: string; old: string; new: string }[] } | null>(null);
+  const [skip, setSkip] = useState<Set<string>>(new Set());
+  const check = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ total: number; items: { id: string; old: string; new: string }[] }>("/settings/titles/preview");
+      if (r.total === 0) toast.ok("Alle vorhandenen Dokumente haben schon sprechende Titel");
+      else {
+        setSkip(new Set());
+        setList(r);
+      }
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const apply = async () => {
+    if (!list) return;
+    setBusy(true);
+    try {
+      const all = skip.size === 0 && list.total === list.items.length;
+      const ids = list.items.filter((x) => !skip.has(x.id)).map((x) => x.id);
+      const r = await api<{ changed: number }>("/settings/titles/apply", { method: "POST", body: all ? {} : { ids } });
+      toast.ok(`${r.changed} $Titel geändert – zurückholen geht am Dokument`);
+      setList(null);
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const chosen = list ? list.items.filter((x) => !skip.has(x.id)).length : 0;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3 text-xs">
+      <span className="text-muted">Vorhandene Dokumente mit nichtssagendem Titel nachträglich umbenennen – vorher siehst du jeden Vorschlag.</span>
+      <Button variant="secondary" loading={busy && !list} onClick={check}>
+        Vorschläge ansehen
+      </Button>
+      <Modal
+        open={!!list}
+        onClose={() => setList(null)}
+        wide
+        title="Passende Titel für vorhandene Dokumente"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setList(null)}>
+              Abbrechen
+            </Button>
+            <Button loading={busy} disabled={chosen === 0} onClick={apply}>
+              {chosen} Titel übernehmen
+            </Button>
+          </>
+        }
+      >
+        {list && (
+          <div className="space-y-2">
+            <p className="text-xs text-muted">
+              {list.total} {list.total === 1 ? "Dokument hat" : "Dokumente haben"} einen nichtssagenden Titel
+              {list.total > list.items.length ? ` – die neuesten ${list.items.length} stehen hier, der Rest geht in einem weiteren Durchgang` : ""}. Haken weg, wo du den alten Titel behalten willst.
+            </p>
+            <ul className="max-h-[55vh] divide-y divide-line overflow-y-auto rounded-lg border border-line">
+              {list.items.map((x) => (
+                <li key={x.id}>
+                  <label className="flex cursor-pointer items-start gap-3 px-3 py-2">
+                    <input
+                      type="checkbox"
+                      className="mt-1"
+                      checked={!skip.has(x.id)}
+                      onChange={(e) => {
+                        const n = new Set(skip);
+                        if (e.target.checked) n.delete(x.id);
+                        else n.add(x.id);
+                        setSkip(n);
+                      }}
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate text-xs text-muted line-through">{x.old}</span>
+                      <span className="block text-sm font-medium">{x.new}</span>
+                    </span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
+
+/** Text immer selbst neu lesen: der Textschicht hochgeladener PDFs nicht blind vertrauen */
+function RereadSetting({ info, onToggle, onQueued }: { info: FeatureInfo; onToggle: (v: boolean) => void; onQueued: () => void }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const r = info.reread;
+  const start = async () => {
+    setBusy(true);
+    try {
+      const res = await api<{ queued: number }>("/settings/ocr/reread", { method: "POST" });
+      toast.ok(`${res.queued} ${res.queued === 1 ? "Dokument wird" : "Dokumente werden"} im Hintergrund neu gelesen`);
+      onQueued();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="rounded-lg border border-line px-4 py-3">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <p className="flex items-center gap-1.5 text-sm font-medium">
+            <ScanText className="size-4 text-muted" /> Text beim Hochladen immer selbst neu lesen
+          </p>
+          <p className="mt-0.5 text-xs text-muted">
+            Viele PDFs bringen schon Text mit – oft von der Texterkennung des Scanners oder Kopierers, und die ist häufig schlecht. NexoraVault vertraut dem nicht blind, sondern liest jedes hochgeladene PDF selbst noch einmal. Echter Text (z. B. Rechnungen per E-Mail) bleibt dabei unverändert, und übernommen wird das Ergebnis nur, wenn es nicht schlechter ist. Kostet pro Dokument etwas Rechenzeit. Ausgeschaltet wird mitgelieferter Text einfach übernommen. „Neu verarbeiten“ bei einem Dokument liest es ebenfalls neu.
+          </p>
+        </div>
+        <Switch on={info.features.ocr_redo} onChange={onToggle} />
+      </div>
+      {!info.pdfa.available ? (
+        <p className="mt-2 text-xs text-warn">
+          Auf diesem Server fehlt ocrmypdf (schlanke Installation für kleine Geräte) – mitgelieferter Text wird deshalb immer übernommen.
+        </p>
+      ) : (
+        info.features.ocr_redo &&
+        r.total > 0 && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs">
+            <span className="text-muted">
+              {r.queued > 0
+                ? `${r.queued} von ${r.total} vorhandenen Dokumenten werden gerade neu gelesen …`
+                : `Auch die ${r.total} vorhandenen PDFs und Bilder neu lesen? Läuft im Hintergrund, so wie bei „Wann gescannte Dokumente gelesen werden“ eingestellt – neue Uploads gehen vor.`}
+            </span>
+            {r.queued === 0 && (
+              <Button variant="secondary" loading={busy} onClick={start}>
+                Vorhandene neu lesen
+              </Button>
+            )}
+          </div>
+        )
+      )}
+    </div>
+  );
+}
+
+/** PDF/A wie bei Paperless: Schalter und vorhandene Dokumente nachträglich umwandeln */
+function PdfaSetting({ info, onToggle, onQueued }: { info: FeatureInfo; onToggle: (v: boolean) => void; onQueued: () => void }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const p = info.pdfa;
+  const convert = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ queued: number }>("/settings/pdfa/convert", { method: "POST" });
+      toast.ok(`${r.queued} ${r.queued === 1 ? "Dokument wird" : "Dokumente werden"} im Hintergrund umgewandelt`);
+      onQueued();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="rounded-lg border border-line px-4 py-3">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <p className="flex items-center gap-1.5 text-sm font-medium">
+            <FileCheck className="size-4 text-muted" /> Archivfassung als PDF/A
+          </p>
+          <p className="mt-0.5 text-xs text-muted">
+            Wie bei Paperless: Jedes PDF und jedes Bild bekommt zusätzlich eine durchsuchbare Fassung im Langzeitformat PDF/A – lesbar auch in Jahrzehnten noch genau gleich. Das Original bleibt immer erhalten. Kostet pro Seite etwas mehr Zeit und Speicherplatz.
+          </p>
+        </div>
+        <Switch on={info.features.pdfa} onChange={onToggle} />
+      </div>
+      {!p.available ? (
+        <p className="mt-2 text-xs text-warn">
+          Auf diesem Server fehlt ocrmypdf (schlanke Installation für kleine Geräte) – PDF/A ist deshalb nicht möglich. Der Text wird trotzdem erkannt.
+        </p>
+      ) : (
+        info.features.pdfa &&
+        p.open > 0 && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-xs">
+            <span className="text-muted">
+              {p.queued > 0
+                ? `${p.queued} von ${p.open} vorhandenen Dokumenten werden gerade umgewandelt …`
+                : `${p.open} vorhandene ${p.open === 1 ? "Dokument ist" : "Dokumente sind"} noch nicht als PDF/A gespeichert.`}
+            </span>
+            {p.queued < p.open && (
+              <Button variant="secondary" loading={busy} onClick={convert}>
+                Jetzt umwandeln
+              </Button>
+            )}
+          </div>
+        )
       )}
     </div>
   );

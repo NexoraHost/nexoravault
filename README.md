@@ -14,8 +14,10 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 
 **Dokumente**
 - Hochladen per Drag & drop, Handy-Kamera („Scannen“) oder „Teilen → NexoraVault“ auf Android
-- Texterkennung (OCR) für Scans und Fotos – jedes Dokument wird durchsuchbar, auf Wunsch als durchsuchbares PDF
+- Texterkennung (OCR) für Scans und Fotos – jedes Dokument wird durchsuchbar
+- **PDF/A wie in Paperless:** Jedes PDF und jedes Bild bekommt eine durchsuchbare Archivfassung im Langzeitformat PDF/A, das Original bleibt immer erhalten. Vorhandene Dokumente lassen sich mit einem Klick nachträglich umwandeln (abschaltbar unter *Einstellungen → Texterkennung*)
 - **Suchleiste immer oben** (Strg+K): Treffer mit Vorschau schon beim Tippen
+- **Passende Titel von selbst:** Aus „Scan 2026-12-01“, „IMG_4711“ oder „Angebot 2026903854“ wird „Vodafone – Rechnung Dezember 2026“ oder „Finanzamt Passau – Einkommensteuerbescheid 2025“. Lernt deinen Stil je Absender mit (wer seine Rechnungen „Handy Rechnung 11/2026“ nennt, bekommt „Handy Rechnung 12/2026“). Selbst vergebene und sprechende Dateinamen bleiben unangetastet, der alte Titel lässt sich am Dokument zurückholen; vorhandene Dokumente bekommen auf Wunsch nachträglich passende Titel, mit Vorschau (abschaltbar unter *Einstellungen → Funktionen*)
 - Volltextsuche, die auch **Wortteile** findet („versicherung“ → „Hausratversicherung“), mit „genauer Phrase“, `-ausschließen` und Treffer-Ausschnitten – durchsucht Text, Titel, Notizen, Tags, Absender und Art
 - **Automatische Zuordnung wie in Paperless:** Tags, Absender und Dokumentart per Regel (eines der Wörter, alle Wörter, exakt, regulärer Ausdruck, ungefähr) oder **selbstlernend** aus deinen bereits geprüften Dokumenten; Regeln lassen sich direkt an Beispieltext testen
 - Posteingang-Tag für alles, was noch geprüft werden muss; Dokumentdatum wird automatisch erkannt
@@ -93,6 +95,8 @@ docker run -d --name nexoravault -p 8090:8090 \
   -v nexoravault-data:/data -v nexoravault-key:/key \
   ghcr.io/nexorahost/nexoravault:latest
 ```
+
+Eigene Ordner statt Docker-Volumes (`-v /pfad/data:/data`)? Der Container läuft als Nutzer 10001 – die Ordner vorher einmal übergeben: `sudo chown 10001:10001 /pfad/data /pfad/key`. Die [`docker-compose.yml`](docker-compose.yml) erledigt das selbst. Fehlen die Rechte, sagt NexoraVault beim Start genau, was zu tun ist (`docker logs nexoravault`).
 
 Update: per Knopfdruck in der Weboberfläche (Einstellungen → Über & Update). Das erledigt der Dienst `updater` aus der [`docker-compose.yml`](docker-compose.yml) (Watchtower, nur für NexoraVault und nur auf Klick); den geheimen Token legt NexoraVault selbst an. Ohne ihn: `docker compose pull && docker compose up -d`.
 

@@ -111,23 +111,8 @@ export function DocThumb({
 }
 
 /** Treffer-Ausschnitt: [[wort]] → hervorgehoben, ohne HTML einzuschleusen. */
-export function Snippet({ text }: { text: string }) {
-  const parts = text
-    .replace(/\s+/g, " ")
-    .trim()
-    .split(/(\[\[.*?\]\])/g);
-  return (
-    <>
-      {parts.map((p, i) =>
-        p.startsWith("[[") && p.endsWith("]]") ? (
-          <mark key={i}>{p.slice(2, -2)}</mark>
-        ) : (
-          <span key={i}>{p}</span>
-        ),
-      )}
-    </>
-  );
-}
+import { Snippet } from "../components/Snippet";
+export { Snippet };
 
 export function StatusBadge({ status }: { status: DocRow["status"] }) {
   if (status === "pending" || status === "processing")

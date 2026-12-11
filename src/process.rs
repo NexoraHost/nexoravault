@@ -81,17 +81,17 @@ async fn worker(state: AppState, slot: usize) {
         } else {
             String::new()
         };
-        let next: Option<(String, String, bool)> = sqlx::query_as(
+        let next: Option<(String, String, bool, bool)> = sqlx::query_as(
             "UPDATE documents SET status = 'processing', attempts = attempts + 1, needs_ocr = 0
              WHERE id = (SELECT id FROM documents WHERE space_id <> 'trash' AND (status = 'pending' OR (needs_ocr = 1 AND status = 'done' AND (? OR added_at < ? OR ocr_force = 1))) ORDER BY status = 'pending' DESC, added_at LIMIT 1)
-             RETURNING id, added_at, ocr_force",
+             RETURNING id, added_at, ocr_force, reread",
         )
         .bind(allowed)
         .bind(&cutoff)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
-        let Some((id, added_at, forced)) = next else {
+        let Some((id, added_at, forced, reread)) = next else {
             // Warten Scans auf Zeitraum oder wenig Last, öfter nachsehen – sonst reicht das
             // Signal „neues Dokument“ (und zur Sicherheit einmal pro Minute)
             let check = if f.ocr_schedule == "always" { 60 } else { 15 };
@@ -102,7 +102,7 @@ async fn worker(state: AppState, slot: usize) {
         // Eigene Aufgabe: Eine Panik beim Lesen einer Datei trifft nur dieses Dokument.
         let task = tokio::spawn({
             let (state, id) = (state.clone(), id.clone());
-            async move { tokio::time::timeout(Duration::from_secs(1800), process(&state, &id, ocr_now)).await }
+            async move { tokio::time::timeout(Duration::from_secs(1800), process(&state, &id, ocr_now, forced || reread)).await }
         });
         let (status, error) = match task.await {
             Ok(Ok(Ok(note))) => ("done", note),
@@ -168,9 +168,11 @@ fn tool(name: &str, dir: &Path) -> Command {
 /// Verarbeitet ein Dokument. Ergebnis ist ein Hinweis für den Nutzer (leer = alles gut),
 /// z. B. wenn die Texterkennung nichts lesen konnte – das Dokument ist trotzdem nutzbar.
 /// `ocr_now`: Texterkennung darf jetzt laufen (sonst wird sie laut Einstellung verschoben).
-async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
-    let (space, mime, name, content, has_archive, doc_date, title, matched): (String, String, String, String, bool, Option<String>, String, bool) =
-        sqlx::query_as("SELECT space_id, mime, original_name, content, has_archive, doc_date, title, matched FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
+/// `reread`: „Neu verarbeiten“ oder „Vorhandene neu lesen“ – mit der Einstellung „Text immer
+/// selbst neu lesen“ wird der Text dann frisch aus dem Original gelesen.
+async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Result<String> {
+    let (space, mime, name, content, has_archive, doc_date, title, matched, pdfa_before): (String, String, String, String, bool, Option<String>, String, bool, i64) =
+        sqlx::query_as("SELECT space_id, mime, original_name, content, has_archive, doc_date, title, matched, pdfa FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
     let mut data = storage::read(state, id, Variant::Original).await?;
     let dir = tmpdir(state)?;
     let ext = Path::new(&name).extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 5 && e.chars().all(char::is_alphanumeric)).unwrap_or("bin");
@@ -183,6 +185,15 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     let mut archive_pdf: Option<Vec<u8>> = None;
     let is_pdf = mime == "application/pdf";
     let is_image = mime.starts_with("image/");
+    // PDF/A wie bei Paperless: jede Archivfassung im Langzeitformat (0 offen, 1 fertig, 2 nicht möglich)
+    let want_pdfa = f.pdfa && tools().ocrmypdf && (is_pdf || is_image);
+    let mut pdfa_state = pdfa_before;
+    let mut pdfa_later = false;
+    // Neu lesen nur, wenn die Texterkennung jetzt laufen darf – sonst bliebe das Dokument bis
+    // dahin ohne Text. Bis dahin bleibt der alte Text, und es kommt später wieder dran.
+    let reread_wanted = reread && f.ocr_redo && tools().ocrmypdf && (is_pdf || is_image);
+    let reread = reread_wanted && ocr_now;
+    let old_text = if reread { std::mem::take(&mut text) } else { String::new() };
 
     if text.trim().is_empty() {
         if is_pdf {
@@ -202,7 +213,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     // Rechnungen per E-Mail), brauchen keine – das spart die meiste Rechenzeit.
     let mut deferred = false;
     let mut ocr_error: Option<String> = None;
-    let needs_ocr = (is_pdf || is_image) && meaningful(&text) < 40 && !has_archive;
+    let needs_ocr = (is_pdf || is_image) && meaningful(&text) < 40 && (!has_archive || reread);
     if needs_ocr {
         if !ocr_now && (tools().ocrmypdf || tools().tesseract) {
             // Laut Einstellung später (Zeitraum / wenig Last): Dokument ist sofort sichtbar,
@@ -217,8 +228,11 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
                     }
                 }
             }
-            match ocrmypdf(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), false).await {
-                Ok((pdf, sidecar, pages)) => {
+            match ocr_archive(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), Read::Skip, want_pdfa).await {
+                Ok((pdf, sidecar, pages, is_pdfa)) => {
+                    if want_pdfa {
+                        pdfa_state = if is_pdfa { 1 } else { 2 };
+                    }
                     // Schlecht gelesen (schief, unscharf, kleine Schrift)? Einmal gründlich
                     // nachlesen: geradeziehen, höher aufgelöst, alle Seiten neu. Kostet nur bei
                     // schlechten Scans Zeit – gute Dokumente bleiben schnell.
@@ -228,11 +242,14 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
                     // meist: schief oder unscharf, und Teile fehlen
                     let sparse = meaningful(&sidecar) < 250 * pages;
                     if q < 0.62 || sparse {
-                        match ocrmypdf(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), true).await {
+                        match ocr_archive(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), Read::Thorough, want_pdfa && pdfa_state == 1).await {
                             // Besser = mehr brauchbarer Text (Menge × Qualität), mindestens 10 % mehr
-                            Ok((pdf2, text2, _)) if quality(&text2) >= 0.5 && meaningful(&text2) as f32 * quality(&text2) > meaningful(&sidecar) as f32 * q * 1.1 => {
+                            Ok((pdf2, text2, _, pdfa2)) if quality(&text2) >= 0.5 && meaningful(&text2) as f32 * quality(&text2) > meaningful(&sidecar) as f32 * q * 1.1 => {
                                 tracing::info!("Texterkennung {id}: gründlich nachgelesen, Qualität {:.0} % → {:.0} %", q * 100.0, quality(&text2) * 100.0);
                                 pdf = pdf2;
+                                if want_pdfa && !pdfa2 {
+                                    pdfa_state = 2;
+                                }
                                 sidecar = text2;
                             }
                             Ok(_) => {}
@@ -271,6 +288,85 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
         }
     }
 
+    // „Text immer selbst neu lesen“: PDFs, die schon Text enthalten, trotzdem selbst lesen.
+    // Scanner und Kopierer legen oft eine schlechte eigene Textschicht ab – die wird ersetzt.
+    // Echter digitaler Text (Rechnung per E-Mail) bleibt unverändert, ocrmypdf liest dort nur
+    // Bilder auf der Seite. Übernommen wird das Ergebnis nur, wenn es nicht schlechter ist.
+    if f.ocr_redo && tools().ocrmypdf && is_pdf && !needs_ocr && (!has_archive || reread) {
+        if !ocr_now {
+            pdfa_later = true;
+        } else {
+            match redo_text(state, &input, dir.path(), ocr_jobs(&f, eco), want_pdfa, &text).await {
+                Ok((pdf, fresh, is_pdfa)) => {
+                    let score = |t: &str| meaningful(t) as f32 * quality(t);
+                    if meaningful(&fresh) >= 40 && quality(&fresh) >= 0.5 && score(&fresh) >= score(&text) * 0.95 {
+                        if fresh.trim() != text.trim() {
+                            tracing::info!("Texterkennung {id}: neu gelesen, Qualität {:.0} % → {:.0} %", quality(&text) * 100.0, quality(&fresh) * 100.0);
+                        }
+                        text = fresh;
+                        archive_pdf = Some(pdf);
+                        if want_pdfa {
+                            pdfa_state = if is_pdfa { 1 } else { 2 };
+                        }
+                    } else {
+                        tracing::info!("Texterkennung {id}: neu gelesen, aber nicht besser – vorhandener Text bleibt");
+                    }
+                }
+                // Passwortgeschützt, digital signiert … – der vorhandene Text bleibt
+                Err(e) => tracing::info!("Texterkennung {id}: neu lesen nicht möglich – {e:#}"),
+            }
+        }
+    }
+
+    // Dokumente ohne Texterkennung (PDFs mit Text) oder mit älterer Archivfassung: in PDF/A
+    // umwandeln. Seiten ohne Text werden dabei gleich mitgelesen (gemischte PDFs).
+    if want_pdfa && !needs_ocr && pdfa_state == 0 && archive_pdf.is_none() {
+        if !ocr_now {
+            // Wie die Texterkennung: erst, wenn es laut Einstellung laufen darf
+            pdfa_later = true;
+        } else {
+            let source = if has_archive {
+                let p = dir.path().join("archive-alt.pdf");
+                tokio::fs::write(&p, storage::read(state, id, Variant::Archive).await?).await?;
+                Some(p)
+            } else if is_pdf {
+                Some(input.clone())
+            } else {
+                None
+            };
+            match source {
+                Some(src) => match ocrmypdf(state, &src, dir.path(), false, ocr_jobs(&f, eco), Read::Skip, true).await {
+                    Ok((pdf, sidecar, _)) => {
+                        let extra = meaningful(&sidecar);
+                        if extra > meaningful(&text) {
+                            text = sidecar;
+                        } else if extra >= 40 && !text.contains(sidecar.trim()) {
+                            text = format!("{text}\n{}", sidecar.trim());
+                        }
+                        archive_pdf = Some(pdf);
+                        pdfa_state = 1;
+                    }
+                    Err(e) => {
+                        // Passwortgeschützt, digital signiert, beschädigt … – Original bleibt nutzbar
+                        tracing::info!("PDF/A {id}: nicht möglich – {e:#}");
+                        pdfa_state = 2;
+                    }
+                },
+                None => pdfa_state = 2,
+            }
+        }
+    }
+
+    // Neu gelesen, aber deutlich schlechter als vorher (oder gescheitert): alles bleibt beim Alten
+    if reread {
+        let score = |t: &str| meaningful(t) as f32 * quality(t);
+        if score(&text) < score(&old_text) * 0.95 {
+            tracing::info!("Texterkennung {id}: neu gelesen, aber nicht besser – vorhandener Text bleibt");
+            text = old_text;
+            archive_pdf = None;
+            pdfa_state = pdfa_before;
+        }
+    }
     if let Some(pdf) = &archive_pdf {
         storage::write(state, id, Variant::Archive, pdf).await?;
     }
@@ -326,6 +422,13 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     };
     // Als Doppel gilt immer das neuere Dokument (IDs sind zeitlich sortiert) – auch wenn
     // beide gleichzeitig verarbeitet wurden und das ältere erst jetzt drankommt.
+    // „Kein Duplikat“ geklickt? Dann bleibt es dabei, auch beim erneuten Verarbeiten.
+    if similar.is_some() {
+        let dismissed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(format!("similar:{id}")).fetch_one(&state.db).await.unwrap_or(false);
+        if dismissed {
+            similar = None;
+        }
+    }
     let mark_other = similar.clone().filter(|o| o.as_str() > id);
     if mark_other.is_some() {
         similar = None;
@@ -387,7 +490,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     if let Some(other) = &mark_other {
         sqlx::query("UPDATE documents SET similar_to = ? WHERE id = ? AND similar_to IS NULL").bind(id).bind(other).execute(&mut *tx).await?;
     }
-    sqlx::query("UPDATE documents SET content = ?, has_archive = ?, has_thumb = ?, doc_date = ?, extracted = ?, amount_cents = ?, simhash = ?, similar_to = ?, needs_ocr = ?, matched = matched OR ? WHERE id = ?")
+    sqlx::query("UPDATE documents SET content = ?, has_archive = ?, has_thumb = ?, doc_date = ?, extracted = ?, amount_cents = ?, simhash = ?, similar_to = ?, needs_ocr = ?, matched = matched OR ?, pdfa = ?, reread = ? WHERE id = ?")
         .bind(&text)
         .bind(has_archive)
         .bind(has_thumb)
@@ -396,8 +499,10 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
         .bind(amount)
         .bind(hash)
         .bind(&similar)
-        .bind(deferred)
+        .bind(deferred || pdfa_later || (reread_wanted && !reread))
         .bind(assign_now)
+        .bind(pdfa_state)
+        .bind(reread_wanted && !reread)
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -415,6 +520,14 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
     }
     crate::documents::reindex_conn(&mut tx, id).await?;
     tx.commit().await?;
+    // Nichtssagenden Titel („Scan 2026-12-01“) durch einen passenden ersetzen – erst wenn Text da ist
+    if f.auto_title && !deferred && meaningful(&text) >= 40 {
+        match crate::autotitle::apply(state, id).await {
+            Ok(Some(t)) => tracing::info!("Dokument {id}: Titel „{t}“ vergeben"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Titel für {id}: {e:?}"),
+        }
+    }
     crate::mirror::touch(state);
     // Brief zum vorhandenen Vertrag ablegen (Vertrags-/Kundennummer) oder eindeutigen Vertrag anlegen
     if ex.contract_sure || !ex.contract_number.is_empty() || !ex.customer_number.is_empty() {
@@ -441,7 +554,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool) -> Result<String> {
 }
 
 /// Namen, die in Briefen als Empfänger stehen (Bereich, Mitglieder) – nie als Absender anlegen.
-async fn own_names(state: &AppState, space: &str) -> Vec<String> {
+pub(crate) async fn own_names(state: &AppState, space: &str) -> Vec<String> {
     let mut names: Vec<String> = sqlx::query_scalar("SELECT name FROM spaces WHERE id = ?").bind(space).fetch_all(&state.db).await.unwrap_or_default();
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT u.username, u.display_name, u.full_name FROM users u JOIN space_members m ON m.user_id = u.id WHERE m.space_id = ?",
@@ -539,21 +652,90 @@ fn ocr_jobs(f: &crate::features::Features, eco: bool) -> usize {
 /// `thorough`: zweiter Versuch für schlecht gelesene Scans – alle Seiten neu, geradegezogen
 /// und für die Erkennung höher aufgelöst.
 /// Ergebnis: (durchsuchbares PDF, Text, Seitenzahl)
-async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, thorough: bool) -> Result<(Vec<u8>, String, usize)> {
-    let suffix = if thorough { "2" } else { "" };
+/// Texterkennung mit Archivfassung. Mit `pdfa` als PDF/A; klappt das nicht (Ghostscript scheitert
+/// an manchen PDFs), wenigstens als normales durchsuchbares PDF – der Text ist wichtiger.
+/// Ergebnis: (PDF, Text, Seitenzahl, ist PDF/A)
+async fn ocr_archive(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, mode: Read, pdfa: bool) -> Result<(Vec<u8>, String, usize, bool)> {
+    if pdfa {
+        match ocrmypdf(state, input, dir, is_image, jobs, mode, true).await {
+            Ok((pdf, text, pages)) => return Ok((pdf, text, pages, true)),
+            Err(e) => tracing::info!("PDF/A nicht möglich, durchsuchbares PDF stattdessen: {e:#}"),
+        }
+    }
+    let (pdf, text, pages) = ocrmypdf(state, input, dir, is_image, jobs, mode, false).await?;
+    Ok((pdf, text, pages, false))
+}
+
+/// Wie ocrmypdf liest
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    /// Seiten mit Text überspringen (Scans)
+    Skip,
+    /// Zweiter Versuch für schlecht gelesene Scans: alle Seiten neu, geradegezogen, höher aufgelöst
+    Thorough,
+    /// Vorhandene (unsichtbare) Textschicht ersetzen, echten digitalen Text behalten
+    Redo,
+}
+
+/// PDF mit vorhandenem Text selbst neu lesen. Ergebnis: (Archiv-PDF, gesamter Text, ist PDF/A)
+/// `known`: der Text, den das PDF schon mitbringt
+async fn redo_text(state: &AppState, input: &Path, dir: &Path, jobs: usize, pdfa: bool, known: &str) -> Result<(Vec<u8>, String, bool)> {
+    let (mut pdf, mut sidecar, _, mut is_pdfa) = ocr_archive(state, input, dir, false, jobs, Read::Redo, pdfa).await?;
+    let mut layer = layer_text(&pdf, dir).await;
+    // Ghostscript verliert beim PDF/A-Umwandeln manchmal die Textschicht (z. B. bei Scanner-PDFs
+    // mit fehlerhaften Schriften oder fehlenden Schriftdateien) – dann lieber ein normales
+    // durchsuchbares PDF
+    if is_pdfa && tools().pdftotext && meaningful(&layer) * 2 < meaningful(&sidecar).max(meaningful(known)) {
+        let (p, t, _) = ocrmypdf(state, input, dir, false, jobs, Read::Redo, false).await?;
+        (pdf, sidecar, is_pdfa) = (p, t, false);
+        layer = layer_text(&pdf, dir).await;
+    }
+    // Die Textschicht des Ergebnisses enthält beides: digitalen Text und das neu Gelesene.
+    // Ohne pdftotext bleibt nur das neu Gelesene (bei rein digitalen PDFs leer).
+    let text = if meaningful(&layer) >= meaningful(&sidecar) { layer } else { sidecar };
+    Ok((pdf, text, is_pdfa))
+}
+
+async fn layer_text(pdf: &[u8], dir: &Path) -> String {
+    if !tools().pdftotext {
+        return String::new();
+    }
+    let p = dir.join("neu-gelesen.pdf");
+    if tokio::fs::write(&p, pdf).await.is_err() {
+        return String::new();
+    }
+    pdftotext(&p, dir).await.unwrap_or_default()
+}
+
+async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, mode: Read, pdfa: bool) -> Result<(Vec<u8>, String, usize)> {
+    let suffix = match (mode, pdfa) {
+        (Read::Skip, false) => "",
+        (Read::Thorough, false) => "2",
+        (Read::Redo, false) => "r",
+        (Read::Skip, true) => "a",
+        (Read::Thorough, true) => "2a",
+        (Read::Redo, true) => "ra",
+    };
     let out = dir.join(format!("ocr{suffix}.pdf"));
     let sidecar = dir.join(format!("ocr{suffix}.txt"));
     let mut cmd = tool("ocrmypdf", dir);
     // Normalerweise ohne --deskew und --optimize: kosten je Seite mehrere Sekunden, machen die
     // Datei bis zu dreimal so groß und bringen bei ordentlichen Scans nichts (gemessen mit
     // ocrmypdf 14). Handyfotos sind dagegen fast immer schief – dort lohnt das Geradeziehen.
-    cmd.arg("-l").arg(&state.cfg.ocr_languages).args(["--rotate-pages", "--output-type", "pdf", "--optimize", "0", "--quiet"]);
-    if thorough {
-        cmd.args(["--force-ocr", "--deskew", "--oversample", "400"]);
-    } else {
-        cmd.arg("--skip-text");
-        if is_image {
-            cmd.arg("--deskew");
+    cmd.arg("-l").arg(&state.cfg.ocr_languages).args(["--rotate-pages", "--output-type", if pdfa { "pdfa" } else { "pdf" }, "--optimize", "0", "--quiet"]);
+    match mode {
+        Read::Thorough => {
+            cmd.args(["--force-ocr", "--deskew", "--oversample", "400"]);
+        }
+        // Verträgt sich nicht mit --deskew
+        Read::Redo => {
+            cmd.arg("--redo-ocr");
+        }
+        Read::Skip => {
+            cmd.arg("--skip-text");
+            if is_image {
+                cmd.arg("--deskew");
+            }
         }
     }
     if is_image {

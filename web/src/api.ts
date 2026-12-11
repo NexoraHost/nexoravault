@@ -159,6 +159,8 @@ export interface DocDetail {
     source: string
     /** Sparmodus: Texterkennung folgt nachts */
     needs_ocr: boolean
+    /** Vorheriger Titel, wenn der jetzige automatisch vergeben wurde */
+    title_before?: string | null
   }
   /** Automatisch erkannte Angaben (null = nichts erkannt oder abgeschaltet) */
   extracted: Extracted | null
@@ -372,12 +374,20 @@ export interface Features {
   ocr_to: number
   ocr_idle_percent: number
   ocr_max_wait_hours: number
+  /** Archivfassung als PDF/A (wie Paperless) */
+  pdfa: boolean
+  /** Nichtssagende Titel durch passende ersetzen */
+  auto_title: boolean
+  /** Auch PDFs mit vorhandenem Text selbst neu lesen */
+  ocr_redo: boolean
 }
 
 export interface FeatureInfo {
   features: Features
   machine: { memory_mb: number; cpus: number; power: 'eco' | 'normal'; workers: number }
   ocr: { busy_percent: number; allowed_now: boolean; waiting: number }
+  pdfa: { available: boolean; open: number; queued: number }
+  reread: { total: number; queued: number }
 }
 
 let featureCache: Promise<FeatureInfo> | null = null

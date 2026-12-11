@@ -77,7 +77,7 @@ fn company_regex() -> &'static Regex {
         r"(?x)
         \b([A-ZÄÖÜ0-9][\w&.\-+']*(?:[\x20\t]+(?:&[\x20\t]+)?[A-ZÄÖÜ0-9][\w&.\-+']*){0,4}
         [\x20\t-]*
-        (?:GmbH[\x20\t]*&[\x20\t]*Co\.?[\x20\t]*(?:KG|OHG)|gGmbH|GmbH|mbH|AG|KGaA|KG|SE|OHG|GbR|UG(?:[\x20\t]*\(haftungsbeschränkt\))?|e\.[\x20\t]?V\.|eG|a\.[\x20\t]?G\.|AöR|PLC|plc|Ltd\.?|Limited|Inc\.?|LLC|S\.A\.|N\.V\.|B\.V\.|S\.p\.A\.|S\.à[\x20\t]r\.l\.))
+        (?:GmbH[\x20\t]*&[\x20\t]*Co\.?[\x20\t]*(?:KG|OHG)|PartG(?:[\x20\t]*mbB)?|mbB|SARL|S\.A\.R\.L\.|e\.[\x20\t]?K\.|e\.[\x20\t]?Kfm\.|gGmbH|GmbH|mbH|AG|KGaA|KG|SE|OHG|GbR|UG(?:[\x20\t]*\(haftungsbeschränkt\))?|e\.[\x20\t]?V\.|eG|a\.[\x20\t]?G\.|AöR|PLC|plc|Ltd\.?|Limited|Inc\.?|LLC|S\.A\.|N\.V\.|B\.V\.|S\.p\.A\.|S\.à[\x20\t]r\.l\.))
         (?:[^\w]|$)",
     )
 }
@@ -85,6 +85,17 @@ fn company_regex() -> &'static Regex {
 /// „12345 Musterstadt“, „4711 …“: beginnt mit einer reinen Zahl (anders als „1&1“, „3M“)
 fn starts_with_number(name: &str) -> bool {
     name.split_whitespace().next().is_some_and(|w| w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Straße („Kaiserplatz“, „Promenadeplatz 2“) oder Abteilung („Rathaus“, „Stadtkasse“,
+/// „Direktion Landshut“) statt Absendername
+fn is_street_or_unit(part: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r"(?i)(?:straße|strasse|str\.|weg|platz|allee|gasse|ring|damm|ufer|chaussee|steig|pfad)\s*\d*\s*[a-z]?$|^(?:rathaus|stadtkasse|kreiskasse|kämmerei|steueramt|direktion|regionaldirektion|bezirksdirektion|landesdirektion|geschäftsstelle|filiale|niederlassung|zweigstelle|kundenservice|kundencenter|servicecenter|service-center|hauptverwaltung|zentrale|verwaltung)\b",
+    )
+    .is_match(part.trim())
 }
 
 /// Zeile ist eine Funktion/Rolle, kein Name: „Der Bürgermeister“, „Inh. Peter Schmidt“
@@ -160,6 +171,19 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
                 }
                 continue;
             }
+            // „Kaiserplatz · 60311 Frankfurt“, „Rathaus · …“, „Direktion Landshut · …“: Straße oder
+            // Abteilung – der Name steht in einer Zeile darüber
+            if is_street_or_unit(parts[0]) {
+                let above = (0..i).rev().map(|j| head[j]).find_map(|l| {
+                    let first = sep.split(l).find(|p| !p.trim().is_empty()).unwrap_or(l).trim();
+                    let company = company_regex().captures(l).map(|c| c[1].to_string());
+                    company.or_else(|| (header_name(first) && !is_role(first) && !is_street_or_unit(first)).then(|| first.to_string())).and_then(|n| clean(&n)).filter(|n| !is_own(n))
+                });
+                if let Some(name) = above {
+                    return Some(name);
+                }
+                continue;
+            }
             if let Some(name) = clean(parts[0]).filter(|n| !is_own(n) && !starts_with_number(n)) {
                 return Some(name);
             }
@@ -201,7 +225,7 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
             e.0 += weight;
         }
     }
-    if let Some((name, _)) = score.into_iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.1 .1.cmp(&a.1 .1))) {
+    if let Some((name, _)) = score.into_iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.1 .1.cmp(&a.1 .1)).then(b.0.chars().count().cmp(&a.0.chars().count())).then(b.0.cmp(&a.0))) {
         return Some(name);
     }
 
@@ -220,6 +244,12 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
     let domain = re(&DOMAIN, r"(?i)(?:www\.|@|https?://)([a-z0-9äöü][a-z0-9äöü\-]{1,40})\.(?:de|com|at|ch|eu|net|org|info|biz|io|shop|online)\b");
     let mut domains: HashMap<String, usize> = HashMap::new();
     for line in head.iter().chain(foot.iter()) {
+        // Zeile, die nur eine Adresse ist: „amazon.de“ (E-Mail-Kopf)
+        static BARE: OnceLock<Regex> = OnceLock::new();
+        let bare = re(&BARE, r"(?i)^([a-z0-9äöü][a-z0-9äöü\-]{1,40})\.(?:de|com|at|ch|eu)$").captures(line.trim()).map(|c| c[1].to_lowercase());
+        if let Some(d) = bare.filter(|d| !MAIL_PROVIDERS.contains(&d.as_str())) {
+            *domains.entry(d).or_default() += 2;
+        }
         for c in domain.captures_iter(line) {
             let d = c[1].to_lowercase();
             if !MAIL_PROVIDERS.contains(&d.as_str()) {
@@ -227,7 +257,7 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
             }
         }
     }
-    if let Some((d, _)) = domains.into_iter().max_by_key(|(_, n)| *n) {
+    if let Some((d, _)) = domains.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))) {
         let mut chars = d.chars();
         let pretty: String = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
         if let Some(name) = clean(&pretty).filter(|n| !is_own(n)) {

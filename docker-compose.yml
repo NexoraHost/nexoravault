@@ -2,10 +2,26 @@
 # Einrichtungscode für das erste Konto: docker compose logs nexoravault | grep Einrichtungscode
 # Für den Betrieb im Internet einen Reverse-Proxy mit HTTPS davor setzen und NV_PUBLIC_URL anpassen.
 services:
+  # Läuft bei jedem Start kurz vorher: Fehlen ./data oder ./key, legt Docker sie als root an –
+  # NexoraVault läuft aber als Nutzer 10001 und könnte dann nichts speichern. Dieser Schritt gibt
+  # die beiden Ordner dem Dienst-Nutzer (nur die Ordner selbst, nicht deren Inhalt) und beendet sich.
+  rechte:
+    image: ghcr.io/nexorahost/nexoravault:latest
+    user: "0:0"
+    entrypoint: ["chown", "10001:10001", "/data", "/key"]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - ./data:/data
+      - ./key:/key
+
   nexoravault:
     image: ghcr.io/nexorahost/nexoravault:latest
     container_name: nexoravault
     restart: unless-stopped
+    depends_on:
+      rechte:
+        condition: service_completed_successfully
     ports:
       # Nur lokal erreichbar – nach außen über einen Reverse-Proxy mit HTTPS.
       # (Docker umgeht sonst die Firewall und stellt den Port direkt ins Internet.)
