@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
-import { CalendarCheck2, CalendarClock, CalendarPlus, Check, FileText, Handshake, Plus } from 'lucide-react'
+import { CalendarClock, Check, FileText, Handshake, Plus } from 'lucide-react'
 import { api, type Contract, type Deadline } from '../api'
 import { useApp } from '../app'
 import { daysUntil, DEADLINE_KINDS, fmtDate, relDays } from '../format'
@@ -91,7 +91,6 @@ export default function Deadlines() {
           )
         }
       />
-      <CalendarHint />
       {open.length === 0 && done.length === 0 ? (
         <Card>
           <Empty icon={<CalendarClock className="size-5" />} title="Keine Fristen" text="Trag Termine ein, an die du erinnert werden willst. Kündigungsfristen deiner Verträge erscheinen hier automatisch." />
@@ -145,7 +144,6 @@ export default function Deadlines() {
 
 function Row({ item, onToggle, onOpen }: { item: Item; onToggle: (d: Deadline) => void; onOpen: () => void }) {
   const d = daysUntil(item.date)
-  const calendar = useApp().me.has_calendar
   return (
     <div className="flex items-center gap-3 px-4 py-3 hover:bg-surface-2/40">
       {item.deadline ? (
@@ -165,29 +163,14 @@ function Row({ item, onToggle, onOpen }: { item: Item; onToggle: (d: Deadline) =
           <div className={cx('truncate font-medium', item.done && 'line-through')}>{item.title}</div>
           {item.detail && <div className="truncate text-sm text-muted">{item.detail}</div>}
         </div>
-        {calendar && !item.done && d >= 0 && (item.kind === 'contract' || item.deadline?.in_calendar) && (
-          <span title="Steht im Kalender" className="hidden text-ok sm:block">
-            <CalendarCheck2 className="size-4" />
-          </span>
-        )}
         {!item.done && <Badge tone={d < 0 ? 'bad' : d <= 7 ? 'warn' : 'neutral'}>{relDays(item.date)}</Badge>}
       </button>
     </div>
   )
 }
 
-function CalendarHint() {
-  const { me } = useApp()
-  if (me.has_calendar) return null
-  return (
-    <p className="mb-5 rounded-lg border border-line bg-surface px-4 py-3 text-sm text-muted">
-      Alle Fristen auch im Handy-Kalender? <Link to="/settings" className="font-medium text-accent">Kalender-Abo einrichten</Link>
-    </p>
-  )
-}
-
 export function DeadlineModal({ open, initial, onClose, onSaved }: { open: boolean; initial: Partial<Deadline>; onClose: () => void; onSaved: () => void }) {
-  const { spaces, me } = useApp()
+  const { spaces } = useApp()
   const toast = useToast()
   const [form, setForm] = useState({ space_id: '', title: '', kind: 'other' as Deadline['kind'], due_date: '', remind_days: 7, notes: '', document_id: null as string | null, done: false, in_calendar: true })
   const [busy, setBusy] = useState(false)
@@ -292,26 +275,6 @@ export function DeadlineModal({ open, initial, onClose, onSaved }: { open: boole
             <FileText className="size-4" /> {initial.document_title ?? 'Verknüpftes Dokument'}
           </Link>
         )}
-        <div className="rounded-lg border border-line bg-surface-2/40 px-3.5 py-3 text-sm">
-          <label className="flex items-center gap-2 font-medium">
-            <input type="checkbox" checked={form.in_calendar} onChange={(e) => set('in_calendar', e.target.checked)} className="size-4 accent-[var(--color-accent)]" />
-            Im Kalender eintragen
-          </label>
-          <p className="mt-1 pl-6 text-xs text-muted">
-            {!form.in_calendar
-              ? 'Die Frist erscheint nicht im Kalender-Abo.'
-              : form.due_date && daysUntil(form.due_date) < 0
-                ? 'Liegt in der Vergangenheit – im Kalender stehen nur kommende Fristen.'
-                : me.has_calendar
-                  ? 'Erscheint automatisch in deinem verbundenen Kalender (mit Erinnerung).'
-                  : <>Noch kein Kalender verbunden – <Link to="/settings" className="text-accent" onClick={onClose}>jetzt verbinden</Link>{!isNew && ' oder unten einzeln eintragen'}.</>}
-          </p>
-          {!isNew && form.in_calendar && form.due_date && daysUntil(form.due_date) >= 0 && (
-            <a href={`/api/deadlines/${initial.id}/ics`} className="mt-2 ml-6 inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:underline">
-              <CalendarPlus className="size-3.5" /> Einzeln in den Kalender (.ics)
-            </a>
-          )}
-        </div>
         {!isNew && (
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={form.done} onChange={(e) => set('done', e.target.checked)} className="size-4 accent-[var(--color-accent)]" /> Erledigt

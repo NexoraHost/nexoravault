@@ -2,7 +2,6 @@
 
 mod audit;
 mod autotitle;
-mod calsync;
 mod auth;
 mod contracts;
 mod crypto;
@@ -220,7 +219,6 @@ async fn run() -> anyhow::Result<()> {
 
     tokio::spawn(process::run(state.clone()));
     tokio::spawn(mail::reminder_loop(state.clone()));
-    tokio::spawn(calsync::run(state.clone()));
     tokio::spawn(trash::sweep_duplicates(state.clone()));
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(mirror::run(state.clone()));
@@ -325,17 +323,6 @@ fn router(state: AppState) -> Router {
         .route("/auth/logout-others", post(auth::logout_others))
         .route("/me", get(users::me).put(users::update_me))
         .route("/me/password", put(users::change_password))
-        .route("/me/calendar", post(users::new_calendar_link).delete(users::remove_calendar_link))
-        .route("/me/calendar-sync", get(calsync::status).delete(calsync::disconnect))
-        .route("/me/calendar-sync/caldav", post(calsync::connect_caldav))
-        .route("/me/calendar-sync/microsoft/start", post(calsync::microsoft_start))
-        .route("/me/calendar-sync/microsoft/poll", post(calsync::microsoft_poll))
-        .route("/me/calendar-sync/google/start", post(calsync::google_start))
-        .route("/me/calendar-sync/google/finish", post(calsync::google_finish))
-        .route("/me/calendar-sync/mail", post(calsync::connect_mail))
-        .route("/me/calendar-sync/sync", post(calsync::sync_now))
-        .route("/me/calendar-sync/resend", post(calsync::resend))
-        .route("/settings/calendar-apps", get(calsync::get_apps).put(calsync::put_apps))
         .route("/users", get(users::list).post(users::create))
         .route("/users/directory", get(users::directory))
         .route("/users/{id}", put(users::update).delete(users::delete))
@@ -400,7 +387,6 @@ fn router(state: AppState) -> Router {
         .route("/contracts/{id}/letter.pdf", post(contracts::letter_pdf))
         .route("/deadlines", get(deadlines::list).post(deadlines::create))
         .route("/deadlines/{id}", put(deadlines::update).delete(deadlines::delete))
-        .route("/deadlines/{id}/ics", get(deadlines::ics_one))
         .route("/deadlines/{id}/done", post(deadlines::done))
         .route("/overview", get(deadlines::overview))
         .route("/stats", get(stats::stats))
@@ -419,7 +405,6 @@ fn router(state: AppState) -> Router {
         .route("/admin/key/confirm", post(keybackup::confirm));
     Router::new()
         .nest("/api", api)
-        .route("/calendar/{file}", get(deadlines::ics))
         .route("/s/{token}", get(share::public_page).post(share::public_unlock))
         .route("/s/{token}/d/{doc}", get(share::public_file))
         .route("/healthz", get(|| async { "ok" }))

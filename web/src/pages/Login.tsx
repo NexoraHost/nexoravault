@@ -44,7 +44,7 @@ export default function Login({ setup, onDone }: { setup: boolean; onDone: () =>
             </li>
             <li className="flex gap-3">
               <CalendarClock className="size-5 shrink-0 text-accent" />
-              Kündigungsfristen und Termine im Blick, mit Erinnerung per Mail und im Kalender.
+              Kündigungsfristen und Termine im Blick, mit Erinnerung per Mail.
             </li>
             <li className="flex gap-3">
               <ShieldCheck className="size-5 shrink-0 text-accent" />

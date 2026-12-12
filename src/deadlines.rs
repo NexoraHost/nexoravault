@@ -3,14 +3,11 @@
 use crate::{
     auth::{require_space, CurrentUser, Role},
     contracts::{self, today, with_status, ContractRow},
-    crypto::sha256_hex,
     error::{bad, ApiError, ApiResult},
     state::{new_id, now, AppState},
 };
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderValue},
-    response::{IntoResponse, Response},
     Json,
 };
 use chrono::NaiveDate;
@@ -284,129 +281,3 @@ pub async fn overview(State(state): State<AppState>, user: CurrentUser, Query(q)
     })))
 }
 
-/// Zeilen nach RFC 5545 auf 75 Bytes falten (Fortsetzung mit Leerzeichen).
-pub(crate) fn ics_fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + text.len() / 70);
-    for line in text.split("\r\n").filter(|l| !l.is_empty()) {
-        let mut len = 0;
-        for ch in line.chars() {
-            let w = ch.len_utf8();
-            if len + w > 75 {
-                out.push_str("\r\n ");
-                len = 1;
-            }
-            out.push(ch);
-            len += w;
-        }
-        out.push_str("\r\n");
-    }
-    out
-}
-
-pub(crate) fn ics_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n").replace('\r', "")
-}
-
-/// Welche Kalender-App holt das Abo ab? (nur zur Anzeige)
-pub fn calendar_client(agent: &str) -> &'static str {
-    let a = agent.to_ascii_lowercase();
-    [
-        ("google", "Google Kalender"),
-        ("outlook", "Outlook"),
-        ("microsoft", "Outlook"),
-        ("thunderbird", "Thunderbird"),
-        ("davx5", "DAVx⁵ (Android)"),
-        ("icsx5", "ICSx⁵ (Android)"),
-        ("dataaccessd", "iPhone/iPad"),
-        ("ios/", "iPhone/iPad"),
-        ("iphone", "iPhone/iPad"),
-        ("calendaragent", "Apple Kalender (Mac)"),
-        ("macos", "Apple Kalender (Mac)"),
-        ("mac os x", "Apple Kalender (Mac)"),
-        ("android", "Android"),
-        ("mozilla", "Browser"),
-    ]
-    .iter()
-    .find(|(k, _)| a.contains(k))
-    .map_or("Kalender-App", |(_, v)| v)
-}
-
-/// Kalender-Abo: `/calendar/<token>.ics` – für Handy, Outlook, Thunderbird.
-pub async fn ics(State(state): State<AppState>, Path(file): Path<String>, headers: header::HeaderMap) -> ApiResult<Response> {
-    let token = file.strip_suffix(".ics").ok_or(ApiError::NotFound)?;
-    let user: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE ics_token_hash = ? AND disabled = 0").bind(sha256_hex(token.as_bytes())).fetch_optional(&state.db).await?;
-    let user = user.ok_or(ApiError::NotFound)?;
-    // Für die Anzeige „verbunden · zuletzt abgerufen von Google Kalender“
-    let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let _ = sqlx::query("UPDATE users SET ics_last_fetch = ?, ics_client = ? WHERE id = ?").bind(now()).bind(calendar_client(agent)).bind(&user).execute(&state.db).await;
-    let today = today();
-    let contracts = contracts::load_for_user(&state, &user, None).await?;
-    let deadlines = self::load_for_user(&state, &user, None, false).await?;
-    // Nur, was noch kommt – und bei eigenen Fristen nur die mit „Im Kalender“
-    let mut events = contract_events(&contracts, today);
-    events.extend(deadline_events(&deadlines.into_iter().filter(|d| d.in_calendar).collect::<Vec<_>>()));
-    events.retain(|e| e.date >= today);
-    Ok(calendar_response(&state, &events, "NexoraVault Fristen", None))
-}
-
-/// Eine einzelne Frist als .ics-Datei – zum direkten Eintragen, auch ohne Kalender-Abo.
-pub async fn ics_one(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Response> {
-    let space = space_of(&state, &id).await?;
-    require_space(&state, &user, &space, Role::Viewer).await?;
-    let row: DeadlineRow = sqlx::query_as(&format!("SELECT {COLS} FROM deadlines f LEFT JOIN documents d ON d.id = f.document_id AND d.space_id <> 'trash' WHERE f.id = ?")).bind(&id).fetch_one(&state.db).await?;
-    let events = deadline_events(std::slice::from_ref(&row));
-    let name: String = row.title.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-').collect::<String>().trim().replace(' ', "-");
-    Ok(calendar_response(&state, &events, &row.title, Some(&format!("{}.ics", if name.is_empty() { "frist" } else { &name }))))
-}
-
-fn calendar_response(state: &AppState, events: &[Upcoming], name: &str, download: Option<&str>) -> Response {
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-    let host = state.cfg.public_url.split("://").nth(1).unwrap_or("nexoravault").split('/').next().unwrap_or("nexoravault").to_string();
-    let mut out = format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//NexoraHost//NexoraVault//DE\r\nCALSCALE:GREGORIAN\r\n{}",
-        if download.is_some() { "METHOD:PUBLISH\r\n".to_string() } else { format!("X-WR-CALNAME:{}\r\nX-PUBLISHED-TTL:PT1H\r\nREFRESH-INTERVAL;VALUE=DURATION:PT1H\r\n", ics_escape(name)) }
-    );
-    for e in events {
-        let link = format!("{}/{}/{}", state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id);
-        out.push_str(&format!(
-            "BEGIN:VEVENT\r\nUID:{kind}-{id}-{date}@{host}\r\nDTSTAMP:{stamp}\r\nDTSTART;VALUE=DATE:{d}\r\nDTEND;VALUE=DATE:{d2}\r\nSUMMARY:{title}\r\nDESCRIPTION:{desc}\r\nURL:{link}\r\nTRANSP:TRANSPARENT\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:{title}\r\nTRIGGER:-P{rd}D\r\nEND:VALARM\r\nEND:VEVENT\r\n",
-            kind = e.kind,
-            id = e.id,
-            date = e.date.format("%Y%m%d"),
-            d = e.date.format("%Y%m%d"),
-            d2 = e.date.succ_opt().unwrap_or(e.date).format("%Y%m%d"),
-            title = ics_escape(&e.title),
-            desc = ics_escape(&e.detail),
-            rd = e.remind_days.max(0),
-        ));
-    }
-    out.push_str("END:VCALENDAR\r\n");
-    let mut res = ([(header::CONTENT_TYPE, HeaderValue::from_static("text/calendar; charset=utf-8")), (header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=900"))], ics_fold(&out)).into_response();
-    if let Some(file) = download {
-        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
-            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-        }
-    }
-    res
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn calendar_apps() {
-        use super::calendar_client as c;
-        assert_eq!(c("Google-Calendar-Importer"), "Google Kalender");
-        assert_eq!(c("iOS/17.4 (21E219) dataaccessd/1.0"), "iPhone/iPad");
-        assert_eq!(c("macOS/14.4 (23E214) CalendarAgent/1000"), "Apple Kalender (Mac)");
-        assert_eq!(c("Microsoft Office/16.0 (Windows NT 10.0; Microsoft Outlook 16.0.17328)"), "Outlook");
-        assert_eq!(c(""), "Kalender-App");
-    }
-
-    #[test]
-    fn ics_lines_are_folded() {
-        let long = format!("SUMMARY:{}\r\nEND:VEVENT\r\n", "Kündigungsfrist ".repeat(10));
-        let folded = super::ics_fold(&long);
-        assert!(folded.split("\r\n").all(|l| l.len() <= 75));
-        assert_eq!(folded.replace("\r\n ", ""), long);
-    }
-}

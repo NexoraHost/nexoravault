@@ -2,7 +2,6 @@
 
 use crate::{
     auth::{create_user, hash_password, validate_password, AdminUser, CurrentUser},
-    crypto::{random_token, sha256_hex},
     error::{bad, ApiError, ApiResult},
     state::AppState,
 };
@@ -91,17 +90,6 @@ pub async fn change_password(State(state): State<AppState>, user: CurrentUser, h
     Ok(Json(json!({"ok": true})))
 }
 
-/// Neuer geheimer Kalender-Link (der alte wird ungültig).
-pub async fn new_calendar_link(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
-    let token = random_token(24);
-    sqlx::query("UPDATE users SET ics_token_hash = ?, ics_created_at = ?, ics_last_fetch = NULL, ics_client = '' WHERE id = ?").bind(sha256_hex(token.as_bytes())).bind(crate::state::now()).bind(&user.id).execute(&state.db).await?;
-    let (reachable, hint) = match internet_reachable(&state.cfg.public_url) {
-        Ok(()) => (true, String::new()),
-        Err(h) => (false, h.to_string()),
-    };
-    Ok(Json(json!({"url": format!("{}/calendar/{token}.ics", state.cfg.public_url), "reachable": reachable, "hint": hint})))
-}
-
 /// Kann ein Dienst im Internet (z. B. Google Kalender) diese Adresse abrufen? Google holt
 /// abonnierte Kalender von seinen eigenen Servern – eine Adresse nur im Heimnetz geht dafür nicht.
 pub fn internet_reachable(public_url: &str) -> Result<(), &'static str> {
@@ -138,11 +126,6 @@ mod tests {
         assert!(r("https://[fd00::1]:8090").is_err());
         assert!(r("https://203.0.113.5").is_ok());
     }
-}
-
-pub async fn remove_calendar_link(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
-    sqlx::query("UPDATE users SET ics_token_hash = NULL, ics_created_at = NULL, ics_last_fetch = NULL, ics_client = '' WHERE id = ?").bind(&user.id).execute(&state.db).await?;
-    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Serialize, sqlx::FromRow)]

@@ -14,7 +14,6 @@ import {
   ScanText,
   Lightbulb,
   Moon,
-  CalendarPlus,
   Check,
   Download,
   FolderOpen,
@@ -22,7 +21,6 @@ import {
   Printer,
   Sheet,
   Wand2,
-  Copy,
   Database,
   FolderLock,
   KeyRound,
@@ -48,10 +46,9 @@ import {
 import { NewFieldModal, useFields } from "../components/DocTools";
 import MailImportTab from "./MailImport";
 import UpdateCard from "../components/UpdateCard";
-import CalendarSyncCard, { CalendarAppsTab } from "../components/CalendarSync";
 import { useDocTypes, useFeatures } from "../features";
 import { invalidateMeta, useApp, useMeta } from "../app";
-import { currentTimeZone, fmtAgo, fmtDate, fmtDateTime } from "../format";
+import { currentTimeZone, fmtDate, fmtDateTime } from "../format";
 import {
   Badge,
   Button,
@@ -71,7 +68,6 @@ import {
 
 type TabId =
   | "account"
-  | "calendarapps"
   | "mailimport"
   | "spaces"
   | "assign"
@@ -114,7 +110,6 @@ const GROUPS: { title: string; admin?: boolean; tabs: { id: TabId; label: string
       { id: "users", label: "Nutzer", icon: <Users className="size-4" /> },
       { id: "security", label: "Sicherheit", icon: <ShieldCheck className="size-4" /> },
       { id: "mail", label: "E-Mail-Versand", icon: <Mail className="size-4" /> },
-      { id: "calendarapps", label: "Kalender-Anbieter", icon: <CalendarPlus className="size-4" /> },
     ],
   },
   {
@@ -191,7 +186,6 @@ export default function Settings() {
           {tab === "security" && me.is_admin && <Security />}
           {tab === "users" && me.is_admin && <UsersTab />}
           {tab === "mail" && me.is_admin && <MailTab />}
-          {tab === "calendarapps" && me.is_admin && <CalendarAppsTab />}
           {tab === "about" && <About />}
         </div>
       </div>
@@ -335,8 +329,6 @@ function Account() {
     notify_email: me.notify_email,
   });
   const [pw, setPw] = useState({ current: "", new: "" });
-  const [calUrl, setCalUrl] = useState("");
-  const [calHint, setCalHint] = useState("");
   const save = async () => {
     try {
       await api("/me", { method: "PUT", body: form });
@@ -354,26 +346,6 @@ function Account() {
       toast.ok("Passwort geändert");
     } catch (err) {
       toast.error(err);
-    }
-  };
-  const newCal = async () => {
-    if (
-      me.has_calendar &&
-      !confirmAction(
-        "Neuen Link erzeugen? Der bisherige Link hört dann auf zu funktionieren.",
-      )
-    )
-      return;
-    try {
-      const r = await api<{ url: string; reachable: boolean; hint: string }>(
-        "/me/calendar",
-        { method: "POST" },
-      );
-      setCalUrl(r.url);
-      setCalHint(r.reachable ? "" : r.hint);
-      reloadMe();
-    } catch (e) {
-      toast.error(e);
     }
   };
   return (
@@ -431,138 +403,6 @@ function Account() {
         </div>
       </Card>
       <div className="space-y-6">
-        <CalendarSyncCard isAdmin={me.is_admin} />
-        {/* Nur noch als Ausweichweg: funktioniert bloß, wenn der Kalender NexoraVault selbst erreicht */}
-        <details className="group rounded-xl border border-line bg-surface" open={!!calUrl}>
-          <summary className="cursor-pointer list-none px-5 py-3.5 text-sm">
-            <span className="font-medium">Andere Möglichkeit: Kalender-Abo per Link</span>
-            <span className="ml-1 text-muted group-open:hidden">– nur wenn NexoraVault eine öffentliche https-Adresse hat (aufklappen)</span>
-            <span className="mt-0.5 hidden text-xs text-muted group-open:block">
-              Hier holt der Kalender die Termine selbst bei NexoraVault ab. Bei NexoraVault im Heimnetz klappt das mit Google und
-              iCloud nicht – nimm dann oben den direkten Abgleich.
-            </span>
-          </summary>
-          <div className="space-y-3 border-t border-line px-5 py-4 text-sm">
-            {calUrl ? (
-              <>
-                <p className="text-muted">
-                  Füge diesen Link in deinem Kalender als „Kalender abonnieren“
-                  bzw. „Aus dem Internet“ hinzu. Er wird nur jetzt angezeigt –
-                  behandle ihn wie ein Passwort.
-                </p>
-                <div className="flex gap-2">
-                  <Input
-                    readOnly
-                    value={calUrl}
-                    onFocus={(e) => e.target.select()}
-                    className="font-mono text-xs"
-                  />
-                  <Button
-                    variant="secondary"
-                    icon={<Copy className="size-4" />}
-                    onClick={() =>
-                      navigator.clipboard
-                        .writeText(calUrl)
-                        .then(() => toast.ok("Kopiert"))
-                    }
-                    aria-label="Kopieren"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {!calHint && <a
-                    href={`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(calUrl.replace(/^https?:/, "webcal:"))}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-white hover:bg-accent/90"
-                  >
-                    <CalendarPlus className="size-4" /> Mit Google Kalender
-                    verbinden
-                  </a>}
-                  <a
-                    href={calUrl.replace(/^https?:/, "webcal:")}
-                    className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium hover:border-muted/40"
-                  >
-                    iPhone, Mac, Outlook
-                  </a>
-                </div>
-                {calHint && (
-                  <p className="rounded-lg bg-warn/10 px-3 py-2 text-xs text-warn">
-                    {calHint}
-                  </p>
-                )}
-                <p className="text-xs text-muted">
-                  Google übernimmt neue Fristen nach einigen Stunden (Google
-                  bestimmt, wie oft es nachschaut) und zeigt bei abonnierten
-                  Kalendern keine eigenen Erinnerungen an – dafür sorgen die
-                  E-Mail-Erinnerungen von NexoraVault. Auf dem Handy: einmal am
-                  Computer verbinden, dann erscheint der Kalender automatisch
-                  auch in der Google-Kalender-App.
-                </p>
-              </>
-            ) : me.calendar ? (
-              <>
-                <div
-                  className={cx(
-                    "flex items-start gap-3 rounded-lg border px-3.5 py-3",
-                    me.calendar.last_fetch
-                      ? "border-ok/30 bg-ok/10"
-                      : "border-warn/30 bg-warn/10",
-                  )}
-                >
-                  <span
-                    className={cx(
-                      "mt-1.5 size-2.5 shrink-0 rounded-full",
-                      me.calendar.last_fetch ? "bg-ok" : "bg-warn",
-                    )}
-                  />
-                  <div className="min-w-0">
-                    <div className="font-medium">
-                      {me.calendar.last_fetch
-                        ? `Verbunden mit ${me.calendar.client || "einer Kalender-App"}`
-                        : "Link erzeugt – noch nicht abgerufen"}
-                    </div>
-                    <div className="text-xs text-muted">
-                      {me.calendar.last_fetch
-                        ? `Zuletzt abgerufen ${fmtAgo(me.calendar.last_fetch)} · eingerichtet am ${fmtDate(me.calendar.created_at)}`
-                        : "Noch keine Kalender-App hat den Link geholt. Wurde er nicht eingetragen? Dann einfach einen neuen erzeugen."}
-                    </div>
-                  </div>
-                </div>
-                <p className="text-xs text-muted">
-                  Der Link wird aus Sicherheitsgründen nur einmal angezeigt. Für
-                  ein weiteres Gerät: neuen Link erzeugen und überall neu
-                  eintragen – der alte hört dann auf zu funktionieren.
-                </p>
-              </>
-            ) : (
-              <p className="text-muted">
-                Erzeuge einen persönlichen Link und trage ihn in deiner
-                Kalender-App als „Kalender abonnieren“ ein.
-              </p>
-            )}
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="secondary"
-                icon={<CalendarPlus className="size-4" />}
-                onClick={newCal}
-              >
-                {me.has_calendar ? "Neuen Link erzeugen" : "Link erzeugen"}
-              </Button>
-              {me.has_calendar && (
-                <Button
-                  variant="ghost"
-                  onClick={async () => {
-                    await api("/me/calendar", { method: "DELETE" });
-                    setCalUrl("");
-                    reloadMe();
-                  }}
-                >
-                  Abschalten
-                </Button>
-              )}
-            </div>
-          </div>
-        </details>
         <Card>
           <CardHeader title="Passwort & Sitzungen" />
           <form onSubmit={changePw} className="space-y-3 px-5 py-4">

@@ -65,32 +65,6 @@ pub async fn send_with_attachment(state: &AppState, to: &str, subject: &str, bod
     deliver(smtp, msg).await
 }
 
-/// Absenderadresse des Mailservers (nur die Adresse, ohne Namen) – Organisator der Kalender-Einladungen.
-pub async fn sender_address(state: &AppState) -> Option<String> {
-    let smtp = load(state).await?;
-    smtp.from.parse::<Mailbox>().ok().map(|m| m.email.to_string())
-}
-
-/// Kalender-Einladung (iMIP): Text für Menschen, `text/calendar` für Kalender-Apps und dieselbe
-/// Datei als Anhang – so tragen Gmail, Outlook, Apple Mail & Co. den Termin ein.
-pub async fn send_invite(state: &AppState, to: &str, subject: &str, body: String, ics: String, method: &str) -> anyhow::Result<()> {
-    use lettre::message::{Attachment, MultiPart, SinglePart};
-    let smtp = load(state).await.ok_or_else(|| anyhow::anyhow!("Kein Mailserver eingerichtet"))?;
-    let from: Mailbox = smtp.from.parse().map_err(|_| anyhow::anyhow!("Absenderadresse ungültig"))?;
-    let cal = ContentType::parse(&format!("text/calendar; charset=utf-8; method={method}")).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let file = ContentType::parse("application/ics").map_err(|e| anyhow::anyhow!("{e}"))?;
-    let msg = Message::builder()
-        .from(from)
-        .to(to.parse().map_err(|_| anyhow::anyhow!("Empfängeradresse ungültig"))?)
-        .subject(subject)
-        .multipart(
-            MultiPart::mixed()
-                .multipart(MultiPart::alternative().singlepart(SinglePart::plain(body)).singlepart(SinglePart::builder().header(cal).body(ics.clone())))
-                .singlepart(Attachment::new("termin.ics".into()).body(ics, file)),
-        )?;
-    deliver(smtp, msg).await
-}
-
 /// Warum eine E-Mail nicht rausging – in einfachen Worten (Ursache steht im Protokoll)
 pub fn smtp_plain(e: &anyhow::Error) -> String {
     tracing::warn!("E-Mail-Versand: {e:#}");
