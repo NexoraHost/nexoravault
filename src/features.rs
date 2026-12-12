@@ -305,7 +305,7 @@ pub async fn pdfa_convert(State(state): State<AppState>, _a: AdminUser) -> ApiRe
         return Err(bad("PDF/A ist ausgeschaltet"));
     }
     if !crate::process::tools().ocrmypdf {
-        return Err(bad("Für PDF/A fehlt ocrmypdf auf dem Server"));
+        return Err(bad("Für PDF/A fehlt auf dem Server ein Zusatzprogramm (ocrmypdf). Bitte sag dem Administrator Bescheid."));
     }
     let n = sqlx::query(&format!("UPDATE documents SET needs_ocr = 1 WHERE needs_ocr = 0 AND {PDFA_OPEN}")).execute(&state.db).await?.rows_affected();
     state.worker.notify_waiters();
@@ -323,7 +323,7 @@ pub async fn reread_existing(State(state): State<AppState>, _a: AdminUser) -> Ap
         return Err(bad("„Text immer selbst neu lesen“ ist ausgeschaltet"));
     }
     if !crate::process::tools().ocrmypdf {
-        return Err(bad("Zum Neulesen fehlt ocrmypdf auf dem Server"));
+        return Err(bad("Zum Neulesen fehlt auf dem Server ein Zusatzprogramm (ocrmypdf). Bitte sag dem Administrator Bescheid."));
     }
     let n = sqlx::query(&format!("UPDATE documents SET needs_ocr = 1, reread = 1 WHERE reread = 0 AND {REREAD_ANY}")).execute(&state.db).await?.rows_affected();
     state.worker.notify_waiters();

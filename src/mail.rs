@@ -65,6 +65,62 @@ pub async fn send_with_attachment(state: &AppState, to: &str, subject: &str, bod
     deliver(smtp, msg).await
 }
 
+/// Absenderadresse des Mailservers (nur die Adresse, ohne Namen) – Organisator der Kalender-Einladungen.
+pub async fn sender_address(state: &AppState) -> Option<String> {
+    let smtp = load(state).await?;
+    smtp.from.parse::<Mailbox>().ok().map(|m| m.email.to_string())
+}
+
+/// Kalender-Einladung (iMIP): Text für Menschen, `text/calendar` für Kalender-Apps und dieselbe
+/// Datei als Anhang – so tragen Gmail, Outlook, Apple Mail & Co. den Termin ein.
+pub async fn send_invite(state: &AppState, to: &str, subject: &str, body: String, ics: String, method: &str) -> anyhow::Result<()> {
+    use lettre::message::{Attachment, MultiPart, SinglePart};
+    let smtp = load(state).await.ok_or_else(|| anyhow::anyhow!("Kein Mailserver eingerichtet"))?;
+    let from: Mailbox = smtp.from.parse().map_err(|_| anyhow::anyhow!("Absenderadresse ungültig"))?;
+    let cal = ContentType::parse(&format!("text/calendar; charset=utf-8; method={method}")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let file = ContentType::parse("application/ics").map_err(|e| anyhow::anyhow!("{e}"))?;
+    let msg = Message::builder()
+        .from(from)
+        .to(to.parse().map_err(|_| anyhow::anyhow!("Empfängeradresse ungültig"))?)
+        .subject(subject)
+        .multipart(
+            MultiPart::mixed()
+                .multipart(MultiPart::alternative().singlepart(SinglePart::plain(body)).singlepart(SinglePart::builder().header(cal).body(ics.clone())))
+                .singlepart(Attachment::new("termin.ics".into()).body(ics, file)),
+        )?;
+    deliver(smtp, msg).await
+}
+
+/// Warum eine E-Mail nicht rausging – in einfachen Worten (Ursache steht im Protokoll)
+pub fn smtp_plain(e: &anyhow::Error) -> String {
+    tracing::warn!("E-Mail-Versand: {e:#}");
+    if let Some(s) = e.chain().find_map(|c| c.downcast_ref::<lettre::transport::smtp::Error>()) {
+        let code = s.status().map(|c| c.to_string()).unwrap_or_default();
+        if code.starts_with("535") || code.starts_with("534") || code.starts_with("530") {
+            return "Der Mailserver lehnt Benutzer oder Passwort ab. Prüfe die Angaben unter Einstellungen → E-Mail-Versand.".into();
+        }
+        if code.starts_with("55") {
+            return "Der Mailserver hat die E-Mail abgelehnt – meist passt die Absenderadresse nicht zum Konto oder die Empfängeradresse gibt es nicht.".into();
+        }
+        if s.is_timeout() {
+            return "Der Mailserver antwortet nicht. Prüfe Server und Port unter Einstellungen → E-Mail-Versand.".into();
+        }
+        if s.is_tls() || s.is_response() || s.is_client() {
+            return "Keine Verbindung zum Mailserver. Meist passen Port und Verschlüsselung nicht zusammen (465 mit SSL/TLS oder 587 mit STARTTLS).".into();
+        }
+        if s.is_transient() {
+            return "Der Mailserver ist gerade überlastet. Versuche es später noch einmal.".into();
+        }
+        return "Der Mailserver ist nicht erreichbar. Prüfe Server und Port unter Einstellungen → E-Mail-Versand.".into();
+    }
+    let msg = e.to_string();
+    if msg.contains("Mailserver") || msg.contains("adresse") {
+        msg
+    } else {
+        "Die E-Mail konnte nicht verschickt werden. Prüfe die Einstellungen unter Einstellungen → E-Mail-Versand.".into()
+    }
+}
+
 async fn deliver(smtp: Smtp, msg: Message) -> anyhow::Result<()> {
     let builder = match smtp.security.as_str() {
         "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)?,
@@ -123,7 +179,7 @@ pub async fn test(State(state): State<AppState>, AdminUser(admin): AdminUser) ->
     }
     send(&state, &admin.email, "NexoraVault: Test-E-Mail", "Der Mailversand funktioniert. Ab jetzt bekommst du Erinnerungen an Fristen.".into())
         .await
-        .map_err(|e| bad(format!("Senden fehlgeschlagen: {e}")))?;
+        .map_err(|e| bad(format!("Test-E-Mail nicht verschickt: {}", smtp_plain(&e))))?;
     Ok(Json(json!({"ok": true, "to": admin.email})))
 }
 

@@ -143,7 +143,7 @@ pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     let sender = if user.display_name.is_empty() { user.username.clone() } else { user.display_name.clone() };
     let body = format!("{}\n\n—\nGesendet von {sender} mit NexoraVault", if b.message.trim().is_empty() { format!("Anbei: {title}") } else { b.message.trim().to_string() });
     for addr in &to {
-        crate::mail::send_with_attachment(&state, addr, &subject, body.clone(), &file, &mime, data.clone()).await.map_err(|e| bad(format!("Senden an {addr} fehlgeschlagen: {e}")))?;
+        crate::mail::send_with_attachment(&state, addr, &subject, body.clone(), &file, &mime, data.clone()).await.map_err(|e| bad(format!("Die E-Mail an {addr} wurde nicht verschickt: {}", crate::mail::smtp_plain(&e))))?;
     }
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.send", &id, &to.join(", ")).await;
     Ok(Json(json!({"ok": true, "sent": to.len()})))
@@ -220,7 +220,10 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     }
     let original = storage::read(&state, &id, Variant::Original).await?;
     let (rotate, delete) = (b.rotate.clone(), b.delete.clone());
-    let edited = tokio::task::spawn_blocking(move || edit_pdf(&original, &rotate, &delete)).await.map_err(|e| anyhow::anyhow!("{e}"))?.map_err(|e| bad(format!("PDF konnte nicht geändert werden: {e}")))?;
+    let edited = tokio::task::spawn_blocking(move || edit_pdf(&original, &rotate, &delete)).await.map_err(|e| anyhow::anyhow!("{e}"))?.map_err(|e| {
+        tracing::warn!("PDF bearbeiten {id}: {e}");
+        bad("Die Seiten konnten nicht geändert werden – das PDF ist ungewöhnlich aufgebaut oder beschädigt.")
+    })?;
     // Durchsuchbares PDF hat dieselben Seiten → gleich mitändern (sonst neu erkennen)
     let mut keep_archive = has_archive && b.delete.is_empty();
     let archive = if keep_archive {
@@ -265,7 +268,7 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     .await;
     if let Err(e) = res {
         tracing::warn!("Seiten bearbeiten {id}: {e}");
-        return Err(bad("Gespeichert, aber ein gleiches Dokument gibt es in diesem Bereich schon"));
+        return Err(bad("Die Seiten wurden geändert – jetzt ist das Dokument aber genau gleich wie ein anderes in diesem Bereich. Lösche eines der beiden."));
     }
     if !keep_archive && has_archive {
         let _ = tokio::fs::remove_file(storage::path(&state, &id, Variant::Archive)?).await;

@@ -192,11 +192,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   )
 }
 
+/** Nie „[object Object]“, „Failed to fetch“ oder „Unexpected token …“ zeigen */
+export function friendlyError(e: unknown): string {
+  if (e instanceof TypeError) return 'Keine Verbindung zum Server. Prüfe deine Internetverbindung und versuche es noch einmal.'
+  if (e instanceof SyntaxError) return 'Der Server hat unerwartet geantwortet. Lade die Seite neu und versuche es noch einmal.'
+  const msg = e instanceof Error ? e.message : typeof e === 'string' ? e : ''
+  return msg.trim() || 'Etwas ist schiefgelaufen. Bitte versuche es noch einmal.'
+}
+
 export function useToast() {
   const push = useContext(ToastCtx)
   return {
     ok: (t: string) => push('ok', t),
-    error: (e: unknown) => push('error', e instanceof Error ? e.message : String(e)),
+    error: (e: unknown) => push('error', friendlyError(e)),
   }
 }
 

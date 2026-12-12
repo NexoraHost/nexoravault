@@ -160,7 +160,10 @@ async fn check() -> Latest {
                 out.error = "Keine gültige Version gefunden".into();
             }
         }
-        Err(e) => out.error = format!("GitHub nicht erreichbar: {e}"),
+        Err(e) => {
+            tracing::warn!("Update-Suche: {e:#}");
+            out.error = "Konnte nicht nach Updates suchen – GitHub ist gerade nicht erreichbar. Versuche es später noch einmal.".into()
+        }
     }
     out
 }
@@ -223,7 +226,10 @@ pub async fn install(State(state): State<AppState>, admin: AdminUser) -> ApiResu
     match mode() {
         "native" => {
             let _ = std::fs::remove_file(state.cfg.data_dir.join("update-status"));
-            std::fs::write(request_file(&state), &l.version).map_err(|e| bad(format!("Update konnte nicht angestoßen werden: {e}")))?;
+            std::fs::write(request_file(&state), &l.version).map_err(|e| {
+                tracing::warn!("Update anstoßen: {e}");
+                bad("Das Update konnte nicht gestartet werden: NexoraVault darf im Datenordner nicht schreiben. Bitte die Rechte prüfen.")
+            })?;
             let _ = std::fs::write(state.cfg.data_dir.join("update-status"), format!("queued {}", l.version));
         }
         "watchtower" => {
@@ -236,11 +242,17 @@ pub async fn install(State(state): State<AppState>, admin: AdminUser) -> ApiResu
             match res {
                 Ok(r) if r.status().is_success() => {}
                 Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                    return Err(bad("Watchtower lehnt den Token ab – bitte einmal „docker compose restart updater“ ausführen (der Updater liest den Token beim Start)"))
+                    return Err(bad("Der Update-Dienst lehnt die Anfrage ab. Starte ihn einmal neu: „docker compose restart updater“ – danach klappt es."))
                 }
-                Ok(r) => return Err(bad(format!("Watchtower antwortet mit {}", r.status()))),
+                Ok(r) => {
+                    tracing::warn!("Watchtower: {}", r.status());
+                    return Err(bad("Das Update konnte nicht gestartet werden – der Update-Dienst meldet einen Fehler. Versuche es später noch einmal."));
+                }
                 Err(e) if e.is_timeout() => {}
-                Err(e) => return Err(bad(format!("Watchtower nicht erreichbar: {e}"))),
+                Err(e) => {
+                    tracing::warn!("Watchtower: {e:#}");
+                    return Err(bad("Der Update-Dienst ist nicht erreichbar. Läuft der Container „updater“?"));
+                }
             }
         }
         _ => return Err(bad("Diese Installation kann sich nicht selbst aktualisieren – bitte die angezeigten Befehle ausführen")),

@@ -11,17 +11,17 @@ use serde_json::json;
 pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
-    #[error("nicht angemeldet")]
+    #[error("Du bist nicht mehr angemeldet. Bitte melde dich neu an.")]
     Unauthorized,
-    #[error("keine Berechtigung")]
+    #[error("Dafür fehlen dir die Rechte.")]
     Forbidden,
-    #[error("nicht gefunden")]
+    #[error("Das gibt es nicht mehr – vielleicht wurde es gelöscht. Lade die Seite neu.")]
     NotFound,
     #[error("{0}")]
     Conflict(String),
-    #[error("zu viele Versuche, bitte später erneut versuchen")]
+    #[error("Zu viele Versuche. Warte kurz und versuche es dann noch einmal.")]
     TooManyRequests,
-    #[error("interner Fehler")]
+    #[error("Da ist etwas schiefgelaufen. Bitte versuche es noch einmal – wenn es wieder passiert, sag dem Administrator Bescheid.")]
     Internal(#[from] anyhow::Error),
 }
 
@@ -31,7 +31,7 @@ impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         if let sqlx::Error::Database(db) = &e {
             if db.is_unique_violation() {
-                return ApiError::Conflict("existiert bereits".into());
+                return ApiError::Conflict("Das gibt es schon – bitte wähle einen anderen Namen.".into());
             }
         }
         if matches!(e, sqlx::Error::RowNotFound) {

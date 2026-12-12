@@ -108,15 +108,19 @@ pub fn explain(e: &anyhow::Error) -> String {
                     "kein Weg zu dieser Adresse. Das Gerät, auf dem NexoraVault läuft, ist nicht im selben Netz (z. B. ein Server im Rechenzentrum und Paperless zu Hause).".into()
                 }
                 K::ConnectionReset | K::ConnectionAborted => "Verbindung von der Gegenseite getrennt – http/https verwechselt?".into(),
-                _ => format!("{io}"),
+                _ => {
+                    tracing::warn!("Verbindung: {io}");
+                    "Verbindung nicht möglich. Prüfe die Adresse.".into()
+                }
             };
         }
     }
     let text = format!("{e:#}");
-    if text.contains("certificate") || text.contains("Certificate") {
-        return format!("Zertifikat ungültig ({text}). Im Heimnetz ggf. http:// statt https:// verwenden.");
+    tracing::warn!("Verbindung: {text}");
+    if text.to_lowercase().contains("certificate") {
+        return "Das Sicherheitszertifikat der Gegenseite wird nicht anerkannt. Im Heimnetz klappt es oft mit http:// statt https://.".into();
     }
-    text
+    "nicht erreichbar. Prüfe die Adresse.".into()
 }
 
 #[cfg(test)]

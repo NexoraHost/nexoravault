@@ -108,9 +108,9 @@ async fn worker(state: AppState, slot: usize) {
             Ok(Ok(Ok(note))) => ("done", note),
             Ok(Ok(Err(e))) => {
                 tracing::warn!("Dokument {id}: {e:#}");
-                ("failed", format!("{e:#}"))
+                ("failed", plain_failure(&e))
             }
-            Ok(Err(_)) => ("failed", "Zeitüberschreitung bei der Verarbeitung".to_string()),
+            Ok(Err(_)) => ("failed", "Die Verarbeitung hat zu lange gedauert. Versuche es über „Erneut verarbeiten“ noch einmal.".to_string()),
             Err(_) => {
                 tracing::warn!("Dokument {id}: Absturz beim Verarbeiten abgefangen");
                 ("failed", "Datei konnte nicht gelesen werden (beschädigt oder ungewöhnliches Format)".to_string())
@@ -168,7 +168,7 @@ fn tool(name: &str, dir: &Path) -> Command {
 /// Verarbeitet ein Dokument. Ergebnis ist ein Hinweis für den Nutzer (leer = alles gut),
 /// z. B. wenn die Texterkennung nichts lesen konnte – das Dokument ist trotzdem nutzbar.
 /// `ocr_now`: Texterkennung darf jetzt laufen (sonst wird sie laut Einstellung verschoben).
-/// `reread`: „Neu verarbeiten“ oder „Vorhandene neu lesen“ – mit der Einstellung „Text immer
+/// `reread`: „Erneut verarbeiten“ oder „Vorhandene neu lesen“ – mit der Einstellung „Text immer
 /// selbst neu lesen“ wird der Text dann frisch aus dem Original gelesen.
 async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Result<String> {
     let (space, mime, name, content, has_archive, doc_date, title, matched, pdfa_before): (String, String, String, String, bool, Option<String>, String, bool, i64) =
@@ -430,6 +430,12 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
         }
     }
     let mark_other = similar.clone().filter(|o| o.as_str() > id);
+    // (neueres, älteres) – Wort für Wort gleiche Doppel sortiert NexoraVault nach dem Speichern selbst aus
+    let duplicate = match (&similar, &mark_other) {
+        (_, Some(o)) => Some((o.clone(), id.to_string())),
+        (Some(o), None) => Some((id.to_string(), o.clone())),
+        _ => None,
+    };
     if mark_other.is_some() {
         similar = None;
     }
@@ -520,6 +526,12 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     }
     crate::documents::reindex_conn(&mut tx, id).await?;
     tx.commit().await?;
+    if let Some((newer, older)) = &duplicate {
+        // Schreibsperre halten wir hier schon
+        if let Err(e) = crate::trash::trash_duplicate(state, newer, older, true).await {
+            tracing::warn!("Duplikat {newer}: {e:#}");
+        }
+    }
     // Nichtssagenden Titel („Scan 2026-12-01“) durch einen passenden ersetzen – erst wenn Text da ist
     if f.auto_title && !deferred && meaningful(&text) >= 40 {
         match crate::autotitle::apply(state, id).await {
@@ -541,9 +553,19 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     // Scan ohne lesbaren Text: sagen, warum – statt das Dokument stumm leer zu lassen
     let note = if needs_ocr && !deferred && meaningful(&text) < 40 {
         if !tools().ocrmypdf && !tools().tesseract {
-            "Kein Text erkannt: Die Texterkennung (ocrmypdf/tesseract) ist nicht installiert.".to_string()
+            "Kein Text erkannt: Auf dem Server ist keine Texterkennung eingerichtet. Bitte sag dem Administrator Bescheid.".to_string()
         } else if let Some(e) = ocr_error {
-            format!("Kein Text erkannt – die Texterkennung ist gescheitert: {}", e.chars().take(300).collect::<String>())
+            {
+                tracing::warn!("Texterkennung {id}: {e}");
+                let low = e.to_lowercase();
+                if low.contains("encrypted") || low.contains("password") {
+                    "Kein Text erkannt: Das PDF ist mit einem Passwort geschützt. Lade bitte eine Version ohne Passwort hoch.".to_string()
+                } else if low.contains("traineddata") || low.contains("language") {
+                    "Kein Text erkannt: Auf dem Server fehlen die Sprachdaten für die Texterkennung. Bitte sag dem Administrator Bescheid.".to_string()
+                } else {
+                    "Kein Text erkannt: Die Texterkennung hat bei dieser Datei nicht geklappt. Du kannst es später über „Erneut verarbeiten“ noch einmal versuchen.".to_string()
+                }
+            }
         } else {
             "Kein Text erkannt: Das Dokument enthält keine lesbare Schrift (leere Seite, Foto oder sehr unscharf).".to_string()
         }
@@ -832,4 +854,28 @@ mod tests {
         assert!(quality(bad) < 0.4, "{}", quality(bad));
     }
 
+}
+
+/// Fehler beim Verarbeiten in einfache Worte fassen – die technische Ursache steht im Protokoll.
+fn plain_failure(e: &anyhow::Error) -> String {
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+    if let Some(io) = io {
+        if io.raw_os_error() == Some(28) || io.kind() == std::io::ErrorKind::StorageFull {
+            return "Auf dem Server ist kein Speicherplatz mehr frei. Bitte sag dem Administrator Bescheid.".into();
+        }
+        if io.kind() == std::io::ErrorKind::NotFound {
+            return "Die gespeicherte Datei fehlt. Lade das Dokument bitte noch einmal hoch.".into();
+        }
+        if io.kind() == std::io::ErrorKind::PermissionDenied {
+            return "NexoraVault darf die Datei auf dem Server nicht lesen oder schreiben. Bitte sag dem Administrator Bescheid.".into();
+        }
+    }
+    let text = format!("{e:#}").to_lowercase();
+    if text.contains("entschlüssel") || text.contains("datei zu kurz") || text.contains("nicht verschlüsselt") {
+        return "Die gespeicherte Datei ist beschädigt oder passt nicht zum Schlüssel. Lade das Dokument bitte noch einmal hoch.".into();
+    }
+    if text.contains("database is locked") || text.contains("busy") {
+        return "Der Server war gerade sehr beschäftigt. Versuche es über „Erneut verarbeiten“ noch einmal.".into();
+    }
+    "Das Dokument konnte nicht verarbeitet werden. Versuche es über „Erneut verarbeiten“ noch einmal – klappt es wieder nicht, sag dem Administrator Bescheid.".into()
 }

@@ -172,7 +172,7 @@ impl FromRequestParts<AppState> for AdminUser {
 pub async fn csrf_guard(req: Request, next: Next) -> Response {
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if mutating && req.uri().path().starts_with("/api/") && req.headers().get("x-nv-request").is_none() {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "CSRF-Header fehlt"}))).into_response();
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Bitte lade die Seite neu und versuche es noch einmal."}))).into_response();
     }
     next.run(req).await
 }

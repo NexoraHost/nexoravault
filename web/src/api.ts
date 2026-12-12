@@ -8,6 +8,40 @@ export class ApiError extends Error {
   }
 }
 
+/** Verständlicher Text, wenn der Server keinen eigenen Fehlertext mitschickt */
+export function statusText(status: number): string {
+  if (status === 0) return 'Keine Verbindung zum Server. Prüfe deine Internetverbindung und versuche es noch einmal.'
+  if (status === 401) return 'Du bist nicht mehr angemeldet. Bitte melde dich neu an.'
+  if (status === 403) return 'Dafür fehlen dir die Rechte.'
+  if (status === 404) return 'Das gibt es nicht mehr – vielleicht wurde es gelöscht. Lade die Seite neu.'
+  if (status === 413) return 'Das ist zu groß für den Server.'
+  if (status === 429) return 'Zu viele Versuche. Warte kurz und versuche es dann noch einmal.'
+  if (status === 400 || status === 422) return 'Die Eingabe wurde nicht angenommen. Lade die Seite neu und versuche es noch einmal.'
+  if (status === 502 || status === 503 || status === 504) return 'Der Server ist gerade nicht erreichbar – vielleicht startet er neu. Versuche es gleich noch einmal.'
+  if (status >= 500) return 'Auf dem Server ist etwas schiefgelaufen. Versuche es noch einmal – wenn es wieder passiert, sag dem Administrator Bescheid.'
+  return 'Etwas ist schiefgelaufen. Bitte versuche es noch einmal.'
+}
+
+/** Fehlertext aus der Antwort – nur wenn es wirklich unser JSON ist, sonst Klartext nach Status */
+function errorOf(status: number, text: string): string {
+  try {
+    const d = JSON.parse(text)
+    if (d && typeof d.error === 'string' && d.error) return d.error
+  } catch {
+    /* HTML-Fehlerseite eines Proxys o. ä. */
+  }
+  return statusText(status)
+}
+
+async function send(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init)
+  } catch {
+    // „Failed to fetch“ / „NetworkError …“ / „Load failed“
+    throw new ApiError(0, statusText(0))
+  }
+}
+
 let onUnauthorized: () => void = () => {}
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
@@ -21,12 +55,15 @@ export async function api<T = unknown>(path: string, opts: { method?: string; bo
     headers['Content-Type'] = 'application/json'
     body = JSON.stringify(opts.body)
   }
-  const res = await fetch('/api' + path, { method: opts.method ?? (body ? 'POST' : 'GET'), headers, body, credentials: 'same-origin' })
+  const res = await send('/api' + path, { method: opts.method ?? (body ? 'POST' : 'GET'), headers, body, credentials: 'same-origin' })
   if (res.status === 401 && !path.startsWith('/auth/') && path !== '/me') onUnauthorized()
-  const text = await res.text()
-  const data = text ? JSON.parse(text) : null
-  if (!res.ok) throw new ApiError(res.status, data?.error ?? `Fehler ${res.status}`)
-  return data as T
+  const text = await res.text().catch(() => '')
+  if (!res.ok) throw new ApiError(res.status, errorOf(res.status, text))
+  try {
+    return (text ? JSON.parse(text) : null) as T
+  } catch {
+    throw new ApiError(res.status, statusText(502))
+  }
 }
 
 /** Upload mit Fortschritt (fetch kann das nicht). */
@@ -47,9 +84,9 @@ export function upload(spaceId: string, files: File[], onProgress?: (pct: number
         /* leer */
       }
       if (xhr.status >= 200 && xhr.status < 300) resolve(data as never)
-      else reject(new ApiError(xhr.status, data?.error ?? (xhr.status === 413 ? 'Datei zu groß' : `Fehler ${xhr.status}`)))
+      else reject(new ApiError(xhr.status, data?.error ?? (xhr.status === 413 ? 'Die Datei ist zu groß für den Server.' : statusText(xhr.status))))
     }
-    xhr.onerror = () => reject(new ApiError(0, 'Verbindung unterbrochen'))
+    xhr.onerror = () => reject(new ApiError(0, 'Das Hochladen wurde unterbrochen. Prüfe deine Verbindung und versuche es noch einmal.'))
     xhr.send(form)
   })
 }
@@ -165,7 +202,7 @@ export interface DocDetail {
   /** Automatisch erkannte Angaben (null = nichts erkannt oder abgeschaltet) */
   extracted: Extracted | null
   /** Fast gleiches, älteres Dokument (derselbe Brief zweimal gescannt?) */
-  similar: { id: string; title: string; doc_date: string | null } | null
+  similar: { id: string; title: string; doc_date: string | null; percent: number } | null
   /** Pfad im Ablage-Ordner (wenn eingeschaltet) */
   mirror_path: string | null
   /** Kam per Post (gescannt): muss das Original aufbewahrt werden? keep = Grund, null = Papier kann weg */
@@ -403,11 +440,8 @@ export function loadFeatures(force = false): Promise<FeatureInfo> {
 
 /** Datei per POST holen und herunterladen (z. B. Kündigungsschreiben als PDF) */
 export async function downloadPost(path: string, body: unknown, fallbackName: string) {
-  const res = await fetch('/api' + path, { method: 'POST', headers: { 'X-NV-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new ApiError(res.status, data?.error ?? `Fehler ${res.status}`)
-  }
+  const res = await send('/api' + path, { method: 'POST', headers: { 'X-NV-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' })
+  if (!res.ok) throw new ApiError(res.status, errorOf(res.status, await res.text().catch(() => '')))
   const blob = await res.blob()
   const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? fallbackName
   const url = URL.createObjectURL(blob)

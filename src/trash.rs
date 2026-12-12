@@ -45,6 +45,58 @@ pub async fn move_in(tx: &mut sqlx::SqliteConnection, id: &str, user: &str) -> A
     Ok(gone)
 }
 
+/// Wort für Wort dasselbe wie ein vorhandenes Dokument (z. B. dasselbe Blatt zweimal gescannt)?
+/// Dann das neuere selbst in den Papierkorb legen – mit Begründung, 30 Tage wiederherstellbar.
+/// Ist der Text nur ähnlich, bleibt es beim Hinweis am Dokument.
+pub async fn trash_duplicate(state: &AppState, newer: &str, older: &str, locked: bool) -> anyhow::Result<bool> {
+    let row: Option<(String, String, Option<String>, String)> =
+        sqlx::query_as("SELECT space_id, content, created_by, title FROM documents WHERE id = ?").bind(newer).fetch_optional(&state.db).await?;
+    let Some((space, content, created_by, title)) = row else { return Ok(false) };
+    let other: Option<(String, String, String)> = sqlx::query_as("SELECT space_id, content, title FROM documents WHERE id = ?").bind(older).fetch_optional(&state.db).await?;
+    let Some((other_space, other_content, other_title)) = other else { return Ok(false) };
+    if space == "trash" || space != other_space || !crate::smart::same_text(&content, &other_content) {
+        return Ok(false);
+    }
+    let dismissed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(format!("similar:{newer}")).fetch_one(&state.db).await?;
+    if dismissed {
+        return Ok(false);
+    }
+    let gone = {
+        let _write = if locked { None } else { Some(state.write_lock.lock().await) };
+        let mut tx = state.db.begin().await?;
+        let gone = move_in(&mut tx, newer, created_by.as_deref().unwrap_or("")).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        sqlx::query("UPDATE documents SET trashed_reason = ? WHERE id = ?").bind(format!("Doppelt – derselbe Inhalt wie „{other_title}“")).bind(newer).execute(&mut *tx).await?;
+        tx.commit().await?;
+        gone
+    };
+    remove_files(state, &gone).await;
+    crate::audit::log(&state.db, None, Some(&space), "document.duplicate", newer, &title).await;
+    crate::mirror::touch(state);
+    tracing::info!("Dokument {newer} („{title}“) ist Wort für Wort gleich wie {older} – in den Papierkorb gelegt");
+    Ok(true)
+}
+
+/// Einmal beim Start: schon markierte Duplikate mit Wort für Wort gleichem Inhalt aussortieren
+/// (aus Versionen, die nur einen Hinweis gezeigt haben).
+pub async fn sweep_duplicates(state: AppState) {
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let pairs: Vec<(String, String)> = sqlx::query_as("SELECT id, similar_to FROM documents WHERE similar_to IS NOT NULL AND space_id <> 'trash' AND status = 'done'")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    let mut n = 0;
+    for (newer, older) in pairs {
+        match trash_duplicate(&state, &newer, &older, false).await {
+            Ok(true) => n += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!("Duplikat {newer}: {e:#}"),
+        }
+    }
+    if n > 0 {
+        tracing::info!("{n} doppelte Dokumente in den Papierkorb gelegt");
+    }
+}
+
 /// Zeile samt Suchindex entfernen (Dateien löscht der Aufrufer nach dem Commit).
 async fn purge_row(tx: &mut sqlx::SqliteConnection, id: &str) -> ApiResult<()> {
     for table in ["documents_fts", "documents_tri"] {
@@ -110,6 +162,8 @@ pub struct TrashRow {
     trashed_at: String,
     trashed_by: Option<String>,
     expires_at: String,
+    /// z. B. „Doppelt – gleicher Inhalt wie …“, wenn NexoraVault selbst aussortiert hat
+    trashed_reason: String,
 }
 
 /// Bereiche, in denen der Nutzer den Papierkorb sieht (Bearbeitungsrechte).
@@ -119,7 +173,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> ApiResult
     let rows = sqlx::query_as(&format!(
         "SELECT d.id, d.title, d.original_name, d.mime, d.size, d.doc_date, d.trashed_from, s.name AS space_name, d.trashed_at,
                 (SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u WHERE u.id = d.trashed_by) AS trashed_by,
-                strftime('%Y-%m-%dT%H:%M:%SZ', d.trashed_at, '+{KEEP_DAYS} days') AS expires_at
+                strftime('%Y-%m-%dT%H:%M:%SZ', d.trashed_at, '+{KEEP_DAYS} days') AS expires_at, d.trashed_reason
          FROM documents d JOIN spaces s ON s.id = d.trashed_from
          WHERE d.space_id = 'trash' AND d.trashed_from IN ({MY_SPACES})
          ORDER BY d.trashed_at DESC LIMIT 2000"
@@ -143,7 +197,14 @@ pub async fn restore(State(state): State<AppState>, user: CurrentUser, Path(id):
     let space = origin(&state, &user, &id).await?;
     let res = {
         let _write = state.write_lock.lock().await;
-        sqlx::query("UPDATE documents SET space_id = trashed_from, trashed_from = NULL, trashed_at = NULL, trashed_by = NULL, updated_at = ? WHERE id = ? AND space_id = 'trash'")
+        // Als Duplikat aussortiert und zurückgeholt? Dann gilt es als „kein Duplikat“ und wird
+        // nicht wieder aussortiert.
+        let _ = sqlx::query("INSERT OR IGNORE INTO notices_dismissed (key, space_id, at) SELECT 'similar:' || id, trashed_from, ? FROM documents WHERE id = ? AND trashed_reason <> ''")
+            .bind(now())
+            .bind(&id)
+            .execute(&state.db)
+            .await;
+        sqlx::query("UPDATE documents SET space_id = trashed_from, trashed_from = NULL, trashed_at = NULL, trashed_by = NULL, trashed_reason = '', updated_at = ? WHERE id = ? AND space_id = 'trash'")
             .bind(now())
             .bind(&id)
             .execute(&state.db)

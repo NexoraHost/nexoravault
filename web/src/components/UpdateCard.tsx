@@ -233,7 +233,12 @@ export default function UpdateCard() {
         {info.job?.status === 'failed' && !running && (
           <div className="rounded-lg border border-bad/30 bg-bad/10 px-3.5 py-3 text-xs">
             <div className="font-medium text-bad">{info.job.detail || 'Update fehlgeschlagen'}</div>
-            {info.job.log && <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap text-muted">{info.job.log}</pre>}
+            {info.job.log && (
+              <details className="mt-2">
+                <summary className="cursor-pointer text-xs text-muted">Technische Details (für den Administrator)</summary>
+                <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-muted">{info.job.log}</pre>
+              </details>
+            )}
           </div>
         )}
         {info.job?.status === 'done' && !running && !info.available && <Badge tone="ok">Update auf {info.job.detail} installiert</Badge>}

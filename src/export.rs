@@ -549,7 +549,7 @@ pub async fn export(State(state): State<AppState>, user: CurrentUser, Query(q): 
                     Ok(data) => zip.add(&format!("{root_c}/{main}"), &data, &date)?,
                     Err(e) => {
                         tracing::warn!("Export: {main} nicht lesbar: {e:#}");
-                        failed.push(format!("{main} (Dokument {id}): {e:#}"));
+                        failed.push(format!("{main}: Datei fehlt oder ist beschädigt."));
                     }
                 }
                 if let Some(orig) = orig {
@@ -557,7 +557,7 @@ pub async fn export(State(state): State<AppState>, user: CurrentUser, Query(q): 
                         Ok(data) => zip.add(&format!("{root_c}/{orig}"), &data, &date)?,
                         Err(e) => {
                             tracing::warn!("Export: {orig} nicht lesbar: {e:#}");
-                            failed.push(format!("{orig} (Dokument {id}): {e:#}"));
+                            failed.push(format!("{orig}: Datei fehlt oder ist beschädigt."));
                         }
                     }
                 }

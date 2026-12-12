@@ -145,7 +145,11 @@ pub async fn start(State(state): State<AppState>, user: CurrentUser, Json(b): Js
         let result = run(&st, &job, &space, &uid, client).await;
         let (status, msg) = match result {
             Ok(()) => ("done", String::new()),
-            Err(e) => ("failed", format!("{e:#}")),
+            Err(e) => {
+                tracing::warn!("Paperless-Import: {e:#}");
+                let ours = e.chain().count() == 1 && e.to_string().starts_with("Paperless");
+                ("failed", if ours { e.to_string() } else { format!("Der Import wurde abgebrochen – Verbindung zu Paperless: {} Starte den Import einfach noch einmal – schon übernommene Dokumente werden übersprungen.", crate::net::explain(&e)) })
+            }
         };
         let _ = sqlx::query("UPDATE import_jobs SET status = ?, message = ?, finished_at = ? WHERE id = ?").bind(status).bind(msg).bind(now()).bind(&job).execute(&st.db).await;
     });
@@ -254,7 +258,8 @@ async fn run(state: &AppState, job: &str, space: &str, user: &str, client: Clien
                 Err(e) => {
                     tracing::warn!("Paperless-Dokument {pid}: {e:#}");
                     if errors.len() < 20 {
-                        errors.push(format!("#{pid}: {e}"));
+                        tracing::warn!("Paperless-Dokument {pid}: {e:#}");
+                        errors.push(format!("Paperless-Dokument Nr. {pid} konnte nicht übernommen werden."));
                     }
                     bump(state, job, "failed").await;
                 }

@@ -557,18 +557,18 @@ static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 pub async fn upload(State(state): State<AppState>, user: CurrentUser, mut mp: Multipart) -> ApiResult<Json<Value>> {
     let mut space: Option<String> = None;
     let mut results = Vec::new();
-    while let Some(field) = mp.next_field().await.map_err(|e| bad(format!("Upload fehlgeschlagen: {e}")))? {
+    while let Some(field) = mp.next_field().await.map_err(|_| bad("Das Hochladen wurde unterbrochen. Bitte versuche es noch einmal."))? {
         match field.name() {
             Some("space_id") => {
-                let s = field.text().await.map_err(|e| bad(e.to_string()))?;
+                let s = field.text().await.map_err(|_| bad("Das Hochladen wurde unterbrochen. Bitte versuche es noch einmal."))?;
                 require_space(&state, &user, &s, Role::Editor).await?;
                 space = Some(s);
             }
             Some("file") => {
-                let space = space.clone().ok_or_else(|| bad("space_id muss vor den Dateien kommen"))?;
+                let space = space.clone().ok_or_else(|| bad("Bitte wähle zuerst einen Bereich aus."))?;
                 let name = field.file_name().unwrap_or("dokument").to_string();
                 let _slot = UPLOAD_SLOTS.acquire().await.map_err(anyhow::Error::from)?;
-                let data = field.bytes().await.map_err(|e| bad(format!("{name}: {e}")))?;
+                let data = field.bytes().await.map_err(|_| bad(format!("{name}: Die Datei kam nicht vollständig an. Bitte noch einmal hochladen.")))?;
                 let source = if name.starts_with("scan-") { "mobile" } else { "upload" };
                 match ingest(&state, &space, Some(&user.id), &name, Vec::from(data), NewDoc { source, ..Default::default() }).await? {
                     Ingested::Created(id) => {
@@ -629,8 +629,8 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
     // Erkannte Angaben als Objekt; Duplikat-Hinweis mit Titel (nur wenn abgeschaltet nicht)
     let f = crate::features::load(&state).await;
     let extracted: Value = if f.extract { serde_json::from_str(&doc.extracted).unwrap_or(Value::Null) } else { Value::Null };
-    let similar: Option<(String, String, Option<String>)> = match (&doc.similar_to, f.similar) {
-        (Some(other), true) => sqlx::query_as("SELECT id, title, doc_date FROM documents WHERE id = ? AND space_id = ?").bind(other).bind(&doc.space_id).fetch_optional(&state.db).await?,
+    let similar: Option<(String, String, Option<String>, String)> = match (&doc.similar_to, f.similar) {
+        (Some(other), true) => sqlx::query_as("SELECT id, title, doc_date, content FROM documents WHERE id = ? AND space_id = ?").bind(other).bind(&doc.space_id).fetch_optional(&state.db).await?,
         _ => None,
     };
     let dismissed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notices_dismissed WHERE key = ?)").bind(format!("similar:{id}")).fetch_one(&state.db).await?;
@@ -647,7 +647,7 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
         "sha256": sha256,
         "mirror_path": mirror_path,
         "extracted": extracted,
-        "similar": similar.filter(|_| !dismissed).map(|(id, title, date)| json!({"id": id, "title": title, "doc_date": date})),
+        "similar": similar.filter(|_| !dismissed).map(|(id, title, date, content)| json!({"id": id, "title": title, "doc_date": date, "percent": crate::smart::similarity_pct(&doc.content, &content)})),
         "document": doc,
         "tag_ids": tag_ids,
         "role": role,

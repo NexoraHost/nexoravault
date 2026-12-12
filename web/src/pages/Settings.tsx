@@ -48,6 +48,7 @@ import {
 import { NewFieldModal, useFields } from "../components/DocTools";
 import MailImportTab from "./MailImport";
 import UpdateCard from "../components/UpdateCard";
+import CalendarSyncCard, { CalendarAppsTab } from "../components/CalendarSync";
 import { useDocTypes, useFeatures } from "../features";
 import { invalidateMeta, useApp, useMeta } from "../app";
 import { currentTimeZone, fmtAgo, fmtDate, fmtDateTime } from "../format";
@@ -70,6 +71,7 @@ import {
 
 type TabId =
   | "account"
+  | "calendarapps"
   | "mailimport"
   | "spaces"
   | "assign"
@@ -112,6 +114,7 @@ const GROUPS: { title: string; admin?: boolean; tabs: { id: TabId; label: string
       { id: "users", label: "Nutzer", icon: <Users className="size-4" /> },
       { id: "security", label: "Sicherheit", icon: <ShieldCheck className="size-4" /> },
       { id: "mail", label: "E-Mail-Versand", icon: <Mail className="size-4" /> },
+      { id: "calendarapps", label: "Kalender-Anbieter", icon: <CalendarPlus className="size-4" /> },
     ],
   },
   {
@@ -188,6 +191,7 @@ export default function Settings() {
           {tab === "security" && me.is_admin && <Security />}
           {tab === "users" && me.is_admin && <UsersTab />}
           {tab === "mail" && me.is_admin && <MailTab />}
+          {tab === "calendarapps" && me.is_admin && <CalendarAppsTab />}
           {tab === "about" && <About />}
         </div>
       </div>
@@ -427,10 +431,11 @@ function Account() {
         </div>
       </Card>
       <div className="space-y-6">
+        <CalendarSyncCard isAdmin={me.is_admin} />
         <Card>
           <CardHeader
-            title="Kalender verbinden"
-            subtitle="Alle Fristen und Kündigungstermine automatisch im Google-, Apple-, Outlook- oder Handy-Kalender."
+            title="Kalender-Abo (Link)"
+            subtitle="Für Kalender-Apps im selben Netz oder wenn NexoraVault eine öffentliche https-Adresse hat – Google holt den Link aus dem Internet ab."
           />
           <div className="space-y-3 px-5 py-4 text-sm">
             {calUrl ? (
@@ -2076,7 +2081,7 @@ function Security() {
   };
   const print = (i: KeyInfo) => {
     const w = window.open("", "_blank", "noopener=no,width=700,height=800");
-    if (!w) return toast.error("Pop-up wurde blockiert");
+    if (!w) return toast.error("Dein Browser hat das neue Fenster blockiert. Erlaube Pop-ups für diese Seite und versuche es noch einmal.");
     const doc = w.document;
     doc.title = "NexoraVault – Notfall-Schlüssel";
     const body = doc.body;

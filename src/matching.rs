@@ -143,7 +143,7 @@ pub fn validate(algo: &str, text: &str) -> Result<(), String> {
         return Err(format!("Für „ungefähr“ höchstens {FUZZY_MAX_PATTERN} Zeichen"));
     }
     if algo == "regex" {
-        RegexBuilder::new(text).size_limit(1 << 20).build().map_err(|e| format!("Ungültiger regulärer Ausdruck: {e}"))?;
+        RegexBuilder::new(text).size_limit(1 << 20).build().map_err(|_| "Der Suchausdruck ist fehlerhaft (z. B. fehlt eine Klammer). Prüfe ihn oder wähle eine andere Suchart.".to_string())?;
     }
     Ok(())
 }

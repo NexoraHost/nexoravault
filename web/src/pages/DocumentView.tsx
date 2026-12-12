@@ -211,8 +211,8 @@ export default function DocumentView() {
     }
   };
 
-  const remove = async () => {
-    if (!confirmAction(`„${doc.title}“ in den Papierkorb legen? Dort bleibt es 30 Tage.`)) return;
+  const remove = async (ask = true) => {
+    if (ask && !confirmAction(`„${doc.title}“ in den Papierkorb legen? Dort bleibt es 30 Tage.`)) return;
     try {
       await api(`/documents/${doc.id}`, { method: "DELETE" });
       toast.ok("In den Papierkorb gelegt – dort 30 Tage wiederherstellbar");
@@ -320,7 +320,7 @@ export default function DocumentView() {
             <Button
               variant="danger"
               icon={<Trash2 className="size-4" />}
-              onClick={remove}
+              onClick={() => remove()}
             >
               <span className="hidden sm:inline">Löschen</span>
             </Button>
@@ -529,9 +529,14 @@ export default function DocumentView() {
             <div className="flex items-start gap-3 rounded-xl border border-accent/30 bg-accent/5 px-4 py-3 text-sm">
               <CopyIcon className="mt-0.5 size-4 shrink-0 text-accent" />
               <div className="min-w-0 flex-1">
-                <p className="font-medium">Doppelt eingescannt?</p>
+                <p className="font-medium">
+                  {data.similar.percent >= 90 ? "Doppelt eingescannt" : "Doppelt eingescannt?"}
+                  {data.similar.percent > 0 && (
+                    <span className="ml-1.5 font-normal text-muted">· {data.similar.percent} % gleicher Text</span>
+                  )}
+                </p>
                 <p className="text-muted">
-                  Sieht fast genauso aus wie{" "}
+                  {data.similar.percent >= 90 ? "Fast Wort für Wort dasselbe wie" : "Sieht fast genauso aus wie"}{" "}
                   <Link
                     to={`/documents/${data.similar.id}`}
                     className="text-accent underline"
@@ -542,12 +547,17 @@ export default function DocumentView() {
                     ` vom ${fmtDate(data.similar.doc_date)}`}
                   .
                 </p>
+                {canEdit && (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <Button variant="secondary" onClick={() => remove(false)}>
+                      Dieses Duplikat löschen
+                    </Button>
+                    <Button variant="ghost" onClick={notSimilar}>
+                      Beide behalten
+                    </Button>
+                  </div>
+                )}
               </div>
-              {canEdit && (
-                <Button variant="ghost" onClick={notSimilar}>
-                  Kein Duplikat
-                </Button>
-              )}
             </div>
           )}
           <Card className="overflow-hidden">

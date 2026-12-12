@@ -18,6 +18,7 @@ type TrashItem = {
   trashed_at: string
   trashed_by: string | null
   expires_at: string
+  trashed_reason: string
 }
 
 export default function Trash() {
@@ -107,8 +108,11 @@ export default function Trash() {
                     {spaces.length > 1 && <>{d.space_name} · </>}
                     {d.doc_date && <>{fmtDate(d.doc_date)} · </>}
                     {fmtSize(d.size)} · gelöscht {fmtDateTime(d.trashed_at)}
-                    {d.trashed_by && <> von {d.trashed_by}</>} · weg ab {fmtDate(d.expires_at)}
+                    {!d.trashed_reason && d.trashed_by && <> von {d.trashed_by}</>} · weg ab {fmtDate(d.expires_at)}
                   </div>
+                  {d.trashed_reason && (
+                    <div className="mt-0.5 text-xs text-accent">Automatisch aussortiert: {d.trashed_reason}</div>
+                  )}
                 </div>
                 <div className="flex gap-2">
                   <Button variant="secondary" icon={<RotateCcw className="size-4" />} loading={busy === d.id} disabled={!!busy} onClick={() => restore(d)}>

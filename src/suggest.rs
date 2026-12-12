@@ -681,7 +681,7 @@ pub async fn accept(State(state): State<AppState>, user: CurrentUser, Json(b): J
             let mut draft = s.draft.clone();
             let text: String = sqlx::query_scalar("SELECT content FROM documents WHERE id = ?").bind(&s.document_id).fetch_optional(&state.db).await?.unwrap_or_default();
             add_address(&mut draft, &text);
-            let body = serde_json::from_value(draft).map_err(|e| bad(format!("Entwurf: {e}")))?;
+            let body = serde_json::from_value(draft).map_err(|_| bad("Der Vorschlag ist unvollständig – bitte lade die Seite neu oder lege den Eintrag selbst an."))?;
             let Json(r) = contracts::create(State(state.clone()), user, Json(body)).await?;
             Ok(Json(json!({"contract_id": r["id"]})))
         }
@@ -711,7 +711,7 @@ pub async fn accept(State(state): State<AppState>, user: CurrentUser, Json(b): J
             Ok(Json(json!({"contract_id": cid})))
         }
         _ => {
-            let body = serde_json::from_value(s.draft.clone()).map_err(|e| bad(format!("Entwurf: {e}")))?;
+            let body = serde_json::from_value(s.draft.clone()).map_err(|_| bad("Der Vorschlag ist unvollständig – bitte lade die Seite neu oder lege den Eintrag selbst an."))?;
             let Json(r) = crate::deadlines::create(State(state.clone()), user, Json(body)).await?;
             Ok(Json(json!({"deadline_id": r["id"]})))
         }

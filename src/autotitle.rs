@@ -219,7 +219,7 @@ pub async fn restore(State(state): State<AppState>, user: CurrentUser, Path(id):
     let (space, _) = crate::documents::access(&state, &user, &id, Role::Editor).await?;
     let before: Option<String> = sqlx::query_scalar("SELECT title_before FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
     let Some(before) = before else {
-        return Err(bad("Der Titel wurde nicht automatisch vergeben"));
+        return Err(bad("Hier gibt es nichts zurückzunehmen – den Titel hat NexoraVault nicht automatisch geändert."));
     };
     {
         let _write = state.write_lock.lock().await;

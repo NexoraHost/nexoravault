@@ -3,7 +3,7 @@ import { Link } from 'react-router'
 import { ChevronDown, Crown, Eye, Loader2, Pencil, RotateCcw, RotateCw, Trash2, Undo2, Users, X } from 'lucide-react'
 import { api, FIELD_TYPES, type CustomField, type FieldType, type FieldValue } from '../api'
 import { fmtDateTime } from '../format'
-import { Badge, Button, cx, Field, Input, Modal, Select, Textarea, useToast } from '../ui'
+import { Badge, Button, cx, Field, Input, Modal, Select, Textarea, useToast, friendlyError } from '../ui'
 import { openPdf } from './PdfView'
 
 // ---------------------------------------------------------------- Menü (Dropdown)
@@ -499,7 +499,7 @@ export function HistoryTab({ docId }: { docId: string }) {
   useEffect(() => {
     api<typeof rows>(`/documents/${docId}/history`)
       .then(setRows)
-      .catch((e) => setErr(e.status === 403 ? 'Den Verlauf sehen nur Personen, die das Dokument bearbeiten dürfen.' : String(e.message ?? e)))
+      .catch((e) => setErr(e.status === 403 ? 'Den Verlauf sehen nur Personen, die das Dokument bearbeiten dürfen.' : friendlyError(e)))
   }, [docId])
   if (err) return <p className="px-5 py-4 text-sm text-muted">{err}</p>
   if (!rows) return <p className="px-5 py-4 text-sm text-muted">Lädt …</p>

@@ -285,7 +285,7 @@ pub async fn overview(State(state): State<AppState>, user: CurrentUser, Query(q)
 }
 
 /// Zeilen nach RFC 5545 auf 75 Bytes falten (Fortsetzung mit Leerzeichen).
-fn ics_fold(text: &str) -> String {
+pub(crate) fn ics_fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 70);
     for line in text.split("\r\n").filter(|l| !l.is_empty()) {
         let mut len = 0;
@@ -303,7 +303,7 @@ fn ics_fold(text: &str) -> String {
     out
 }
 
-fn ics_escape(s: &str) -> String {
+pub(crate) fn ics_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n").replace('\r', "")
 }
 

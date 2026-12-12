@@ -257,13 +257,13 @@ pub async fn test_account(State(state): State<AppState>, user: CurrentUser, Path
         anyhow::Ok(folders)
     })
     .await
-    .unwrap_or_else(|_| Err(anyhow!("Zeitüberschreitung – Server oder Port falsch?")));
+    .unwrap_or_else(|_| Err(anyhow!("Der Mailserver antwortet nicht. Prüfe Server und Port (meist 993).")));
     match result {
         Ok(folders) => {
             sqlx::query("UPDATE mail_accounts SET last_error = '' WHERE id = ?").bind(&id).execute(&state.db).await?;
             Ok(Json(json!({"ok": true, "folders": folders})))
         }
-        Err(e) => Err(bad(format!("Verbindung fehlgeschlagen: {e:#}"))),
+        Err(e) => Err(bad(imap_plain(&e))),
     }
 }
 
@@ -281,17 +281,17 @@ pub async fn preview_rule(State(state): State<AppState>, user: CurrentUser, Json
         out
     })
     .await
-    .unwrap_or_else(|_| Err(anyhow!("Zeitüberschreitung")));
+    .unwrap_or_else(|_| Err(anyhow!("Die Vorschau hat zu lange gedauert. Versuche es noch einmal.")));
     match result {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Err(bad(format!("Vorschau fehlgeschlagen: {e:#}"))),
+        Err(e) => Err(bad(imap_plain(&e))),
     }
 }
 
 const PREVIEW_MAILS: usize = 25;
 
 async fn preview_in(s: &mut Imap, rule: &Rule) -> anyhow::Result<Value> {
-    s.select(&rule.folder).await.with_context(|| format!("Ordner „{}“ nicht gefunden", rule.folder))?;
+    s.select(&rule.folder).await.map_err(|_| anyhow!("Den Ordner „{}“ gibt es im Postfach nicht. Wähle den Ordner in der Regel neu aus.", rule.folder))?;
     let mut query = Vec::new();
     if rule.only_unseen {
         query.push("UNSEEN".to_string());
@@ -361,7 +361,7 @@ async fn preview_in(s: &mut Imap, rule: &Rule) -> anyhow::Result<Value> {
                     docs += items.len();
                     entry["files"] = json!(items.iter().map(|i| json!({"name": i.name, "title": i.title, "size": i.data.len()})).collect::<Vec<_>>());
                 }
-                Err(e) => entry["reason"] = json!(format!("{e:#}")),
+                Err(e) => entry["reason"] = json!(item_plain(&e)),
             }
         }
         mails.push(entry);
@@ -638,12 +638,12 @@ async fn tick(state: &AppState, eco: bool) -> anyhow::Result<()> {
         if !due {
             continue;
         }
-        let result = tokio::time::timeout(Duration::from_secs(600), fetch_account(state, &acc)).await.unwrap_or_else(|_| Err(anyhow!("Zeitüberschreitung beim Abruf")));
+        let result = tokio::time::timeout(Duration::from_secs(600), fetch_account(state, &acc)).await.unwrap_or_else(|_| Err(anyhow!("Der Abruf hat zu lange gedauert – NexoraVault versucht es beim nächsten Mal wieder.")));
         let error = match &result {
             Ok(()) => String::new(),
             Err(e) => {
                 tracing::warn!("E-Mail-Import „{}“: {e:#}", acc.name);
-                format!("{e:#}").chars().take(500).collect()
+                imap_plain(e)
             }
         };
         sqlx::query("UPDATE mail_accounts SET last_check = ?, last_error = ? WHERE id = ?").bind(now()).bind(error).bind(&acc.id).execute(&state.db).await?;
@@ -729,47 +729,65 @@ async fn connect(state: &AppState, acc: &Account) -> anyhow::Result<Imap> {
     let host = acc.host.trim_start_matches('[').trim_end_matches(']').to_string();
     let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(15), tokio::net::lookup_host((host.as_str(), acc.port as u16)))
         .await
-        .map_err(|_| anyhow!("Server-Name nicht auflösbar (Zeitüberschreitung)"))?
-        .with_context(|| format!("Server „{host}“ nicht gefunden"))?
+        .map_err(|_| anyhow!("Den Mailserver „{host}“ gibt es nicht. Prüfe den Servernamen (z. B. imap.gmx.net)."))?
+        .map_err(|_| anyhow!("Den Mailserver „{host}“ gibt es nicht. Prüfe den Servernamen (z. B. imap.gmx.net)."))?
         .collect();
     if addrs.is_empty() {
-        bail!("Server „{host}“ nicht gefunden");
+        bail!("Den Mailserver „{host}“ gibt es nicht. Prüfe den Servernamen (z. B. imap.gmx.net).");
     }
     // Auch für Administratoren nie: Cloud-Metadaten, Link-Local, Multicast …
     if let Some(e) = addrs.iter().find_map(|a| crate::net::check_ip(a.ip(), true).err()) {
-        bail!("{e}");
+        tracing::warn!("Mailserver {host} gesperrt: {e}");
+        bail!("Dieser Mailserver ist aus Sicherheitsgründen nicht erlaubt.");
     }
     if !is_admin && addrs.iter().any(|a| !is_public(a.ip())) {
         bail!("Nur öffentlich erreichbare Mailserver sind erlaubt – Server im Heimnetz kann nur ein Administrator eintragen");
     }
-    let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(&addrs[..])).await.map_err(|_| anyhow!("Server antwortet nicht (Port {} richtig?)", acc.port))??;
-    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| anyhow!("Ungültiger Servername"))?;
+    let port = acc.port;
+    let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(&addrs[..]))
+        .await
+        .map_err(|_| anyhow!("Der Mailserver antwortet nicht. Prüfe Server und Port (meist 993)."))?
+        .map_err(|e| {
+            tracing::warn!("IMAP {host}:{port}: {e}");
+            anyhow!("Der Mailserver nimmt keine Verbindung an. Prüfe Server und Port (meist 993).")
+        })?;
+    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| anyhow!("Der Servername ist ungültig. Prüfe ihn (z. B. imap.gmx.net)."))?;
+    let tls_failed = |e: std::io::Error| {
+        tracing::warn!("IMAP-TLS {host}:{port}: {e}");
+        anyhow!("Keine sichere Verbindung möglich. Prüfe Port und Verschlüsselung (meist Port 993 mit „SSL/TLS“).")
+    };
     let client = if acc.security == "tls" {
-        let stream = tokio::time::timeout(Duration::from_secs(20), tls().connect(name, tcp)).await.map_err(|_| anyhow!("TLS-Zeitüberschreitung"))?.context("TLS-Verbindung fehlgeschlagen (Port 993 und „SSL/TLS“ richtig?)")?;
+        let stream = tokio::time::timeout(Duration::from_secs(20), tls().connect(name, tcp)).await.map_err(|_| anyhow!("Der Mailserver antwortet nicht. Prüfe Port und Verschlüsselung (meist Port 993 mit „SSL/TLS“)."))?.map_err(tls_failed)?;
         let mut client = Client::new(stream);
         greeting(&mut client).await?;
         client
     } else {
         let mut plain = Client::new(tcp);
         greeting(&mut plain).await?;
-        plain.run_command_and_check_ok("STARTTLS", None).await.context("Server kann kein STARTTLS")?;
+        plain.run_command_and_check_ok("STARTTLS", None).await.map_err(|_| anyhow!("Der Mailserver kann auf diesem Port nicht verschlüsseln. Nimm Port 993 mit „SSL/TLS“."))?;
         let tcp = plain.into_inner();
-        let stream = tokio::time::timeout(Duration::from_secs(20), tls().connect(name, tcp)).await.map_err(|_| anyhow!("TLS-Zeitüberschreitung"))?.context("TLS-Verbindung fehlgeschlagen")?;
+        let stream = tokio::time::timeout(Duration::from_secs(20), tls().connect(name, tcp)).await.map_err(|_| anyhow!("Der Mailserver antwortet nicht. Prüfe Port und Verschlüsselung."))?.map_err(tls_failed)?;
         Client::new(stream)
     };
-    let password = state.vault.decrypt_str(&acc.password).context("Gespeichertes Passwort nicht lesbar – bitte neu eingeben")?;
+    let password = state.vault.decrypt_str(&acc.password).map_err(|_| anyhow!("Das gespeicherte Passwort ist nicht lesbar – bitte das Passwort neu eingeben."))?;
     let session = tokio::time::timeout(Duration::from_secs(30), client.login(&acc.username, &password))
         .await
-        .map_err(|_| anyhow!("Anmeldung: Zeitüberschreitung"))?
-        .map_err(|(e, _)| anyhow!("Anmeldung fehlgeschlagen – Benutzername oder Passwort falsch? (Bei Gmail, GMX, Web.de, Outlook oft ein App-Passwort nötig) [{e}]"))?;
+        .map_err(|_| anyhow!("Der Mailserver antwortet bei der Anmeldung nicht. Versuche es später noch einmal."))?
+        .map_err(|(e, _)| {
+            tracing::warn!("IMAP-Anmeldung {host}: {e}");
+            anyhow!("Anmeldung abgelehnt: Benutzername oder Passwort stimmt nicht. Bei Gmail, GMX, Web.de und Outlook brauchst du meist ein App-Passwort.")
+        })?;
     Ok(session)
 }
 
 async fn greeting<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send>(c: &mut Client<T>) -> anyhow::Result<()> {
     match tokio::time::timeout(Duration::from_secs(20), c.read_response()).await {
         Ok(Some(Ok(_))) => Ok(()),
-        Ok(Some(Err(e))) => Err(anyhow!("Server-Begrüßung fehlerhaft: {e}")),
-        _ => Err(anyhow!("Keine Antwort vom Mailserver")),
+        Ok(Some(Err(e))) => {
+            tracing::warn!("IMAP-Begrüßung: {e}");
+            Err(anyhow!("Der Mailserver antwortet nicht richtig. Prüfe Server und Port (meist 993)."))
+        }
+        _ => Err(anyhow!("Der Mailserver antwortet nicht. Prüfe Server und Port (meist 993).")),
     }
 }
 
@@ -937,7 +955,7 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
     if !matches!(role.as_deref(), Some("owner" | "editor")) {
         bail!("keine Bearbeitungsrechte mehr im Zielbereich");
     }
-    let mailbox = s.select(&rule.folder).await.with_context(|| format!("Ordner „{}“ nicht gefunden", rule.folder))?;
+    let mailbox = s.select(&rule.folder).await.map_err(|_| anyhow!("Den Ordner „{}“ gibt es im Postfach nicht. Wähle den Ordner in der Regel neu aus.", rule.folder))?;
     let validity = mailbox.uid_validity.unwrap_or(0);
     let mut query = Vec::new();
     if rule.only_unseen {
@@ -1029,7 +1047,7 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
                 }
             }
             Err(e) => {
-                record(state, &acc.id, &rule.id, &key, &subject, &from, "failed", 0, &format!("{e:#}")).await?;
+                record(state, &acc.id, &rule.id, &key, &subject, &from, "failed", 0, &item_plain(&e)).await?;
             }
         }
     }
@@ -1279,5 +1297,30 @@ mod tests {
         assert_eq!(names("pdf,image,office"), ["r.pdf", "foto.png", "brief.doc"]);
         assert_eq!(names("pdf"), ["r.pdf"]);
         assert_eq!(names("image,office"), ["foto.png", "brief.doc"]);
+    }
+}
+
+/// Für die Anzeige: Unsere Texte aus `connect()` sind schon verständlich – rohe Fehler aus
+/// tieferen Schichten (Datenbank, IMAP-Bibliothek) werden durch einen Klartext ersetzt.
+fn imap_plain(e: &anyhow::Error) -> String {
+    let msg = e.to_string();
+    let ours = ["Mailserver", "Ordner", "Servername", "Anmeldung", "Passwort", "Vorschau", "Port", "erlaubt", "Bereich"];
+    if e.chain().count() == 1 && ours.iter().any(|w| msg.contains(w)) && !msg.contains("os error") {
+        msg
+    } else {
+        tracing::warn!("E-Mail-Import: {e:#}");
+        "Das Postfach konnte gerade nicht gelesen werden. Versuche es später noch einmal.".into()
+    }
+}
+
+/// Warum eine einzelne E-Mail nicht übernommen wurde – eigene Texte bleiben, rohe Fehler nicht.
+fn item_plain(e: &anyhow::Error) -> String {
+    let msg = e.to_string();
+    let raw = ["error", "failed", "os error", "invalid", "unexpected", "Fehler beim"].iter().any(|w| msg.to_lowercase().contains(&w.to_lowercase()));
+    if e.chain().count() == 1 && !raw && msg.chars().next().is_some_and(char::is_uppercase) && msg.len() < 200 {
+        msg
+    } else {
+        tracing::warn!("E-Mail übernehmen: {e:#}");
+        "Diese E-Mail konnte nicht übernommen werden.".into()
     }
 }

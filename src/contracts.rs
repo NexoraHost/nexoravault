@@ -465,8 +465,17 @@ fn validate(b: &mut Body) -> ApiResult<()> {
     if Unit::parse(&b.notice_unit).is_none() {
         return Err(bad("Unbekannte Einheit der Kündigungsfrist"));
     }
-    if !(0..=100_000_000).contains(&b.amount_cents) || !(0..=600).contains(&b.initial_term_months) || !(0..=600).contains(&b.renewal_months) || !(0..=1000).contains(&b.notice_value) || !(0..=365).contains(&b.remind_days) {
-        return Err(bad("Wert außerhalb des erlaubten Bereichs"));
+    if !(0..=100_000_000).contains(&b.amount_cents) {
+        return Err(bad("Der Betrag muss zwischen 0 und 1.000.000 € liegen."));
+    }
+    if !(0..=600).contains(&b.initial_term_months) || !(0..=600).contains(&b.renewal_months) {
+        return Err(bad("Laufzeit und Verlängerung dürfen höchstens 600 Monate (50 Jahre) betragen."));
+    }
+    if !(0..=1000).contains(&b.notice_value) {
+        return Err(bad("Die Kündigungsfrist darf höchstens 1000 betragen."));
+    }
+    if !(0..=365).contains(&b.remind_days) {
+        return Err(bad("Die Erinnerung geht höchstens 365 Tage vorher."));
     }
     Ok(())
 }

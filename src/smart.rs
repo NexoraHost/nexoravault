@@ -39,6 +39,35 @@ fn fnv1a_parts(parts: &[&str]) -> u64 {
 
 /// SimHash über Dreiergruppen von Wörtern: ähnliche Texte → fast gleiche 64 Bit.
 /// `None` bei zu wenig Text (dann wäre der Vergleich nicht aussagekräftig).
+/// Inhalt ohne Leerzeichen, Satzzeichen und Groß-/Kleinschreibung – zwei Dokumente mit gleichem
+/// Schlüssel haben Wort für Wort denselben Text.
+pub fn text_key(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Wort für Wort derselbe Text (und genug davon, damit leere Scans nicht als gleich gelten)
+pub fn same_text(a: &str, b: &str) -> bool {
+    let (x, y) = (text_key(a), text_key(b));
+    x.chars().count() >= 40 && x == y
+}
+
+/// Wie viel Prozent der Wörter beide Texte gemeinsam haben (für den Hinweis „98 % gleich“)
+pub fn similarity_pct(a: &str, b: &str) -> u8 {
+    let words = |t: &str| -> std::collections::HashSet<String> {
+        t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).map(str::to_lowercase).collect()
+    };
+    let (x, y) = (words(a), words(b));
+    let union = x.union(&y).count();
+    if union == 0 {
+        return 0;
+    }
+    if same_text(a, b) {
+        return 100;
+    }
+    // nie 100 %, wenn der Text nicht wirklich gleich ist
+    ((x.intersection(&y).count() * 100 / union) as u8).min(99)
+}
+
 pub fn simhash(text: &str) -> Option<i64> {
     // Die ersten ~30 000 Zeichen reichen, um zwei Scans desselben Briefs zu erkennen
     let end = text.char_indices().nth(30_000).map_or(text.len(), |(i, _)| i);
@@ -417,5 +446,22 @@ mod tests {
         assert_eq!(simhash("zu kurz"), None);
         assert_eq!(eur(123456), "1.234,56 €");
         assert_eq!(eur(5), "0,05 €");
+    }
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+
+    #[test]
+    fn same_text_ignores_spacing_and_case() {
+        let a = "Autohaus Erhardt GmbH\nRechnung Nr. 4711 vom 27.10.2026 – Inspektion 289,00 EUR";
+        let b = "AUTOHAUS ERHARDT GmbH Rechnung Nr 4711 vom 27 10 2026 Inspektion 289,00 EUR ";
+        assert!(same_text(a, b));
+        assert_eq!(similarity_pct(a, b), 100);
+        let c = "Autohaus Erhardt GmbH\nRechnung Nr. 4712 vom 27.11.2026 – Inspektion 289,00 EUR";
+        assert!(!same_text(a, c));
+        assert!(similarity_pct(a, c) < 100 && similarity_pct(a, c) > 50);
+        assert!(!same_text("kurz", "kurz"));
     }
 }

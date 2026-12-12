@@ -17,7 +17,7 @@ struct Assets;
 pub async fn static_handler(req: Request) -> Response {
     let path = req.uri().path().trim_start_matches('/');
     if path.starts_with("api/") {
-        return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": "nicht gefunden"}))).into_response();
+        return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": "Diese Funktion gibt es nicht – lade die Seite neu (vielleicht gab es gerade ein Update)."}))).into_response();
     }
     if let Some(file) = Assets::get(path).filter(|_| !path.is_empty()) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
