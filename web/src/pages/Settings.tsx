@@ -432,12 +432,17 @@ function Account() {
       </Card>
       <div className="space-y-6">
         <CalendarSyncCard isAdmin={me.is_admin} />
-        <Card>
-          <CardHeader
-            title="Kalender-Abo (Link)"
-            subtitle="Für Kalender-Apps im selben Netz oder wenn NexoraVault eine öffentliche https-Adresse hat – Google holt den Link aus dem Internet ab."
-          />
-          <div className="space-y-3 px-5 py-4 text-sm">
+        {/* Nur noch als Ausweichweg: funktioniert bloß, wenn der Kalender NexoraVault selbst erreicht */}
+        <details className="group rounded-xl border border-line bg-surface" open={!!calUrl}>
+          <summary className="cursor-pointer list-none px-5 py-3.5 text-sm">
+            <span className="font-medium">Andere Möglichkeit: Kalender-Abo per Link</span>
+            <span className="ml-1 text-muted group-open:hidden">– nur wenn NexoraVault eine öffentliche https-Adresse hat (aufklappen)</span>
+            <span className="mt-0.5 hidden text-xs text-muted group-open:block">
+              Hier holt der Kalender die Termine selbst bei NexoraVault ab. Bei NexoraVault im Heimnetz klappt das mit Google und
+              iCloud nicht – nimm dann oben den direkten Abgleich.
+            </span>
+          </summary>
+          <div className="space-y-3 border-t border-line px-5 py-4 text-sm">
             {calUrl ? (
               <>
                 <p className="text-muted">
@@ -464,7 +469,7 @@ function Account() {
                   />
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <a
+                  {!calHint && <a
                     href={`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(calUrl.replace(/^https?:/, "webcal:"))}`}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -472,7 +477,7 @@ function Account() {
                   >
                     <CalendarPlus className="size-4" /> Mit Google Kalender
                     verbinden
-                  </a>
+                  </a>}
                   <a
                     href={calUrl.replace(/^https?:/, "webcal:")}
                     className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium hover:border-muted/40"
@@ -531,8 +536,8 @@ function Account() {
               </>
             ) : (
               <p className="text-muted">
-                Erzeuge einen persönlichen Link – danach mit einem Klick zu
-                Google Kalender hinzufügen.
+                Erzeuge einen persönlichen Link und trage ihn in deiner
+                Kalender-App als „Kalender abonnieren“ ein.
               </p>
             )}
             <div className="flex flex-wrap gap-2">
@@ -557,7 +562,7 @@ function Account() {
               )}
             </div>
           </div>
-        </Card>
+        </details>
         <Card>
           <CardHeader title="Passwort & Sitzungen" />
           <form onSubmit={changePw} className="space-y-3 px-5 py-4">

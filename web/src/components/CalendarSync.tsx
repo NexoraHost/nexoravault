@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { Apple, CalendarCheck, Copy, ExternalLink, Mail, RefreshCw, Server, Unplug } from "lucide-react";
 import { api } from "../api";
 import { fmtAgo } from "../format";
@@ -94,15 +94,17 @@ export default function CalendarSyncCard({ isAdmin }: { isAdmin: boolean }) {
 }
 
 function Choose({ s, isAdmin, onChoose }: { s: SyncStatus; isAdmin: boolean; onChoose: (c: Choice) => void }) {
+  const nav = useNavigate();
+  // Noch nicht eingerichtet: Admin kommt direkt zur Einrichtung, alle anderen sehen den Hinweis
   const tile = (c: Choice, icon: ReactNode, name: string, hint: string, ok = true) => (
     <button
       key={c}
       type="button"
-      disabled={!ok}
-      onClick={() => onChoose(c)}
+      disabled={!ok && !isAdmin}
+      onClick={() => (ok ? onChoose(c) : nav("/settings?tab=calendarapps"))}
       className={cx(
         "flex items-start gap-3 rounded-lg border border-line bg-surface-2 px-3.5 py-3 text-left transition-colors",
-        ok ? "hover:border-accent/60" : "cursor-not-allowed opacity-55",
+        ok || isAdmin ? "hover:border-accent/60" : "cursor-not-allowed opacity-55",
       )}
     >
       <span className="mt-0.5 grid size-5 shrink-0 place-items-center">{icon}</span>
@@ -118,8 +120,8 @@ function Choose({ s, isAdmin, onChoose }: { s: SyncStatus; isAdmin: boolean; onC
       <p className="text-muted">Wo sollen deine Fristen erscheinen?</p>
       <div className="grid gap-2 sm:grid-cols-2">
         {tile("icloud", <Apple className="size-5" />, "Apple iCloud", "iPhone, iPad, Mac")}
-        {tile("google", <GoogleIcon />, "Google Kalender", s.available.google ? "Mit Google anmelden" : "Noch nicht eingerichtet", s.available.google)}
-        {tile("microsoft", <MicrosoftIcon />, "Microsoft Outlook", s.available.microsoft ? "Outlook.com, Microsoft 365" : "Noch nicht eingerichtet", s.available.microsoft)}
+        {tile("google", <GoogleIcon />, "Google Kalender", s.available.google ? "Mit Google anmelden" : isAdmin ? "Einmal einrichten (ca. 10 Min.) →" : "Noch nicht eingerichtet", s.available.google)}
+        {tile("microsoft", <MicrosoftIcon />, "Microsoft Outlook", s.available.microsoft ? "Outlook.com, Microsoft 365" : isAdmin ? "Einmal einrichten (ca. 5 Min.) →" : "Noch nicht eingerichtet", s.available.microsoft)}
         {tile("caldav", <Server className="size-5 text-muted" />, "Anderer Kalender (CalDAV)", "Nextcloud, Synology, mailbox.org, Posteo …")}
       </div>
       {missing && (
