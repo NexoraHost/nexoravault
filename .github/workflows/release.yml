@@ -108,6 +108,9 @@ jobs:
       - name: Prüfsummen und Installer
         run: |
           cp scripts/install.sh out/
+          # Upload mit nur einem Ordner speichert ohne „out/“ – APK zurücklegen
+          [ -f nexoravault.apk ] && mv nexoravault.apk out/
+          [ -f out/nexoravault.apk ] || { echo "nexoravault.apk fehlt"; exit 1; }
           (cd out && sha256sum *.tar.gz *.apk install.sh > SHA256SUMS && cat SHA256SUMS)
           chmod +x dist/*/nexoravault
       - name: Release-Notizen aus den Commits
