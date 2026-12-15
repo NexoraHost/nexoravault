@@ -1,3 +1,4 @@
+import { nativeApp, saveInApp } from './native'
 // Schlanker API-Client. Ändernde Anfragen tragen den CSRF-Header `X-NV-Request`.
 
 export class ApiError extends Error {
@@ -444,6 +445,7 @@ export async function downloadPost(path: string, body: unknown, fallbackName: st
   if (!res.ok) throw new ApiError(res.status, errorOf(res.status, await res.text().catch(() => '')))
   const blob = await res.blob()
   const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? fallbackName
+  if (nativeApp) return saveInApp(blob, name)
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

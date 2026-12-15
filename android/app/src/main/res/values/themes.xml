@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NexoraVault" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#8b5cf6</item>
+        <item name="android:colorAccent">#8b5cf6</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <color name="bg">#0c0d10</color>
+    <color name="brand">#8b5cf6</color>
+</resources>

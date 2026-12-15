@@ -18,6 +18,7 @@ const Shares = lazy(() => import('./pages/Shares'))
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
+import { nativeApp } from './native'
 
 interface Ctx {
   me: Me
@@ -542,6 +543,8 @@ function BottomNav() {
   )
 }
 
+let sharedDone = ''
+
 /** Über „Teilen → NexoraVault“ (Android) empfangene Dateien hochladen. */
 function SharedFiles() {
   const { uploadFiles, targetSpace } = useApp()
@@ -549,16 +552,20 @@ function SharedFiles() {
   const nav = useNavigate()
   useEffect(() => {
     const n = Number(new URLSearchParams(loc.search).get('shared') || 0)
-    if (!n || !targetSpace || !('caches' in window)) return
+    if (!n || !targetSpace || (!nativeApp && !('caches' in window))) return
+    // Effekt läuft erneut, wenn sich Bereich/Upload-Funktion ändern – geteilte Dateien nur einmal hochladen.
+    if (sharedDone === loc.key) return
+    sharedDone = loc.key
     ;(async () => {
-      const cache = await caches.open('nv-share')
+      const cache = nativeApp ? null : await caches.open('nv-share')
       const files: File[] = []
       for (let i = 0; i < n; i++) {
-        const r = await cache.match(`/shared/${i}`)
+        // Android-App: liefert die geteilten Dateien selbst unter /__app_shared/<n>
+        const r = cache ? await cache.match(`/shared/${i}`) : await fetch(`/__app_shared/${i}`, { cache: 'no-store' }).then((x) => (x.ok ? x : undefined))
         if (!r) continue
         const blob = await r.blob()
         files.push(new File([blob], decodeURIComponent(r.headers.get('x-name') || `geteilt-${i}`), { type: blob.type }))
-        await cache.delete(`/shared/${i}`)
+        if (cache) await cache.delete(`/shared/${i}`)
       }
       nav('/documents', { replace: true })
       if (files.length) uploadFiles(files)

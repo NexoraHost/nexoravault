@@ -101,6 +101,12 @@ Update: per Knopfdruck in der Weboberfläche (Einstellungen → Über & Update).
 
 Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem Internet einen Reverse-Proxy mit HTTPS davorsetzen und `NV_PUBLIC_URL` setzen.
 
+## Handy-App (Android)
+
+[**nexoravault.apk herunterladen**](https://github.com/NexoraHost/nexoravault/releases/latest/download/nexoravault.apk) – die Datei auf dem Handy öffnen und installieren (Android fragt einmal, ob der Browser Apps installieren darf). Beim ersten Start die Adresse deines Servers eintragen, z. B. `https://vault.example.de` oder `192.168.1.10:8090`.
+
+Die App zeigt die gewohnte Oberfläche und ergänzt: Scannen mit der Kamera-App, „Teilen → In NexoraVault ablegen“ aus jeder App (PDFs, Fotos, Office-Dateien) und Downloads in den Ordner *Download/NexoraVault*. Läuft der Server nur im Heimnetz, klappt die Verbindung nur im selben WLAN oder über VPN. Updates: die neue `nexoravault.apk` aus dem nächsten Release installieren (oder automatisch über [Obtainium](https://github.com/ImranR98/Obtainium) mit der Adresse dieses Repositorys). Ab Android 10.
+
 ## Scanner im Netzwerk
 
 Einen Netzwerkordner für Scanner gibt es bewusst nicht (bis 0.2.5 gab es den Scanner-Ordner; er wurde aus Sicherheitsgründen entfernt). Stattdessen: im Scanner **„Scan an E-Mail“** einrichten und das Postfach unter *Einstellungen → E-Mail-Import* verbinden – oder mit dem Handy scannen.
@@ -196,6 +202,8 @@ cargo run                                        # http://127.0.0.1:8090
 cd web && pnpm dev                               # Oberfläche mit Live-Reload (Proxy auf :8090)
 cargo test
 ```
+
+Android-App (`android/`, Kotlin, ohne Abhängigkeiten außer AndroidX Core): `gradle -p android assembleDebug` mit JDK 17 und Android-SDK 35. Release-APKs signiert der Release-Workflow mit dem Schlüssel aus den Secrets `ANDROID_KEYSTORE` (PKCS#12, Base64) und `ANDROID_KEYSTORE_PASSWORD`.
 
 Aufbau: Rust (axum, SQLite mit FTS5) und React (Vite, Tailwind). Texterkennung über [OCRmyPDF](https://github.com/ocrmypdf/OCRmyPDF)/Tesseract, Vorschaubilder über Poppler, PDF-Anzeige mit pdf.js.
 

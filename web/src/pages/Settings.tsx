@@ -31,7 +31,9 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Smartphone,
 } from "lucide-react";
+import { APK_URL, nativeApp } from "../native";
 import {
   api,
   FIELD_TYPES,
@@ -1712,6 +1714,45 @@ function MailTab() {
   );
 }
 
+/** Android-App: Download (im Browser) bzw. Server wechseln (in der App). */
+function AppCard() {
+  return (
+    <Card>
+      <CardHeader title="Handy-App (Android)" />
+      <div className="space-y-3 px-5 py-4 text-sm text-muted">
+        {nativeApp ? (
+          <>
+            <p>
+              Du nutzt die App (Version {nativeApp.version()}), verbunden mit{" "}
+              <code className="break-all">{nativeApp.server()}</code>.
+            </p>
+            <Button variant="secondary" icon={<Smartphone className="size-4" />} onClick={() => nativeApp?.changeServer()}>
+              Server-Adresse ändern
+            </Button>
+          </>
+        ) : (
+          <>
+            <p>
+              Scannen mit der Kamera, „Teilen → NexoraVault“ aus anderen Apps und Downloads direkt aufs Handy. Beim ersten Start
+              trägst du die Adresse dieses Servers ein.
+            </p>
+            <a
+              href={APK_URL}
+              className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-on-accent shadow-sm hover:bg-accent-strong"
+            >
+              <Download className="size-4" /> App herunterladen (APK)
+            </a>
+            <p className="text-xs">
+              Die Datei auf dem Handy öffnen und installieren. Android fragt einmal, ob der Browser Apps installieren darf – das
+              erlauben. Updates bekommst du mit der neuen Datei aus dem nächsten Release.
+            </p>
+          </>
+        )}
+      </div>
+    </Card>
+  );
+}
+
 function About() {
   const { status, me } = useApp();
   const t = status.tools ?? {
@@ -1774,6 +1815,7 @@ function About() {
           )}
         </ul>
       </Card>
+      <AppCard />
       <Card className="md:col-span-2">
         <CardHeader title="Sicherheit" />
         <div className="flex gap-3 px-5 py-4 text-sm text-muted">

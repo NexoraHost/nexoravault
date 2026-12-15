@@ -61,8 +61,41 @@ jobs:
             out/
             dist/
 
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Android-App (signiert)
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          NV_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # Fingerabdruck des Signierzertifikats: Updates klappen nur mit genau diesem Schlüssel.
+          CERT_SHA256: b8b9b41db5b8041ef228b1589ff2d4b92e0b2465895d2247c358929b4cc53737
+        run: |
+          [ -n "$ANDROID_KEYSTORE" ] || { echo "Secret ANDROID_KEYSTORE fehlt"; exit 1; }
+          export NV_KEYSTORE="$RUNNER_TEMP/nexoravault.p12"
+          echo "$ANDROID_KEYSTORE" | base64 -d > "$NV_KEYSTORE"
+          v="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          gradle -p android --no-daemon assembleRelease -PvaultVersion="$v"
+          rm -f "$NV_KEYSTORE"
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          signer="$("$ANDROID_HOME"/build-tools/35.0.0/apksigner verify --print-certs "$apk" | grep -m1 'SHA-256 digest' | awk '{print $NF}')"
+          [ "$signer" = "$CERT_SHA256" ] || { echo "APK ist mit falschem Schlüssel signiert: $signer"; exit 1; }
+          mkdir -p out && cp "$apk" out/nexoravault.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-android
+          path: out/
+
   publish:
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -75,7 +108,7 @@ jobs:
       - name: Prüfsummen und Installer
         run: |
           cp scripts/install.sh out/
-          (cd out && sha256sum *.tar.gz install.sh > SHA256SUMS && cat SHA256SUMS)
+          (cd out && sha256sum *.tar.gz *.apk install.sh > SHA256SUMS && cat SHA256SUMS)
           chmod +x dist/*/nexoravault
       - name: Release-Notizen aus den Commits
         run: |
@@ -88,6 +121,8 @@ jobs:
               | grep -E '^(- |  )' | grep -v -i -E '^- \*\*(release|version) ' | sed -E 's/^- ([^*])/  - \1/' || true
             echo
             echo "**Installieren / Update:** \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sudo bash\`"
+            echo
+            echo "**Android-App:** \`nexoravault.apk\` herunterladen und auf dem Handy öffnen / download and open on your phone"
             echo
             echo "**Docker:** \`ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}\`"
           } > notes.md

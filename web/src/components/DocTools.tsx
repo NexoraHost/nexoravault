@@ -5,6 +5,7 @@ import { api, FIELD_TYPES, type CustomField, type FieldType, type FieldValue } f
 import { fmtDateTime } from '../format'
 import { Badge, Button, cx, Field, Input, Modal, Select, Textarea, useToast, friendlyError } from '../ui'
 import { openPdf } from './PdfView'
+import { nativeApp, saveInApp } from '../native'
 
 // ---------------------------------------------------------------- Menü (Dropdown)
 
@@ -79,6 +80,8 @@ export async function printPdf(url: string) {
     if (!r.ok) throw new Error('Datei konnte nicht geladen werden')
     return r.blob()
   })
+  // In der App gibt es keinen Druckdialog: PDF speichern und im PDF-Programm öffnen (dort drucken).
+  if (nativeApp) return saveInApp(blob, 'drucken.pdf')
   const obj = URL.createObjectURL(blob)
   const frame = document.createElement('iframe')
   frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0'
