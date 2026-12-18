@@ -1,3 +1,4 @@
+import { scheduleCalendarSync } from './native'
 import { nativeApp, saveInApp } from './native'
 // Schlanker API-Client. Ändernde Anfragen tragen den CSRF-Header `X-NV-Request`.
 
@@ -60,6 +61,8 @@ export async function api<T = unknown>(path: string, opts: { method?: string; bo
   if (res.status === 401 && !path.startsWith('/auth/') && path !== '/me') onUnauthorized()
   const text = await res.text().catch(() => '')
   if (!res.ok) throw new ApiError(res.status, errorOf(res.status, text))
+  // Fristen/Verträge geändert → Handy-Kalender nachziehen (nur in der App, nur wenn eingeschaltet)
+  if (res.ok && (opts.method ?? (body ? 'POST' : 'GET')) !== 'GET' && /^\/(deadlines|contracts|documents|spaces)/.test(path)) scheduleCalendarSync()
   try {
     return (text ? JSON.parse(text) : null) as T
   } catch {

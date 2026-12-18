@@ -57,6 +57,8 @@
 }
 
 html, body, #root { min-height: 100%; }
+/* Nie seitlich verschiebbar (Handy mit großer Systemschrift); „clip“ lässt position: sticky intakt */
+html, body { overflow-x: clip; }
 body { @apply bg-bg text-fg antialiased; font-feature-settings: "cv11"; -webkit-tap-highlight-color: transparent; }
 .tabular-nums, table { font-variant-numeric: tabular-nums; }
 h1, h2, h3 { letter-spacing: -0.015em; }

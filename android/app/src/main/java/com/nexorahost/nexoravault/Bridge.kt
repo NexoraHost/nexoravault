@@ -22,6 +22,22 @@ class Bridge(private val app: MainActivity) {
     @JavascriptInterface
     fun changeServer() = app.resetServer()
 
+    /** Handy-Kalender: Stand als JSON ({enabled, permission, settings, last}). */
+    @JavascriptInterface
+    fun calendarStatus(): String = app.calendar.status()
+
+    /** Einschalten bzw. Filter speichern; fragt bei Bedarf nach der Kalender-Berechtigung. Antwort: Ereignis `nv-app-calendar`. */
+    @JavascriptInterface
+    fun calendarSetup(settings: String) = app.calendarSetup(settings)
+
+    /** Fristen (JSON aus /api/deadlines) in den Kalender übernehmen. Antwort: Ereignis `nv-app-calendar` mit `count`. */
+    @JavascriptInterface
+    fun calendarSync(deadlines: String) = app.calendarSync(deadlines)
+
+    /** Ausschalten: Kalender „NexoraVault“ samt Terminen vom Handy entfernen. */
+    @JavascriptInterface
+    fun calendarDisable() = app.calendarDisable()
+
     /** Im Browser erzeugte Datei (z. B. Kündigungsschreiben) speichern und öffnen. */
     @JavascriptInterface
     fun saveFile(name: String, type: String, base64: String) {

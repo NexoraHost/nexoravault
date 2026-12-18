@@ -18,7 +18,7 @@ const Shares = lazy(() => import('./pages/Shares'))
 import { loadUpdate } from './components/UpdateCard'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
-import { nativeApp } from './native'
+import { nativeApp, scheduleCalendarSync } from './native'
 
 interface Ctx {
   me: Me
@@ -259,6 +259,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
   return (
     <AppCtx.Provider value={ctx}>
       <SharedFiles />
+      <CalendarAutoSync />
       <div className="min-h-dvh md:flex">
         <Sidebar onLogout={onLogout} />
         <main className="min-w-0 flex-1 pb-24 md:pb-10">
@@ -532,11 +533,11 @@ function TopBar() {
 
 function BottomNav() {
   return (
-    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-6 border-t border-line bg-surface/95 backdrop-blur md:hidden">
+    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-[repeat(6,minmax(0,1fr))] border-t border-line bg-surface/95 backdrop-blur md:hidden">
       {NAV.map((n) => (
         <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => cx('flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium', isActive ? 'text-accent' : 'text-muted')}>
-          <n.icon className="size-5" />
-          {n.label === 'Einstellungen' ? 'Mehr' : n.label}
+          <n.icon className="size-5 shrink-0" />
+          <span className="max-w-full truncate px-0.5">{n.label === 'Einstellungen' ? 'Mehr' : n.label}</span>
         </NavLink>
       ))}
     </nav>
@@ -546,6 +547,17 @@ function BottomNav() {
 let sharedDone = ''
 
 /** Über „Teilen → NexoraVault“ (Android) empfangene Dateien hochladen. */
+/** Handy-Kalender beim Start und beim Zurückkehren in die App abgleichen. */
+function CalendarAutoSync() {
+  useEffect(() => {
+    scheduleCalendarSync(800)
+    const onVis = () => document.visibilityState === 'visible' && scheduleCalendarSync(800)
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
+  return null
+}
+
 function SharedFiles() {
   const { uploadFiles, targetSpace } = useApp()
   const loc = useLocation()

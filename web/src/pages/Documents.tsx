@@ -953,7 +953,7 @@ export default function Documents() {
               Zurücksetzen
             </Button>
           )}
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             <Select
               value={filters.sort}
               onChange={(e) => setFilters({ sort: e.target.value, dir: "" })}

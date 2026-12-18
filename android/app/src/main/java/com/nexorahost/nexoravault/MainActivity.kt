@@ -68,6 +68,50 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private val scans = mutableListOf<Pair<File, String>>()
 
     private val prefs by lazy { getSharedPreferences("nexoravault", MODE_PRIVATE) }
+    val calendar by lazy { CalendarSync(this) }
+
+    private val calendarPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted.values.all { it }) {
+            calendarEvent(JSONObjectOf("asked" to true))
+        } else {
+            calendar.enabled = false
+            calendarEvent(JSONObjectOf("denied" to true))
+        }
+    }
+
+    private fun JSONObjectOf(vararg p: Pair<String, Any>) = org.json.JSONObject().apply { p.forEach { put(it.first, it.second) } }
+
+    /** Stand an die Weboberfläche melden (Ereignis `nv-app-calendar`, detail = Status + extra). */
+    private fun calendarEvent(extra: org.json.JSONObject = org.json.JSONObject()) {
+        main.post {
+            val st = org.json.JSONObject(calendar.status())
+            extra.keys().forEach { st.put(it, extra.get(it)) }
+            web?.evaluateJavascript("window.dispatchEvent(new CustomEvent('nv-app-calendar',{detail:$st}))", null)
+        }
+    }
+
+    fun calendarSetup(settings: String) {
+        runCatching { calendar.settings = org.json.JSONObject(settings) }
+        calendar.enabled = true
+        main.post {
+            if (calendar.hasPermission()) calendarEvent() else calendarPermission.launch(CalendarSync.PERMISSIONS)
+        }
+    }
+
+    fun calendarSync(deadlines: String) {
+        io.execute {
+            val n = runCatching { calendar.sync(deadlines, server ?: "") }.getOrElse { -2 }
+            calendarEvent(JSONObjectOf("count" to n))
+        }
+    }
+
+    fun calendarDisable() {
+        calendar.enabled = false
+        io.execute {
+            runCatching { calendar.removeAll() }
+            calendarEvent(JSONObjectOf("removed" to true))
+        }
+    }
     val server: String? get() = prefs.getString("server", null)
 
     override fun onCreate(savedInstanceState: Bundle?) {

@@ -7,6 +7,9 @@
     <!-- Eigener Dokumenten-Scanner -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- Optional: Fristen in einen eigenen, lokalen Kalender „NexoraVault“ eintragen (nur nach Einschalten) -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
 
     <!-- Kamera-App für „Scannen“ finden (Android 11+) -->
     <queries>

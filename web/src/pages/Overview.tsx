@@ -727,7 +727,7 @@ function StatsCard({
         )}
       </div>
       <div className="grid gap-6 border-t border-line px-5 py-4 md:grid-cols-3">
-        <div className="md:col-span-2">
+        <div className="min-w-0 md:col-span-2">
           <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
             <span className="text-xs font-semibold text-muted">Neu pro Monat</span>
             <span className="text-xs text-muted">
@@ -750,7 +750,7 @@ function StatsCard({
               )}
             </span>
           </div>
-          <div className="flex h-24 items-end gap-1.5">
+          <div className="flex h-24 items-end gap-0.5 sm:gap-1.5">
             {s.months.map((m) => (
               <div
                 key={m.month}

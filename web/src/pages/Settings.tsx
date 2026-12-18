@@ -33,7 +33,8 @@ import {
   Users,
   Smartphone,
 } from "lucide-react";
-import { PLAY_URL, nativeApp } from "../native";
+import { PLAY_URL, nativeApp, hasCalendar, calendarItems, calendarStatus, type CalStatus, type CalSettings } from "../native";
+import { DEADLINE_KINDS } from "../format";
 import {
   api,
   FIELD_TYPES,
@@ -1841,6 +1842,7 @@ function About() {
         </ul>
       </Card>
       <AppCard />
+      {hasCalendar && <CalendarCard />}
       <Card className="md:col-span-2">
         <CardHeader title="Sicherheit" />
         <div className="flex gap-3 px-5 py-4 text-sm text-muted">
@@ -3265,5 +3267,134 @@ function EditFieldModal({
         </p>
       </form>
     </Modal>
+  );
+}
+
+const CAL_KINDS: [string, string][] = [["contract", "Kündigungsfristen (Verträge)"], ...Object.entries(DEADLINE_KINDS)];
+
+/** Fristen in den Kalender des Handys (nur in der Android-App). */
+function CalendarCard() {
+  const { spaces } = useApp();
+  const toast = useToast();
+  const [st, setSt] = useState<CalStatus | null>(() => calendarStatus());
+  const [busy, setBusy] = useState(false);
+  const s: CalSettings = st?.settings ?? { kinds: CAL_KINDS.map((k) => k[0]), spaces: [], remind: -1 };
+
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<CalStatus>).detail;
+      setSt(d);
+      setBusy(false);
+      if (d.denied) toast.error(new Error("Ohne Kalender-Berechtigung geht es nicht. Du kannst sie in den Android-Einstellungen der App erlauben."));
+      else if (d.removed) toast.ok("Kalender „NexoraVault“ vom Handy entfernt");
+      else if (d.count === -2) toast.error(new Error("Abgleich mit dem Kalender fehlgeschlagen"));
+      else if (d.enabled && d.permission && d.count === undefined) sync();
+    };
+    window.addEventListener("nv-app-calendar", on);
+    return () => window.removeEventListener("nv-app-calendar", on);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function sync() {
+    setBusy(true);
+    try {
+      nativeApp?.calendarSync?.(JSON.stringify(await calendarItems()));
+    } catch (e) {
+      setBusy(false);
+      toast.error(e);
+    }
+  }
+
+  function save(next: CalSettings) {
+    setBusy(true);
+    setSt((o) => (o ? { ...o, settings: next } : o));
+    nativeApp?.calendarSetup?.(JSON.stringify(next));
+  }
+
+  const toggle = (list: string[], v: string) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
+  const on = !!st?.enabled && !!st?.permission;
+
+  return (
+    <Card>
+      <CardHeader title="Fristen im Handy-Kalender" />
+      <div className="space-y-4 px-5 py-4 text-sm">
+        <label className="flex items-start gap-3">
+          <input
+            type="checkbox"
+            className="mt-0.5 size-5 shrink-0 accent-accent"
+            checked={on}
+            disabled={busy}
+            onChange={(e) => {
+              if (e.target.checked) save(s);
+              else {
+                setBusy(true);
+                nativeApp?.calendarDisable?.();
+              }
+            }}
+          />
+          <span>
+            <span className="font-medium text-fg">Fristen in den Kalender eintragen</span>
+            <span className="block text-muted">
+              Legt auf diesem Handy einen eigenen Kalender „NexoraVault – Fristen“ an (nur lokal, kein Konto). Ausschalten entfernt ihn
+              samt aller Termine wieder.
+            </span>
+          </span>
+        </label>
+
+        {on && (
+          <>
+            <div>
+              <p className="mb-2 text-xs font-semibold text-muted">Welche Fristen?</p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {CAL_KINDS.map(([k, label]) => (
+                  <label key={k} className="flex items-center gap-2">
+                    <input type="checkbox" className="size-4 accent-accent" checked={s.kinds.includes(k)} disabled={busy} onChange={() => save({ ...s, kinds: toggle(s.kinds, k) })} />
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            {spaces.length > 1 && (
+              <div>
+                <p className="mb-2 text-xs font-semibold text-muted">Aus welchen Bereichen? (nichts angehakt = alle)</p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {spaces.map((sp) => (
+                    <label key={sp.id} className="flex items-center gap-2">
+                      <input type="checkbox" className="size-4 accent-accent" checked={s.spaces.includes(sp.id)} disabled={busy} onChange={() => save({ ...s, spaces: toggle(s.spaces, sp.id) })} />
+                      {sp.name}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+            <Field label="Erinnerung auf dem Handy">
+              <Select value={String(s.remind)} disabled={busy} onChange={(e) => save({ ...s, remind: Number(e.target.value) })}>
+                <option value="-1">wie bei der Frist eingestellt</option>
+                <option value="0">am Tag selbst</option>
+                <option value="1">1 Tag vorher</option>
+                <option value="3">3 Tage vorher</option>
+                <option value="7">1 Woche vorher</option>
+                <option value="14">2 Wochen vorher</option>
+                <option value="30">1 Monat vorher</option>
+              </Select>
+            </Field>
+            <div className="flex flex-wrap items-center gap-3">
+              <Button variant="secondary" disabled={busy} onClick={sync}>
+                Jetzt abgleichen
+              </Button>
+              {st?.last && (
+                <span className="text-xs text-muted">
+                  {typeof st.count === "number" && st.count >= 0 && <>{st.count} Termin(e) im Kalender · </>}
+                  zuletzt {fmtDateTime(st.last)}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-muted">
+              Neue, geänderte und erledigte Fristen werden beim Öffnen der App und nach jeder Änderung automatisch übernommen.
+            </p>
+          </>
+        )}
+      </div>
+    </Card>
   );
 }

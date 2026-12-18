@@ -85,7 +85,7 @@ export default function Contracts() {
       ) : (
         <>
           {counts.versicherung > 0 && counts.andere > 0 && (
-            <div className="mb-4 inline-flex gap-1 rounded-lg border border-line p-1">
+            <div className="mb-4 inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-line p-1">
               {(
                 [
                   ['alle', 'Alle'],
