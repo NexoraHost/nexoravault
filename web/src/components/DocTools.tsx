@@ -9,7 +9,8 @@ import { nativeApp, saveInApp } from '../native'
 
 // ---------------------------------------------------------------- Menü (Dropdown)
 
-export function Menu({ label, icon, children, align = 'left', variant = 'secondary' }: { label: ReactNode; icon?: ReactNode; children: (close: () => void) => ReactNode; align?: 'left' | 'right'; variant?: 'secondary' | 'ghost' }) {
+/** bar: am Handy Teil einer Leiste unten – Symbol über kurzer Beschriftung (barLabel), Menü klappt nach oben auf. */
+export function Menu({ label, icon, children, align = 'left', variant = 'secondary', bar, barLabel }: { label: ReactNode; icon?: ReactNode; children: (close: () => void) => ReactNode; align?: 'left' | 'right'; variant?: 'secondary' | 'ghost'; bar?: boolean; barLabel?: string }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -24,7 +25,8 @@ export function Menu({ label, icon, children, align = 'left', variant = 'seconda
     }
   }, [open])
   return (
-    <div ref={ref} className="relative">
+    // In der Handy-Leiste: Menü über die ganze Breite der Leiste (statt neben dem Knopf aus dem Bild zu ragen)
+    <div ref={ref} className={cx('relative', bar && 'max-md:static')}>
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
@@ -32,15 +34,30 @@ export function Menu({ label, icon, children, align = 'left', variant = 'seconda
           'inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors',
           variant === 'secondary' ? 'border border-line bg-surface-2 hover:border-muted/40' : 'text-muted hover:bg-surface-2 hover:text-fg',
           open && 'border-accent/50',
+          bar && 'max-md:flex-col max-md:gap-0.5 max-md:border-0 max-md:bg-transparent max-md:px-2 max-md:py-1 max-md:text-[11px] max-md:text-muted',
         )}
         aria-expanded={open}
       >
         {icon}
-        {label}
-        <ChevronDown className="size-3.5 opacity-70" />
+        {bar ? (
+          <>
+            <span className="max-md:hidden">{label}</span>
+            <span className="md:hidden">{barLabel}</span>
+          </>
+        ) : (
+          label
+        )}
+        <ChevronDown className={cx('size-3.5 opacity-70', bar && 'max-md:hidden')} />
       </button>
       {open && (
-        <div className={cx('absolute top-full z-40 mt-1 min-w-56 rounded-xl border border-line bg-surface p-1.5 shadow-2xl', align === 'right' ? 'right-0' : 'left-0')} role="menu">
+        <div
+          className={cx(
+            'absolute top-full z-40 mt-1 min-w-56 rounded-xl border border-line bg-surface p-1.5 shadow-2xl',
+            align === 'right' ? 'right-0' : 'left-0',
+            bar && 'max-md:inset-x-2 max-md:top-auto max-md:bottom-full max-md:mt-0 max-md:mb-2 max-md:max-h-[60vh] max-md:overflow-y-auto',
+          )}
+          role="menu"
+        >
           {children(() => setOpen(false))}
         </div>
       )}

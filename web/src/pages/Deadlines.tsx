@@ -12,6 +12,8 @@ interface Item {
   kind: 'deadline' | 'contract'
   id: string
   title: string
+  /** Kleine Zeile über dem Titel, z. B. „Kündigungsfrist“ */
+  label?: string
   date: string
   detail?: string
   done?: boolean
@@ -49,12 +51,12 @@ export default function Deadlines() {
 
   const items = useMemo(() => {
     const out: Item[] = []
-    for (const d of deadlines ?? []) out.push({ key: 'd' + d.id, kind: 'deadline', id: d.id, title: d.title, date: d.due_date, detail: d.document_title ?? DEADLINE_KINDS[d.kind], done: !!d.done_at, deadline: d })
+    for (const d of deadlines ?? []) out.push({ key: 'd' + d.id, kind: 'deadline', id: d.id, label: DEADLINE_KINDS[d.kind], title: d.title, date: d.due_date, detail: d.document_title ?? undefined, done: !!d.done_at, deadline: d })
     for (const c of contracts) {
       const s = c.status
       if (s.state !== 'active' || s.anytime) continue
-      if (c.renewal_mode === 'none' && s.earliest_end) out.push({ key: 'c' + c.id, kind: 'contract', id: c.id, title: `Vertragsende: ${c.title}`, date: s.earliest_end, detail: c.provider })
-      else if (s.cancel_by) out.push({ key: 'c' + c.id, kind: 'contract', id: c.id, title: `Kündigungsfrist: ${c.title}`, date: s.cancel_by, detail: `sonst Verlängerung · Ende bei Kündigung ${fmtDate(s.earliest_end)}` })
+      if (c.renewal_mode === 'none' && s.earliest_end) out.push({ key: 'c' + c.id, kind: 'contract', id: c.id, label: 'Vertragsende', title: c.title, date: s.earliest_end, detail: c.provider })
+      else if (s.cancel_by) out.push({ key: 'c' + c.id, kind: 'contract', id: c.id, label: 'Kündigungsfrist', title: c.title, date: s.cancel_by, detail: `Sonst Verlängerung · Ende bei Kündigung ${fmtDate(s.earliest_end)}` })
     }
     return out.sort((a, b) => a.date.localeCompare(b.date))
   }, [deadlines, contracts])
@@ -157,13 +159,25 @@ function Row({ item, onToggle, onOpen }: { item: Item; onToggle: (d: Deadline) =
       ) : (
         <Handshake className="size-6 shrink-0 p-0.5 text-muted" />
       )}
-      <button onClick={onOpen} className="flex min-w-0 flex-1 items-center gap-3 text-left">
+      <button onClick={onOpen} className="flex min-w-0 flex-1 items-start gap-3 text-left">
         <DateTile date={item.date} urgent={!item.done && d <= 7} />
         <div className="min-w-0 flex-1">
-          <div className={cx('truncate font-medium', item.done && 'line-through')}>{item.title}</div>
-          {item.detail && <div className="truncate text-sm text-muted">{item.detail}</div>}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            {item.label && <span className="text-xs font-medium text-muted">{item.label}</span>}
+            {!item.done && (
+              <span className="sm:hidden">
+                <Badge tone={d < 0 ? 'bad' : d <= 7 ? 'warn' : 'neutral'}>{relDays(item.date)}</Badge>
+              </span>
+            )}
+          </div>
+          <div className={cx('line-clamp-2 font-medium break-words', item.done && 'line-through')}>{item.title}</div>
+          {item.detail && <div className="line-clamp-2 text-sm text-muted">{item.detail}</div>}
         </div>
-        {!item.done && <Badge tone={d < 0 ? 'bad' : d <= 7 ? 'warn' : 'neutral'}>{relDays(item.date)}</Badge>}
+        {!item.done && (
+          <span className="hidden self-center sm:block">
+            <Badge tone={d < 0 ? 'bad' : d <= 7 ? 'warn' : 'neutral'}>{relDays(item.date)}</Badge>
+          </span>
+        )}
       </button>
     </div>
   )

@@ -14,6 +14,7 @@ interface NativeApp {
 }
 
 export const nativeApp: NativeApp | undefined = (window as unknown as { NexoraApp?: NativeApp }).NexoraApp
+if (nativeApp) document.documentElement.classList.add('nv-app')
 
 /** Die Android-App gibt es über Google Play. */
 export const PLAY_URL = 'https://play.google.com/store/apps/details?id=com.nexorahost.nexoravault'

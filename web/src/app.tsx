@@ -1,6 +1,6 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
-import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2 } from 'lucide-react'
+import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2, LockOpen } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Modal, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
@@ -136,6 +136,7 @@ function KeyReminder() {
 }
 
 function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onLogout: () => void; reloadMe: () => Promise<void> }) {
+  const onDocs = useLocation().pathname === '/documents'
   const [spaces, setSpaces] = useState<Space[]>([])
   const [space, setSpaceState] = useState<string | null>(() => {
     try {
@@ -265,7 +266,8 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
         <main className="min-w-0 flex-1 pb-24 md:pb-10">
           <TopBar />
           {/* Suche immer oben – auf jeder Seite */}
-          <div className="sticky top-[53px] z-20 border-b border-line bg-bg/85 px-4 py-2.5 backdrop-blur md:top-0 md:px-8 md:py-3">
+          {/* Handy: auf der Dokumente-Seite hat die Liste ihr eigenes Suchfeld – nicht zwei übereinander */}
+          <div className={cx('sticky top-[53px] z-20 border-b border-line bg-bg/85 px-4 py-2.5 backdrop-blur md:top-0 md:block md:px-8 md:py-3', onDocs && 'hidden')}>
             <GlobalSearch className="mx-auto max-w-6xl" />
           </div>
           <div className="mx-auto max-w-6xl px-4 pt-4 md:px-8 md:pt-6">
@@ -522,20 +524,40 @@ function UpdatePill() {
   )
 }
 
+/** In der App: deutlich zeigen, wenn die Verbindung nicht verschlüsselt ist (http, nur im Heimnetz erlaubt). */
+function InsecureChip() {
+  if (!nativeApp || location.protocol !== 'http:') return null
+  return (
+    <Link
+      to="/settings?tab=about"
+      className="grid size-7 shrink-0 place-items-center rounded-full bg-warn/15 text-warn"
+      title="Verbindung unverschlüsselt (http) – nur im Heimnetz unbedenklich"
+      aria-label="Verbindung unverschlüsselt"
+    >
+      <LockOpen className="size-4" />
+    </Link>
+  )
+}
+
 function TopBar() {
   return (
     <div className="sticky top-0 z-30 flex items-center justify-between gap-3 border-b border-line bg-bg/85 px-4 py-2.5 backdrop-blur md:hidden">
-      <Logo compact />
+      <div className="flex min-w-0 items-center gap-2">
+        <Logo compact />
+        <InsecureChip />
+      </div>
       <UploadButtons compact />
     </div>
   )
 }
 
+/** Handy: 5 Punkte – „Verwalten“ liegt unter „Mehr“ (Einstellungen). */
 function BottomNav() {
+  const { pathname } = useLocation()
   return (
-    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-[repeat(6,minmax(0,1fr))] border-t border-line bg-surface/95 backdrop-blur md:hidden">
-      {NAV.map((n) => (
-        <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => cx('flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium', isActive ? 'text-accent' : 'text-muted')}>
+    <nav className="nv-safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-[repeat(5,minmax(0,1fr))] border-t border-line bg-surface/95 backdrop-blur md:hidden">
+      {NAV.filter((n) => n.to !== '/manage').map((n) => (
+        <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => cx(isActive || (n.to === '/settings' && pathname.startsWith('/manage')) ? 'text-accent' : 'text-muted', 'flex flex-col items-center gap-0.5 pb-1.5 pt-2 text-[11px] font-medium')}>
           <n.icon className="size-5 shrink-0" />
           <span className="max-w-full truncate px-0.5">{n.label === 'Einstellungen' ? 'Mehr' : n.label}</span>
         </NavLink>

@@ -71,3 +71,19 @@ mark { background: color-mix(in srgb, var(--color-accent) 30%, transparent); col
 
 .nv-safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
 .nv-safe-top { padding-top: env(safe-area-inset-top); }
+/* In der Android-App hält die App selbst den Platz für die Systemleisten frei – nicht doppelt. */
+html.nv-app .nv-safe-bottom { padding-bottom: 0; }
+html.nv-app .nv-safe-top { padding-top: 0; }
+/* Dokument-Ansicht am Handy: Aktionsleiste direkt über der Menüleiste */
+@media (max-width: 767px) {
+  .nv-doc-bar {
+    position: fixed; left: 0; right: 0; z-index: 30;
+    bottom: calc(var(--nv-nav-h, 54px) + env(safe-area-inset-bottom));
+    flex-wrap: nowrap; justify-content: space-around; gap: 0;
+    padding: 4px 4px; border-top: 1px solid var(--color-line);
+    background: color-mix(in oklab, var(--color-surface) 95%, transparent);
+    backdrop-filter: blur(12px);
+  }
+  html.nv-app .nv-doc-bar { bottom: var(--nv-nav-h, 54px); }
+  .nv-doc-bar-space { height: 64px; }
+}

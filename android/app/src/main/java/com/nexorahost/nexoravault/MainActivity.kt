@@ -131,7 +131,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 @Suppress("DEPRECATION")
                 v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
             }
-            insets
+            // Verbraucht: sonst meldet die WebView die Leisten zusätzlich als safe-area-inset
+            // und die Weboberfläche hält den Platz unten/oben ein zweites Mal frei.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowInsets.CONSUMED
+            else @Suppress("DEPRECATION") insets.consumeSystemWindowInsets()
         }
         if (!handleConnectLink(intent)) {
             if (server == null) showSetup(null) else openServer(savedInstanceState)
@@ -223,7 +226,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                         go.isEnabled = true
                         if (found == null) {
                             status.setTextColor(0xFFF87171.toInt())
-                            status.text = "Unter dieser Adresse antwortet kein NexoraVault. Stimmt die Adresse, und ist das Handy im selben Netz (oder im VPN)?"
+                            status.text = if (NetPolicy.blocked(if (raw.contains("://")) raw else "http://$raw")) NetPolicy.BLOCKED + " (Mit https:// antwortet unter dieser Adresse kein NexoraVault.)"
+                            else "Unter dieser Adresse antwortet kein NexoraVault. Stimmt die Adresse, und ist das Handy im selben Netz (oder im VPN)?"
                         } else {
                             remember(found)
                             openServer(null)
@@ -280,6 +284,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun findServer(raw: String): Discovery.Found? {
         val candidates = if (raw.startsWith("http://") || raw.startsWith("https://")) listOf(raw) else listOf("https://$raw", "http://$raw")
         for (c in candidates) {
+            if (NetPolicy.blocked(c)) continue
             Discovery.hello(c, 6000)?.let { return it }
             try {
                 val conn = URL("$c/healthz").openConnection() as HttpURLConnection
@@ -306,7 +311,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
         io.execute {
             val found = findServer(url)
             main.post {
-                if (found == null) showSetup("$url antwortet nicht. Ist das Handy im selben Netz wie der Server (oder im VPN)?")
+                if (found == null && NetPolicy.blocked(url)) showSetup(NetPolicy.BLOCKED)
+                else if (found == null) showSetup("$url antwortet nicht. Ist das Handy im selben Netz wie der Server (oder im VPN)?")
                 else {
                     remember(found)
                     openServer(null)
@@ -327,7 +333,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val f = Discovery.relocate(this, id, prefs.getString("public_url", null))
             main.post {
                 relocating = false
-                if (f != null && f.url != old) {
+                if (f != null && f.url != old && !NetPolicy.blocked(f.url)) {
                     remember(f)
                     toast("Server gefunden: ${f.url}")
                     openServer(null)
@@ -344,6 +350,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun openServer(state: Bundle?) {
         val base = server ?: return showSetup(null)
+        if (NetPolicy.blocked(base)) return showSetup(NetPolicy.BLOCKED)
         searchRun++
         offlineHint = null
         root.removeAllViews()
@@ -402,6 +409,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     fun isOwn(url: Uri): Boolean {
+        if (NetPolicy.blocked(url.toString())) return false
         val base = Uri.parse(server ?: return false)
         return url.scheme == base.scheme && url.host == base.host && url.port == base.port
     }

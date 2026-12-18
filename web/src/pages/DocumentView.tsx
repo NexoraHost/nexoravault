@@ -315,17 +315,19 @@ export default function DocumentView() {
         >
           <ArrowLeft className="size-4" /> Zurück
         </button>
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Handy: feste Leiste unten über der Menüleiste (wie in Handy-Apps), Desktop: Knöpfe oben */}
+        <div className="nv-doc-bar flex flex-wrap items-center gap-2">
           {canEdit && (
             <Button
               variant="danger"
-              icon={<Trash2 className="size-4" />}
+              icon={<Trash2 className="size-4 max-md:size-5" />}
               onClick={() => remove()}
+              className="max-md:flex-col max-md:gap-0.5 max-md:border-0 max-md:bg-transparent max-md:px-2 max-md:py-1 max-md:text-[11px] max-md:font-medium max-md:text-bad max-md:shadow-none"
             >
-              <span className="hidden sm:inline">Löschen</span>
+              <span className="sm:inline md:hidden lg:inline">Löschen</span>
             </Button>
           )}
-          <Menu label="Herunterladen" icon={<Download className="size-4" />}>
+          <Menu bar barLabel="Laden" label="Herunterladen" icon={<Download className="size-4 max-md:size-5" />}>
             {(close) => (
               <>
                 {doc.has_archive && (
@@ -349,7 +351,7 @@ export default function DocumentView() {
               </>
             )}
           </Menu>
-          <Menu label="Aktionen" icon={<MoreHorizontal className="size-4" />}>
+          <Menu bar barLabel="Mehr" label="Aktionen" icon={<MoreHorizontal className="size-4 max-md:size-5" />} align="right">
             {(close) => (
               <>
                 <MenuItem
@@ -397,8 +399,10 @@ export default function DocumentView() {
                   Benutzerdefinierte Felder
                 </span>
               }
-              icon={<ListPlus className="size-4" />}
+              icon={<ListPlus className="size-4 max-md:size-5" />}
               align="right"
+              bar
+              barLabel="Felder"
             >
               {(close) => (
                 <>
@@ -427,7 +431,7 @@ export default function DocumentView() {
               )}
             </Menu>
           )}
-          <Menu label="Senden" icon={<Mail className="size-4" />} align="right">
+          <Menu bar barLabel="Senden" label="Senden" icon={<Mail className="size-4 max-md:size-5" />} align="right">
             {(close) => (
               <>
                 <MenuItem
@@ -1012,6 +1016,7 @@ export default function DocumentView() {
           load();
         }}
       />
+      <div className="nv-doc-bar-space md:hidden" />
     </>
   );
 }

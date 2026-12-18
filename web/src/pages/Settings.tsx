@@ -135,7 +135,18 @@ export default function Settings() {
       <PageHeader title="Einstellungen" />
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[230px_minmax(0,1fr)]">
         {/* Handy/Tablet: Auswahlliste statt endloser Reiterleiste */}
-        <div className="lg:hidden">
+        <div className="space-y-3 lg:hidden">
+          <Link
+            to="/manage"
+            className="flex items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm md:hidden"
+          >
+            <Tags className="size-5 shrink-0 text-accent" />
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium">Verwalten</span>
+              <span className="block text-xs text-muted">Tags, Absender und Dokumentarten</span>
+            </span>
+            <ArrowRight className="size-4 shrink-0 text-muted" />
+          </Link>
           <Select value={tab} onChange={(e) => go(e.target.value)} aria-label="Bereich der Einstellungen">
             {groups.map((g) => (
               <optgroup key={g.title} label={g.title}>
@@ -1752,6 +1763,14 @@ function AppCard() {
               Du nutzt die App (Version {nativeApp.version()}), verbunden mit{" "}
               <code className="break-all">{nativeApp.server()}</code>.
             </p>
+            {location.protocol === "http:" ? (
+              <p className="rounded-lg bg-warn/10 px-3 py-2 text-warn">
+                Verbindung <b>unverschlüsselt</b> (http). Die App erlaubt das nur im Heimnetz. Für unterwegs eine https://-Adresse
+                einrichten, z. B. per Reverse-Proxy oder Cloudflare-Tunnel – oder per VPN ins Heimnetz.
+              </p>
+            ) : (
+              <p className="text-ok">Verbindung verschlüsselt (https).</p>
+            )}
             <Button variant="secondary" icon={<Smartphone className="size-4" />} onClick={() => nativeApp?.changeServer()}>
               Server-Adresse ändern
             </Button>

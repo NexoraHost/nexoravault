@@ -27,6 +27,8 @@ import {
   User,
   X,
   Shapes,
+  MoreHorizontal,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   api,
@@ -754,6 +756,7 @@ export default function Documents() {
     else setFilters({ sort: s, dir: "" });
   };
 
+  const [showFilters, setShowFilters] = useState(false);
   const activeFilters = !!(
     filters.tag ||
     filters.correspondent ||
@@ -845,6 +848,39 @@ export default function Documents() {
         actions={
           <div className="flex flex-wrap gap-2">
             {modeSwitch}
+            {/* Handy: Nebensachen in ein Menü statt zwei Reihen Knöpfe */}
+            <div className="md:hidden">
+              <Popover
+                align="right"
+                button={(_, t) => (
+                  <button type="button" onClick={t} className="rounded-lg border border-line p-2 text-muted hover:text-fg" aria-label="Weitere">
+                    <MoreHorizontal className="size-5" />
+                  </button>
+                )}
+              >
+                {(close) => (
+                  <div className="min-w-52">
+                    <Link to="/shares" onClick={close} className="flex items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-surface-2">
+                      <Link2 className="size-4" /> Geteilte Links
+                    </Link>
+                    <Link to="/trash" onClick={close} className="flex items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-surface-2">
+                      <Trash2 className="size-4" /> Papierkorb
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        close();
+                        setSaving(currentView ?? "new");
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-surface-2"
+                    >
+                      <Save className="size-4" /> {currentView ? "Ansicht bearbeiten" : "Als Ansicht speichern"}
+                    </button>
+                  </div>
+                )}
+              </Popover>
+            </div>
+            <div className="hidden flex-wrap gap-2 md:flex">
             <Link to="/shares" title="Geteilte Links">
               <Button variant="ghost" icon={<Link2 className="size-4" />}>
                 Geteilt
@@ -862,6 +898,7 @@ export default function Documents() {
             >
               {currentView ? "Ansicht bearbeiten" : "Als Ansicht speichern"}
             </Button>
+            </div>
           </div>
         }
       />
@@ -896,6 +933,17 @@ export default function Documents() {
           />
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {/* Handy: Filter auf Knopfdruck, damit die Liste gleich oben beginnt */}
+          <Button
+            variant={activeFilters ? "primary" : "secondary"}
+            icon={<SlidersHorizontal className="size-4" />}
+            onClick={() => setShowFilters((v) => !v)}
+            className="px-3 py-1.5 md:hidden"
+            aria-expanded={showFilters}
+          >
+            Filter{activeFilters ? " aktiv" : ""}
+          </Button>
+          <div className={cx("w-full flex-wrap items-center gap-2 md:contents", showFilters ? "flex" : "hidden")}>
           <MultiFilter
             icon={<Tag className="size-4" />}
             label="Tags"
@@ -953,6 +1001,7 @@ export default function Documents() {
               Zurücksetzen
             </Button>
           )}
+          </div>
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             <Select
               value={filters.sort}

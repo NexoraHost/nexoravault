@@ -131,15 +131,20 @@ function ContractList({ items }: { items: Contract[] }) {
       {items.map((c) => {
         const s = statusText(c)
         return (
-          <Link key={c.id} to={`/contracts/${c.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 py-3.5 hover:bg-surface-2/50">
-            <div className="min-w-0 flex-1 basis-60">
-              <div className="truncate font-medium">{c.title}</div>
-              <div className="truncate text-sm text-muted">
+          <Link key={c.id} to={`/contracts/${c.id}`} className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2/50 sm:items-center sm:gap-4 sm:px-5">
+            <div className="min-w-0 flex-1">
+              <div className="line-clamp-2 font-medium break-words">{c.title}</div>
+              <div className="line-clamp-2 text-sm text-muted sm:truncate">
                 {[c.provider, CATEGORIES[c.category], c.renewal_mode === 'renew' && c.status.state === 'active' && (c.renewal_months === 12 ? 'verlängert sich jährlich' : `verlängert sich um ${c.renewal_months} Monate`)].filter(Boolean).join(' · ')}
               </div>
+              <div className="mt-1.5 sm:hidden">
+                <Badge tone={s.tone}>{s.text}</Badge>
+              </div>
             </div>
-            <Badge tone={s.tone}>{s.text}</Badge>
-            <div className={cx('w-32 text-right tabular-nums', c.amount_cents === 0 && 'text-muted')}>
+            <div className="hidden sm:block">
+              <Badge tone={s.tone}>{s.text}</Badge>
+            </div>
+            <div className={cx('shrink-0 text-right tabular-nums sm:w-32', c.amount_cents === 0 && 'text-muted')}>
               <div className="font-medium">{c.amount_cents ? fmtMoney(c.amount_cents) : '–'}</div>
               <div className="text-xs text-muted">{INTERVALS[c.billing_interval]}</div>
             </div>
