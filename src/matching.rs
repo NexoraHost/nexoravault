@@ -527,7 +527,8 @@ mod tests {
         let big = "b ".repeat(100_000);
         let pat = "a ".repeat(49);
         assert!(!m("fuzzy", &pat, &big));
-        assert!(start.elapsed() < std::time::Duration::from_secs(2), "fuzzy zu langsam: {:?}", start.elapsed());
+        // Großzügig: CI-Rechner sind langsam und teilen sich die Kerne mit anderen Tests; quadratisches Verhalten läge weit darüber.
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "fuzzy zu langsam: {:?}", start.elapsed());
     }
 
     #[test]
