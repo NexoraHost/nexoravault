@@ -4,12 +4,14 @@ interface NativeApp {
   server(): string
   changeServer(): void
   saveFile(name: string, type: string, base64: string): void
+  /** Eigener Live-Scanner (ab App 0.3.7); Ergebnis kommt als Ereignis `nv-app-scan` mit der Seitenzahl. */
+  scanLive?(): void
 }
 
 export const nativeApp: NativeApp | undefined = (window as unknown as { NexoraApp?: NativeApp }).NexoraApp
 
-/** Download der aktuellen Android-App (aus dem neuesten GitHub-Release). */
-export const APK_URL = 'https://github.com/NexoraHost/nexoravault/releases/latest/download/nexoravault.apk'
+/** Die Android-App gibt es über Google Play. */
+export const PLAY_URL = 'https://play.google.com/store/apps/details?id=com.nexorahost.nexoravault'
 
 /** Im Browser erzeugte Datei in der App speichern (WebView kann keine blob:-Downloads). */
 export async function saveInApp(blob: Blob, name: string) {

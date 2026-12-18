@@ -1,6 +1,6 @@
 import { useDocTypes } from "../features";
 import { ShareDialog } from "../components/ShareDialog";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import {
   ArrowDown,
@@ -146,6 +146,24 @@ export function Popover({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const [shift, setShift] = useState(0);
+  const [maxH, setMaxH] = useState<number | undefined>(undefined);
+  // Am Handy steht der Knopf oft am linken Rand: Menü in den sichtbaren Bereich schieben
+  useLayoutEffect(() => {
+    if (!open || !panel.current) return setShift(0);
+    const r = panel.current.getBoundingClientRect();
+    // Unten nicht unter die Menüleiste (Handy) rutschen: dann im Menü scrollen
+    const nav = window.innerWidth < 768 ? 80 : 16;
+    setMaxH(Math.max(200, window.innerHeight - r.top - nav));
+    const left = r.left - shift;
+    const right = r.right - shift;
+    const margin = 8;
+    if (left < margin) setShift(margin - left);
+    else if (right > window.innerWidth - margin) setShift(window.innerWidth - margin - right);
+    else setShift(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
   useEffect(() => {
     if (!open) return;
     const down = (e: MouseEvent) =>
@@ -163,6 +181,8 @@ export function Popover({
       {button(open, () => setOpen((o) => !o))}
       {open && (
         <div
+          ref={panel}
+          style={{ transform: shift ? `translateX(${shift}px)` : undefined, maxHeight: maxH, overflowY: maxH ? "auto" : undefined }}
           className={cx(
             "absolute top-full z-40 mt-1 rounded-xl border border-line bg-surface p-2 shadow-2xl",
             align === "right" ? "right-0" : "left-0",

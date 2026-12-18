@@ -14,6 +14,10 @@ class Bridge(private val app: MainActivity) {
     @JavascriptInterface
     fun server(): String = app.server ?: ""
 
+    /** Eigener Dokumenten-Scanner (Livebild, löst von selbst aus). Ergebnis kommt als Ereignis `nv-app-scan`. */
+    @JavascriptInterface
+    fun scanLive() = app.startScanner()
+
     /** Zurück zur Eingabe der Server-Adresse. */
     @JavascriptInterface
     fun changeServer() = app.resetServer()

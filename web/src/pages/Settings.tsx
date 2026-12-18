@@ -33,7 +33,7 @@ import {
   Users,
   Smartphone,
 } from "lucide-react";
-import { APK_URL, nativeApp } from "../native";
+import { PLAY_URL, nativeApp } from "../native";
 import {
   api,
   FIELD_TYPES,
@@ -1714,6 +1714,31 @@ function MailTab() {
   );
 }
 
+/** QR-Code zum Verbinden: mit der Handy-Kamera scannen, die App übernimmt die Adresse. */
+function AppQr() {
+  const [svg, setSvg] = useState("");
+  useEffect(() => {
+    api<{ svg: string }>(`/app/qr?url=${encodeURIComponent(location.origin)}`)
+      .then((r) => setSvg(r.svg))
+      .catch(() => {});
+  }, []);
+  if (!svg) return null;
+  return (
+    <div className="flex items-center gap-4 rounded-lg border border-line p-3">
+      <img
+        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`}
+        alt="QR-Code zum Verbinden der App"
+        className="size-28 shrink-0 rounded bg-white p-1"
+      />
+      <p className="text-xs">
+        <strong className="text-fg">App schon installiert?</strong> Diesen Code mit der Handy-Kamera scannen – die App
+        verbindet sich dann mit <code className="break-all">{location.origin}</code>. Im selben WLAN findet sie den Server
+        meist auch von selbst.
+      </p>
+    </div>
+  );
+}
+
 /** Android-App: Download (im Browser) bzw. Server wechseln (in der App). */
 function AppCard() {
   return (
@@ -1733,19 +1758,19 @@ function AppCard() {
         ) : (
           <>
             <p>
-              Scannen mit der Kamera, „Teilen → NexoraVault“ aus anderen Apps und Downloads direkt aufs Handy. Beim ersten Start
-              trägst du die Adresse dieses Servers ein.
+              Eigener Dokumenten-Scanner mit automatischer Aufnahme, „Teilen → NexoraVault“ aus anderen Apps und Downloads direkt
+              aufs Handy. Im WLAN findet die App diesen Server von selbst.
             </p>
             <a
-              href={APK_URL}
+              href={PLAY_URL}
+              target="_blank"
+              rel="noopener"
               className="inline-flex items-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-sm font-medium text-on-accent shadow-sm hover:bg-accent-strong"
             >
-              <Download className="size-4" /> App herunterladen (APK)
+              <Download className="size-4" /> Bei Google Play
             </a>
-            <p className="text-xs">
-              Die Datei auf dem Handy öffnen und installieren. Android fragt einmal, ob der Browser Apps installieren darf – das
-              erlauben. Updates bekommst du mit der neuen Datei aus dem nächsten Release.
-            </p>
+            <p className="text-xs">Updates kommen automatisch über den Play Store.</p>
+            <AppQr />
           </>
         )}
       </div>

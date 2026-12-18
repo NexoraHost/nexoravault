@@ -103,9 +103,9 @@ Oder mit [`docker-compose.yml`](docker-compose.yml). Für den Zugriff aus dem In
 
 ## Handy-App (Android)
 
-[**nexoravault.apk herunterladen**](https://github.com/NexoraHost/nexoravault/releases/latest/download/nexoravault.apk) – die Datei auf dem Handy öffnen und installieren (Android fragt einmal, ob der Browser Apps installieren darf). Beim ersten Start die Adresse deines Servers eintragen, z. B. `https://vault.example.de` oder `192.168.1.10:8090`.
+[**NexoraVault bei Google Play**](https://play.google.com/store/apps/details?id=com.nexorahost.nexoravault) (ab Android 10, erscheint in Kürze). Beim ersten Start sucht die App den Server selbst im WLAN; alternativ den QR-Code unter *Einstellungen → Über & Update* mit der Handy-Kamera scannen oder die Adresse eintragen (z. B. `192.168.1.10:8090`). Ändert sich die IP-Adresse, findet die App den Server wieder; mit `NV_PUBLIC_URL` (HTTPS) wechselt sie unterwegs von selbst auf die Internet-Adresse.
 
-Die App zeigt die gewohnte Oberfläche und ergänzt: Scannen mit der Kamera-App, „Teilen → In NexoraVault ablegen“ aus jeder App (PDFs, Fotos, Office-Dateien) und Downloads in den Ordner *Download/NexoraVault*. Läuft der Server nur im Heimnetz, klappt die Verbindung nur im selben WLAN oder über VPN. Updates: die neue `nexoravault.apk` aus dem nächsten Release installieren (oder automatisch über [Obtainium](https://github.com/ImranR98/Obtainium) mit der Adresse dieses Repositorys). Ab Android 10.
+Die App zeigt die gewohnte Oberfläche und ergänzt: **eigener Dokumenten-Scanner** (Livebild mit erkanntem Blatt, löst von selbst aus, sobald das Blatt ruhig liegt, beliebig viele Seiten; ohne Google-Dienste), „Teilen → In NexoraVault ablegen“ aus jeder App (PDFs, Fotos, Office-Dateien) und Downloads in den Ordner *Download/NexoraVault*. Läuft der Server nur im Heimnetz, klappt die Verbindung nur im selben WLAN oder über VPN. Updates kommen über den Play Store.
 
 ## Scanner im Netzwerk
 
@@ -203,7 +203,7 @@ cd web && pnpm dev                               # Oberfläche mit Live-Reload (
 cargo test
 ```
 
-Android-App (`android/`, Kotlin, ohne Abhängigkeiten außer AndroidX Core): `gradle -p android assembleDebug` mit JDK 17 und Android-SDK 35. Release-APKs signiert der Release-Workflow mit dem Schlüssel aus den Secrets `ANDROID_KEYSTORE` (PKCS#12, Base64) und `ANDROID_KEYSTORE_PASSWORD`.
+Android-App (`android/`, Kotlin, ohne Abhängigkeiten außer AndroidX Core): `gradle -p android assembleDebug` mit JDK 17 und Android-SDK 36. Der Release-Workflow baut das App-Bundle für Google Play (`.aab`, Artefakt `play-bundle` am Workflow-Lauf), signiert mit dem Upload-Schlüssel aus den Secrets `ANDROID_KEYSTORE` (PKCS#12, Base64) und `ANDROID_KEYSTORE_PASSWORD`. Store-Texte und Grafiken liegen in `android/store/`.
 
 Aufbau: Rust (axum, SQLite mit FTS5) und React (Vite, Tailwind). Texterkennung über [OCRmyPDF](https://github.com/ocrmypdf/OCRmyPDF)/Tesseract, Vorschaubilder über Poppler, PDF-Anzeige mit pdf.js.
 

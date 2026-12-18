@@ -1,5 +1,6 @@
 //! NexoraVault – Dokumente, Verträge und Fristen an einem Ort. Ein Projekt von NexoraHost.
 
+mod appconnect;
 mod audit;
 mod autotitle;
 mod auth;
@@ -317,6 +318,8 @@ fn router(state: AppState) -> Router {
     let max = state.cfg.max_upload_bytes;
     let api = Router::new()
         .route("/status", get(status))
+        .route("/app/hello", get(appconnect::hello))
+        .route("/app/qr", get(appconnect::qr))
         .route("/setup", post(auth::setup))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))

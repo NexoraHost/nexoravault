@@ -1,7 +1,6 @@
 package com.nexorahost.nexoravault
 
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
@@ -54,7 +53,7 @@ import java.util.concurrent.Executors
  * Browser nicht kann – Kamera für „Scannen“, „Teilen → NexoraVault“ aus anderen Apps und
  * Downloads in den Download-Ordner.
  */
-class MainActivity : Activity() {
+class MainActivity : androidx.activity.ComponentActivity() {
     private lateinit var root: FrameLayout
     private var web: WebView? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -65,6 +64,9 @@ class MainActivity : Activity() {
     /** Über „Teilen“ empfangene Dateien, bis die Weboberfläche sie abholt (Name, Typ, Datei). */
     private val shared = mutableListOf<Triple<String, String, File>>()
 
+    /** Seiten aus dem eigenen Scanner (Foto + erkannte Ecken), bis die Scan-Seite sie abholt. */
+    private val scans = mutableListOf<Pair<File, String>>()
+
     private val prefs by lazy { getSharedPreferences("nexoravault", MODE_PRIVATE) }
     val server: String? get() = prefs.getString("server", null)
 
@@ -72,6 +74,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         root = FrameLayout(this).apply { setBackgroundColor(BG) }
         setContentView(root)
+        // Zurück-Geste (auch die „vorausschauende“ ab Android 16)
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = goBack()
+        })
         // Android 15 zeichnet bis unter Status- und Navigationsleiste: Inhalt freihalten.
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -83,12 +89,15 @@ class MainActivity : Activity() {
             }
             insets
         }
-        if (server == null) showSetup(null) else openServer(savedInstanceState)
+        if (!handleConnectLink(intent)) {
+            if (server == null) showSetup(null) else openServer(savedInstanceState)
+        }
         handleShare(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleConnectLink(intent)
         handleShare(intent)
     }
 
@@ -102,13 +111,16 @@ class MainActivity : Activity() {
         CookieManager.getInstance().flush()
     }
 
-    @Deprecated("Activity-API")
-    override fun onBackPressed() {
+    /** Zurück: erst in der Weboberfläche zurück, dann App schließen. */
+    private fun goBack() {
         val w = web
-        if (w != null && w.parent != null && w.canGoBack()) w.goBack() else @Suppress("DEPRECATION") super.onBackPressed()
+        if (w != null && w.parent != null && w.canGoBack()) w.goBack() else finish()
     }
 
     // ---------------- Server-Adresse ----------------
+
+    /** Laufende Suche im WLAN – neue Suche bricht die alte ab. */
+    @Volatile private var searchRun = 0
 
     fun showSetup(error: String?) {
         web?.let { root.removeView(it) }
@@ -126,9 +138,16 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(10))
         }
         box.addView(text("NexoraVault", 28f, Color.WHITE))
-        box.addView(text("Adresse deines NexoraVault-Servers – so wie du sie im Browser eingibst.", 15f, MUTED))
+        val searchState = text("Suche NexoraVault im WLAN …", 15f, MUTED)
+        box.addView(searchState)
+        val searchBusy = ProgressBar(this)
+        box.addView(searchBusy)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(list)
+
+        box.addView(text("Oder Adresse eingeben – so wie im Browser:", 14f, MUTED).apply { setPadding(0, dp(24), 0, dp(4)) })
         val input = EditText(this).apply {
-            hint = "z. B. https://vault.example.de oder 192.168.1.10:8090"
+            hint = "z. B. 192.168.1.10:8090 oder https://vault.example.de"
             setText(server ?: "")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
@@ -139,65 +158,150 @@ class MainActivity : Activity() {
         box.addView(input)
         val status = text(error ?: "", 14f, if (error != null) 0xFFF87171.toInt() else MUTED).apply { setPadding(0, dp(8), 0, dp(8)) }
         box.addView(status)
-        val busy = ProgressBar(this).apply { visibility = View.GONE }
         val go = Button(this).apply { this.text = "Verbinden" }
         box.addView(go)
-        box.addView(busy)
-        box.addView(text("Im Heimnetz klappt die Verbindung nur im selben WLAN oder über VPN.", 13f, MUTED).apply { setPadding(0, dp(20), 0, 0) })
+        box.addView(text("Tipp: Unter Einstellungen → Über & Update zeigt NexoraVault einen QR-Code – mit der Handy-Kamera scannen, dann verbindet sich die App von selbst.", 13f, MUTED).apply { setPadding(0, dp(20), 0, 0) })
 
-        val connect = {
-            val raw = input.text.toString().trim().trimEnd('/')
+        var typed = false
+        input.setOnKeyListener { _, _, _ -> typed = true; false }
+
+        val connect = { raw: String ->
             if (raw.isEmpty()) {
                 status.setTextColor(0xFFF87171.toInt())
                 status.text = "Bitte gib die Adresse ein."
             } else {
                 go.isEnabled = false
-                busy.visibility = View.VISIBLE
                 status.setTextColor(MUTED)
                 status.text = "Verbinde …"
                 io.execute {
                     val found = findServer(raw)
                     main.post {
                         go.isEnabled = true
-                        busy.visibility = View.GONE
                         if (found == null) {
                             status.setTextColor(0xFFF87171.toInt())
                             status.text = "Unter dieser Adresse antwortet kein NexoraVault. Stimmt die Adresse, und ist das Handy im selben Netz (oder im VPN)?"
                         } else {
-                            prefs.edit().putString("server", found).apply()
+                            remember(found)
                             openServer(null)
                         }
                     }
                 }
             }
         }
-        go.setOnClickListener { connect() }
-        input.setOnEditorActionListener { _, _, _ -> connect(); true }
-        root.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        go.setOnClickListener { connect(input.text.toString().trim().trimEnd('/')) }
+        input.setOnEditorActionListener { _, _, _ -> connect(input.text.toString().trim().trimEnd('/')); true }
+        val scroll = android.widget.ScrollView(this).apply { isFillViewport = true; addView(box) }
+        root.addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Automatisch im WLAN suchen. Genau ein Server gefunden → gleich verbinden.
+        val run = ++searchRun
+        if (Discovery.ownAddress(this) == null) {
+            searchBusy.visibility = View.GONE
+            searchState.text = "Nicht im WLAN – bitte die Adresse eingeben."
+            return
+        }
+        Thread {
+            val all = Discovery.scan(this) { f ->
+                main.post {
+                    if (run != searchRun) return@post
+                    list.addView(Button(this).apply {
+                        text = f.url.removePrefix("http://").removePrefix("https://")
+                        isAllCaps = false
+                        setOnClickListener { remember(f); searchRun++; openServer(null) }
+                    })
+                }
+            }
+            main.post {
+                if (run != searchRun) return@post
+                searchBusy.visibility = View.GONE
+                when {
+                    all.size == 1 && !typed && error == null && server == null -> {
+                        searchState.text = "Gefunden: ${all[0].url} – verbinde …"
+                        remember(all[0])
+                        openServer(null)
+                    }
+                    all.isEmpty() -> searchState.text = "Im WLAN wurde kein NexoraVault gefunden. Läuft der Server, und ist das Handy im selben Netz?"
+                    else -> searchState.text = "Gefunden – antippen zum Verbinden:"
+                }
+            }
+        }.start()
     }
 
-    /** Ohne „http(s)://“ erst HTTPS, dann HTTP probieren. Erkennt den Server an /healthz. */
-    private fun findServer(raw: String): String? {
+    /** Adresse, Kennung und Internet-Adresse des Servers merken (zum Wiederfinden). */
+    private fun remember(f: Discovery.Found) {
+        prefs.edit().putString("server", f.url).putString("server_id", f.id).putString("public_url", f.publicUrl).apply()
+    }
+
+    /** Ohne „http(s)://“ erst HTTPS, dann HTTP probieren. Erkennt den Server an /api/app/hello (ältere an /healthz). */
+    private fun findServer(raw: String): Discovery.Found? {
         val candidates = if (raw.startsWith("http://") || raw.startsWith("https://")) listOf(raw) else listOf("https://$raw", "http://$raw")
         for (c in candidates) {
+            Discovery.hello(c, 6000)?.let { return it }
             try {
                 val conn = URL("$c/healthz").openConnection() as HttpURLConnection
                 conn.connectTimeout = 6000
                 conn.readTimeout = 6000
                 val ok = conn.responseCode == 200 && conn.inputStream.use { it.readBytes().decodeToString().trim() } == "ok"
                 conn.disconnect()
-                if (ok) return c
+                if (ok) return Discovery.Found(c, "", null)
             } catch (_: Exception) {
             }
         }
         return null
     }
 
+    /** QR-Code aus den Einstellungen: nexoravault://connect?url=… */
+    private fun handleConnectLink(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        if (data.scheme != "nexoravault" || data.host != "connect") return false
+        val url = data.getQueryParameter("url")?.trim()?.trimEnd('/') ?: return false
+        intent.data = null
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) return false
+        searchRun++
+        toast("Verbinde mit $url …")
+        io.execute {
+            val found = findServer(url)
+            main.post {
+                if (found == null) showSetup("$url antwortet nicht. Ist das Handy im selben Netz wie der Server (oder im VPN)?")
+                else {
+                    remember(found)
+                    openServer(null)
+                }
+            }
+        }
+        return true
+    }
+
+    /** Server nicht erreichbar: andere IP im Heimnetz oder unterwegs die Internet-Adresse probieren. */
+    private var relocating = false
+    private fun relocate() {
+        val id = prefs.getString("server_id", null)?.takeIf { it.isNotEmpty() } ?: return
+        if (relocating) return
+        relocating = true
+        val old = server
+        io.execute {
+            val f = Discovery.relocate(this, id, prefs.getString("public_url", null))
+            main.post {
+                relocating = false
+                if (f != null && f.url != old) {
+                    remember(f)
+                    toast("Server gefunden: ${f.url}")
+                    openServer(null)
+                } else {
+                    offlineHint?.text = "Server nicht gefunden – weder im WLAN noch über das Internet."
+                }
+            }
+        }
+    }
+    private var offlineHint: TextView? = null
+
     // ---------------- Weboberfläche ----------------
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun openServer(state: Bundle?) {
         val base = server ?: return showSetup(null)
+        searchRun++
+        offlineHint = null
         root.removeAllViews()
         val w = web ?: WebView(this).also { web = it; setupWebView(it) }
         root.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -283,6 +387,9 @@ class MainActivity : Activity() {
             setTextColor(MUTED)
             setPadding(0, 0, 0, dp(20))
         })
+        offlineHint = TextView(this).apply { text = "Suche den Server …"; textSize = 14f; setTextColor(MUTED); setPadding(0, 0, 0, dp(16)) }
+        box.addView(offlineHint)
+        relocate()
         box.addView(Button(this).apply { text = "Erneut versuchen"; setOnClickListener { openServer(null) } })
         box.addView(Button(this).apply { text = "Server-Adresse ändern"; setOnClickListener { showSetup(null) } })
         root.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -335,6 +442,18 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCAN) {
+            val files = data?.getStringArrayExtra("files").orEmpty()
+            val quads = data?.getStringArrayExtra("quads").orEmpty()
+            synchronized(scans) {
+                scans.clear()
+                files.forEachIndexed { i, f -> scans.add(File(f) to (quads.getOrNull(i) ?: "")) }
+            }
+            if (resultCode == RESULT_OK && files.isNotEmpty()) {
+                web?.evaluateJavascript("window.dispatchEvent(new CustomEvent('nv-app-scan',{detail:${files.size}}))", null)
+            }
+            return
+        }
         val cb = fileCallback ?: return
         fileCallback = null
         val result: Array<Uri>? = when {
@@ -389,10 +508,23 @@ class MainActivity : Activity() {
             if (c.moveToFirst()) c.getString(0) else null
         } ?: uri.lastPathSegment
 
+    /** Eigenen Scanner öffnen (aus der Scan-Seite über `NexoraApp.scanLive()`). */
+    fun startScanner() {
+        main.post {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(this, ScanActivity::class.java), REQ_SCAN)
+        }
+    }
+
     /** Die Weboberfläche holt geteilte Dateien unter /__app_shared/<n> ab – kommt nie beim Server an. */
     private fun sharedResponse(request: WebResourceRequest): WebResourceResponse? {
         val url = request.url
         val path = url.path ?: return null
+        if (path.startsWith("/__app_scan/") && isOwn(url)) {
+            val i = path.removePrefix("/__app_scan/").toIntOrNull() ?: return null
+            val item = synchronized(scans) { scans.getOrNull(i) } ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
+            return WebResourceResponse("image/jpeg", null, 200, "OK", mapOf("x-quad" to item.second, "cache-control" to "no-store"), item.first.inputStream())
+        }
         if (!path.startsWith("/__app_shared/") || !isOwn(url)) return null
         val i = path.removePrefix("/__app_shared/").toIntOrNull() ?: return null
         val item = synchronized(shared) { shared.getOrNull(i) } ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
@@ -462,6 +594,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_CAMERA = 1
         private const val REQ_FILES = 2
+        private const val REQ_SCAN = 3
         private val BG = 0xFF0C0D10.toInt()
         private val MUTED = 0xFF9CA3AF.toInt()
     }

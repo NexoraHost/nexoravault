@@ -71,7 +71,7 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.10.2"
+          gradle-version: "8.14.3"
       - name: Android-App (signiert)
         env:
           ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
@@ -82,17 +82,21 @@ jobs:
           [ -n "$ANDROID_KEYSTORE" ] || { echo "Secret ANDROID_KEYSTORE fehlt"; exit 1; }
           export NV_KEYSTORE="$RUNNER_TEMP/nexoravault.p12"
           echo "$ANDROID_KEYSTORE" | base64 -d > "$NV_KEYSTORE"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" >/dev/null
           v="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          gradle -p android --no-daemon assembleRelease -PvaultVersion="$v"
+          gradle -p android --no-daemon bundleRelease assembleRelease -PvaultVersion="$v"
           rm -f "$NV_KEYSTORE"
           apk=android/app/build/outputs/apk/release/app-release.apk
-          signer="$("$ANDROID_HOME"/build-tools/35.0.0/apksigner verify --print-certs "$apk" | grep -m1 'SHA-256 digest' | awk '{print $NF}')"
-          [ "$signer" = "$CERT_SHA256" ] || { echo "APK ist mit falschem Schlüssel signiert: $signer"; exit 1; }
-          mkdir -p out && cp "$apk" out/nexoravault.apk
+          signer="$("$ANDROID_HOME"/build-tools/36.0.0/apksigner verify --print-certs "$apk" | grep -m1 'SHA-256 digest' | awk '{print $NF}')"
+          [ "$signer" = "$CERT_SHA256" ] || { echo "App ist mit falschem Schlüssel signiert: $signer"; exit 1; }
+          mkdir -p play && cp android/app/build/outputs/bundle/release/app-release.aab "play/nexoravault-$v.aab"
+      # Die Handy-App gibt es nur über Google Play: das Bundle (.aab) zum Hochladen in der
+      # Play Console liegt hier am Workflow-Lauf, nicht öffentlich im Release.
       - uses: actions/upload-artifact@v4
         with:
-          name: build-android
-          path: out/
+          name: play-bundle
+          path: play/
+          retention-days: 90
 
   publish:
     needs: [build, android]
@@ -108,10 +112,7 @@ jobs:
       - name: Prüfsummen und Installer
         run: |
           cp scripts/install.sh out/
-          # Upload mit nur einem Ordner speichert ohne „out/“ – APK zurücklegen
-          [ -f nexoravault.apk ] && mv nexoravault.apk out/
-          [ -f out/nexoravault.apk ] || { echo "nexoravault.apk fehlt"; exit 1; }
-          (cd out && sha256sum *.tar.gz *.apk install.sh > SHA256SUMS && cat SHA256SUMS)
+          (cd out && sha256sum *.tar.gz install.sh > SHA256SUMS && cat SHA256SUMS)
           chmod +x dist/*/nexoravault
       - name: Release-Notizen aus den Commits
         run: |
@@ -125,7 +126,7 @@ jobs:
             echo
             echo "**Installieren / Update:** \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sudo bash\`"
             echo
-            echo "**Android-App:** \`nexoravault.apk\` herunterladen und auf dem Handy öffnen / download and open on your phone"
+            echo "**Android-App:** [Google Play](https://play.google.com/store/apps/details?id=com.nexorahost.nexoravault) (erscheint in Kürze)"
             echo
             echo "**Docker:** \`ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}\`"
           } > notes.md

@@ -1,0 +1,30 @@
+NexoraVault is the companion app for your own NexoraVault server: scan letters, search your documents and never miss a cancellation deadline again. Your documents stay on your server at home, not in someone else's cloud.
+
+Important: the app needs a NexoraVault server. You run it yourself, free and open source, e.g. with Docker on a NAS or home server. Setup: github.com/NexoraHost/nexoravault
+(The interface is currently in German.)
+
+SCAN LIKE A DOCUMENT SCANNER
+• Live camera view with the detected page
+• Captures automatically as soon as the page is steady – just place one page after another
+• Straightening, brightening, filters: document / colour / black & white
+• Multiple pages become one PDF
+• No Google services required, photos only go to your own server
+
+CONNECT WITHOUT TYPING
+• Finds your server on your Wi-Fi automatically
+• Or scan the QR code from the settings with your camera
+• New IP address at home? The app finds the server again
+• On the go via your HTTPS address
+
+SHARE AND DOWNLOAD
+• "Share → Save to NexoraVault" from any app: PDFs, photos, office files
+• Downloads go to Download/NexoraVault
+• PDF preview with zoom (pinch or double tap)
+
+WHAT YOUR SERVER DOES
+• OCR, full-text search, automatic titles
+• Contracts with term and notice period, e-mail reminders
+• Detects amounts, due dates, IBAN, duplicates
+• Encrypted storage, family/team with spaces and permissions
+
+No ads, no tracking, no account with us. Open source (AGPL-3.0).

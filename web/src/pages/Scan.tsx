@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, Camera, Check, FileUp, ImagePlus, Maximize, RotateC
 import { useApp } from '../app'
 import { findPaper, flatten, loadPhoto, makePdf, rotate, toJpeg, type Filter, type Quad } from '../scan'
 import { Button, Card, cx, Field, Input, PageHeader, Select, Spinner, useToast } from '../ui'
+import { nativeApp } from '../native'
 
 type Page = { id: number; canvas: HTMLCanvasElement; url: string }
 type Edit = { photo: HTMLCanvasElement; preview: string; quad: Quad; found: boolean }
@@ -82,6 +83,52 @@ export default function Scan() {
     })()
   }, [queue, edit, busy, toast])
 
+  // Android-App: eigener Scanner mit Livebild. Fotos + erkannte Ecken holen, gleich gerade ziehen.
+  const live = typeof nativeApp?.scanLive === 'function'
+  const filterRef = useRef(filter)
+  filterRef.current = filter
+  useEffect(() => {
+    if (!live) return
+    const onScan = (e: Event) => {
+      const n = Number((e as CustomEvent).detail) || 0
+      if (!n) return
+      setBusy('Seiten übernehmen …')
+      ;(async () => {
+        const manual: File[] = []
+        const added: Page[] = []
+        for (let i = 0; i < n; i++) {
+          try {
+            const r = await fetch(`/__app_scan/${i}`, { cache: 'no-store' })
+            if (!r.ok) continue
+            const blob = await r.blob()
+            const nums = (r.headers.get('x-quad') || '').split(',').map(Number).filter((x) => Number.isFinite(x))
+            if (nums.length !== 8) {
+              manual.push(new File([blob], `seite-${i + 1}.jpg`, { type: 'image/jpeg' }))
+              continue
+            }
+            const photo = await loadPhoto(blob)
+            const quad = [0, 1, 2, 3].map((k) => ({ x: nums[k * 2] * photo.width, y: nums[k * 2 + 1] * photo.height })) as Quad
+            const canvas = flatten(photo, quad, filterRef.current)
+            added.push({ id: ++seq, canvas, url: thumb(canvas) })
+          } catch {
+            /* Seite überspringen */
+          }
+        }
+        setPages((p) => [...p, ...added])
+        // Ohne erkanntes Blatt: wie bisher Ecken selbst ziehen
+        if (manual.length) setQueue((q) => [...q, ...manual])
+        setBusy('')
+      })()
+    }
+    window.addEventListener('nv-app-scan', onScan)
+    return () => window.removeEventListener('nv-app-scan', onScan)
+  }, [live])
+  // Scannen-Knopf in der App: Kamera gleich öffnen
+  useEffect(() => {
+    if (live) nativeApp?.scanLive?.()
+  }, [live])
+  const shoot = () => (live ? nativeApp?.scanLive?.() : camRef.current?.click())
+
   const pick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/'))
     e.target.value = ''
@@ -147,7 +194,7 @@ export default function Scan() {
 
   if (edit) return <Cropper edit={edit} setEdit={setEdit} filter={filter} setFilter={setFilter} busy={busy} onAccept={accept} onRetake={() => {
     setEdit(null)
-    camRef.current?.click()
+    shoot()
   }} inputs={<Inputs camRef={camRef} galRef={galRef} pick={pick} />} />
 
   return (
@@ -158,7 +205,7 @@ export default function Scan() {
         <Card>
           <div className="space-y-4 p-5">
             <div className="grid grid-cols-2 gap-2">
-              <Button className="py-4" icon={<Camera className="size-5" />} onClick={() => camRef.current?.click()} disabled={!!busy}>
+              <Button className="py-4" icon={<Camera className="size-5" />} onClick={shoot} disabled={!!busy}>
                 {pages.length ? "Nächste Seite" : "Fotografieren"}
               </Button>
               <Button variant="secondary" className="py-4" icon={<ImagePlus className="size-5" />} onClick={() => galRef.current?.click()} disabled={!!busy}>
@@ -173,6 +220,7 @@ export default function Scan() {
             {pages.length === 0 && !busy && (
               <ul className="list-disc space-y-1 pl-5 text-xs text-muted">
                 <li>Blatt auf einen dunklen Untergrund legen, ganz im Bild, möglichst ohne Schatten.</li>
+                {live && <li>Die Kamera löst von selbst aus, sobald das Blatt ruhig liegt – einfach Seite für Seite auflegen.</li>}
                 <li>Mehrere Seiten nacheinander fotografieren – sie werden zu einem PDF.</li>
                 <li>Die Schrift wird danach auf dem Server erkannt (durchsuchbar).</li>
               </ul>

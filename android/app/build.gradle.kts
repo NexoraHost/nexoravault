@@ -9,13 +9,13 @@ val vaultCode = vaultVersion.split(".").map { it.toIntOrNull() ?: 0 }.let { (a, 
 
 android {
     namespace = "com.nexorahost.nexoravault"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.nexorahost.nexoravault"
         minSdk = 29
-        targetSdk = 35
+        targetSdk = 36
         versionCode = vaultCode
         versionName = vaultVersion
     }
@@ -59,4 +59,10 @@ android {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    implementation("androidx.activity:activity:1.9.3")
+    // Kamera für den eigenen Scanner (keine Google-Dienste nötig)
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
+    testImplementation("junit:junit:4.13.2")
 }
