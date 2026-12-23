@@ -126,7 +126,7 @@ pub struct SmtpBody {
     from: String,
 }
 
-pub async fn put_settings(State(state): State<AppState>, _a: AdminUser, Json(b): Json<SmtpBody>) -> ApiResult<Json<Value>> {
+pub async fn put_settings(State(state): State<AppState>, AdminUser(admin): AdminUser, Json(b): Json<SmtpBody>) -> ApiResult<Json<Value>> {
     if !["starttls", "tls", "none"].contains(&b.security.as_str()) {
         return Err(bad("Unbekannte Verschlüsselung"));
     }
@@ -134,7 +134,13 @@ pub async fn put_settings(State(state): State<AppState>, _a: AdminUser, Json(b):
         return Err(bad("Absenderadresse ungültig, z. B. NexoraVault <fristen@example.com>"));
     }
     let old: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'smtp'").fetch_optional(&state.db).await?;
-    let old_pw = old.and_then(|r| serde_json::from_str::<Smtp>(&r).ok()).map(|s| s.password).unwrap_or_default();
+    let old = old.and_then(|r| serde_json::from_str::<Smtp>(&r).ok()).unwrap_or_default();
+    // Das gespeicherte Passwort geht nur an den Server, für den es eingegeben wurde
+    let moved = old.host != b.host.trim() || old.port != b.port || old.security != b.security || old.username != b.username.trim();
+    let old_pw = old.password;
+    if moved && !old_pw.is_empty() && !b.host.trim().is_empty() && !b.username.trim().is_empty() && b.password.as_deref().is_none_or(str::is_empty) {
+        return Err(bad("Server oder Benutzername geändert – gib zur Sicherheit das Passwort noch einmal ein."));
+    }
     let password = match b.password.filter(|p| !p.is_empty()) {
         Some(p) => state.vault.encrypt_str(&p)?,
         None => old_pw,
@@ -144,6 +150,7 @@ pub async fn put_settings(State(state): State<AppState>, _a: AdminUser, Json(b):
         .bind(serde_json::to_string(&s).map_err(anyhow::Error::from)?)
         .execute(&state.db)
         .await?;
+    crate::audit::log(&state.db, Some(&admin.id), None, "settings.mail", "", &s.host).await;
     Ok(Json(json!({"ok": true})))
 }
 

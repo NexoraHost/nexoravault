@@ -1,3 +1,4 @@
+import { copyText } from '../clipboard'
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
@@ -15,6 +16,7 @@ import {
   ListPlus,
   Mail,
   Link2,
+  FileSignature,
   Moon,
   MoreHorizontal,
   Network,
@@ -34,6 +36,7 @@ import {
 import { invalidateMeta, useApp, useMeta } from "../app";
 import { fmtDate, fmtDateTime, fmtMoney, fmtSize } from "../format";
 import { ocrPlan, useFeatures } from "../features";
+import SignDialog from "../components/SignDialog";
 
 /** Erkannte Fristarten: Beschriftung, Knopf und Art der Frist */
 const DUE: Record<string, { label: string; button: string; title: string; kind: Deadline["kind"] }> = {
@@ -111,7 +114,7 @@ export default function DocumentView() {
   >("details");
   const [deadline, setDeadline] = useState<Partial<Deadline> | null>(null);
   const [values, setValues] = useState<FieldValue[]>([]);
-  const [modal, setModal] = useState<"" | "send" | "pages" | "field" | "share">("");
+  const [modal, setModal] = useState<"" | "send" | "pages" | "field" | "share" | "sign">("");
   const { meta, reload: reloadMeta } = useMeta(data?.document.space_id);
   const { fields, reload: reloadFields } = useFields(data?.document.space_id);
   const feats = useFeatures();
@@ -381,6 +384,7 @@ export default function DocumentView() {
                   icon={<FilePenLine className="size-4" />}
                   disabled={
                     !canEdit ||
+                    doc.source === "signed" ||
                     doc.mime !== "application/pdf" ||
                     processing === true
                   }
@@ -454,6 +458,16 @@ export default function DocumentView() {
                 >
                   Teilen-Link
                 </MenuItem>
+                {feats?.features.sign && (
+                  <MenuItem
+                    icon={<FileSignature className="size-4" />}
+                    disabled={!canEdit || doc.mime !== "application/pdf" || doc.source === "signed"}
+                    onClick={() => (close(), setModal("sign"))}
+                    hint={doc.source === "signed" ? "Schon unterschrieben" : "Empfänger unterschreiben direkt am Handy"}
+                  >
+                    Unterschreiben lassen
+                  </MenuItem>
+                )}
                 {"share" in navigator && (
                   <MenuItem
                     icon={<ExternalLink className="size-4" />}
@@ -790,9 +804,8 @@ export default function DocumentView() {
                         variant="ghost"
                         icon={<Copy className="size-4" />}
                         onClick={() =>
-                          navigator.clipboard
-                            .writeText(doc.content)
-                            .then(() => toast.ok("Text kopiert"))
+                          copyText(doc.content)
+                            .then(() => toast.ok("Text kopiert")).catch(toast.error)
                         }
                       >
                         Kopieren
@@ -979,6 +992,11 @@ export default function DocumentView() {
           )}
         </div>
       </div>
+      <SignDialog
+        doc={modal === "sign" ? { id: doc.id, title: doc.title } : null}
+        onClose={() => setModal("")}
+        onSent={(id) => nav(`/contracts/signatures?id=${id}`)}
+      />
       <ShareDialog
         open={modal === "share"}
         onClose={() => setModal("")}
@@ -1064,9 +1082,8 @@ function Recognized({
         className="inline-flex items-center gap-1 font-mono hover:text-accent"
         title="Kopieren"
         onClick={() =>
-          navigator.clipboard
-            .writeText(ex.iban!.replace(/ /g, ""))
-            .then(() => toast.ok("IBAN kopiert"))
+          copyText(ex.iban!.replace(/ /g, ""))
+            .then(() => toast.ok("IBAN kopiert")).catch(toast.error)
         }
       >
         {ex.iban} <Copy className="size-3" />

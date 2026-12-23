@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router'
 import { Handshake, Plus } from 'lucide-react'
 import { api, type Contract } from '../api'
 import { useApp } from '../app'
+import ContractTabs from '../components/ContractTabs'
 import { CATEGORIES, daysUntil, fmtDate, fmtMoney, INTERVALS, relDays } from '../format'
 import { Badge, Button, Card, cx, Empty, Loading, PageHeader, useToast } from '../ui'
 
@@ -69,6 +70,7 @@ export default function Contracts() {
           )
         }
       />
+      <ContractTabs />
       {list.length === 0 ? (
         <Card>
           <Empty

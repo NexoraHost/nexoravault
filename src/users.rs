@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 pub struct Me {
     #[serde(flatten)]
     user: CurrentUser,
+    two_factor: bool,
     has_calendar: bool,
     /// Kalender-Abo: seit wann, wann zuletzt abgerufen, von welcher App
     calendar: Option<CalendarStatus>,
@@ -34,7 +35,8 @@ pub async fn me(State(state): State<AppState>, user: CurrentUser) -> ApiResult<J
             .bind(&user.id)
             .fetch_optional(&state.db)
             .await?;
-    Ok(Json(Me { user, has_calendar: calendar.is_some(), calendar }))
+    let two_factor = crate::twofa::enabled(&state, &user.id).await?;
+    Ok(Json(Me { user, two_factor, has_calendar: calendar.is_some(), calendar }))
 }
 
 #[derive(Deserialize)]
@@ -49,6 +51,9 @@ pub struct MeBody {
 pub async fn update_me(State(state): State<AppState>, user: CurrentUser, Json(b): Json<MeBody>) -> ApiResult<Json<Value>> {
     if b.display_name.len() > 64 || b.email.len() > 200 || b.full_name.len() > 120 || b.address.len() > 500 {
         return Err(bad("Eingabe zu lang"));
+    }
+    if [&b.display_name, &b.full_name, &b.email].iter().any(|s| s.trim().chars().any(char::is_control)) {
+        return Err(bad("Name und E-Mail dürfen keine Zeilenumbrüche enthalten"));
     }
     if !b.email.is_empty() && !b.email.contains('@') {
         return Err(bad("Ungültige E-Mail-Adresse"));
@@ -75,12 +80,12 @@ pub struct PasswordBody {
 pub async fn change_password(State(state): State<AppState>, user: CurrentUser, headers: axum::http::HeaderMap, Json(b): Json<PasswordBody>) -> ApiResult<Json<Value>> {
     // Auch mit fremder Sitzung (offenes Gerät) soll niemand das Passwort durchprobieren können
     let key = format!("pw:{}", user.id);
-    crate::auth::check_attempts(&state, &key).await?;
+    crate::auth::reserve_attempt(&state, &key).await?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
     if !crate::auth::verify_password_async(&b.current, &hash).await {
-        crate::auth::note_failure(&state, &key).await;
         return Err(bad("Das aktuelle Passwort stimmt nicht"));
     }
+    crate::auth::release_attempt(&state, &key).await;
     validate_password(&b.new)?;
     sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&b.new)?).bind(&user.id).execute(&state.db).await?;
     // Alle anderen Anmeldungen beenden (falls das alte Passwort oder ein Gerät in falsche Hände kam)
@@ -137,10 +142,11 @@ pub struct UserRow {
     is_admin: bool,
     disabled: bool,
     created_at: String,
+    two_factor: bool,
 }
 
 pub async fn list(State(state): State<AppState>, _a: AdminUser) -> ApiResult<Json<Vec<UserRow>>> {
-    let rows = sqlx::query_as("SELECT id, username, email, display_name, is_admin, disabled, created_at FROM users ORDER BY username").fetch_all(&state.db).await?;
+    let rows = sqlx::query_as("SELECT id, username, email, display_name, is_admin, disabled, created_at, totp_enabled AS two_factor FROM users ORDER BY username").fetch_all(&state.db).await?;
     Ok(Json(rows))
 }
 
@@ -158,8 +164,9 @@ pub struct CreateBody {
     is_admin: bool,
 }
 
-pub async fn create(State(state): State<AppState>, _a: AdminUser, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
+pub async fn create(State(state): State<AppState>, AdminUser(admin): AdminUser, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
     let id = create_user(&state, b.username.trim(), &b.email, &b.password, b.is_admin).await?;
+    crate::audit::log(&state.db, Some(&admin.id), None, "user.create", &id, if b.is_admin { "Administrator" } else { "" }).await;
     Ok(Json(json!({"id": id})))
 }
 
@@ -168,18 +175,30 @@ pub struct UpdateBody {
     is_admin: bool,
     disabled: bool,
     password: Option<String>,
+    /// Handy verloren: Zwei-Faktor-Anmeldung dieses Kontos abschalten
+    #[serde(default)]
+    reset_two_factor: bool,
 }
 
 pub async fn update(State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>, Json(b): Json<UpdateBody>) -> ApiResult<Json<Value>> {
     if id == admin.id && (!b.is_admin || b.disabled) {
         return Err(bad("Du kannst dir die eigenen Adminrechte nicht entziehen"));
     }
+    let password = b.password.filter(|p| !p.is_empty());
+    if let Some(pw) = &password {
+        validate_password(pw)?;
+    }
     let n = sqlx::query("UPDATE users SET is_admin = ?, disabled = ? WHERE id = ?").bind(b.is_admin).bind(b.disabled).bind(&id).execute(&state.db).await?.rows_affected();
     if n == 0 {
         return Err(ApiError::NotFound);
     }
-    if let Some(pw) = b.password.filter(|p| !p.is_empty()) {
-        validate_password(&pw)?;
+    if b.reset_two_factor {
+        crate::twofa::clear(&state, &id).await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
+    }
+    let detail = format!("Admin: {}, gesperrt: {}, Passwort neu: {}, 2FA zurückgesetzt: {}", b.is_admin, b.disabled, password.is_some(), b.reset_two_factor);
+    crate::audit::log(&state.db, Some(&admin.id), None, "user.update", &id, &detail).await;
+    if let Some(pw) = password {
         sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&pw)?).bind(&id).execute(&state.db).await?;
         sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
     }
@@ -216,6 +235,7 @@ pub async fn delete(State(state): State<AppState>, AdminUser(admin): AdminUser, 
     }
     sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;
+    crate::audit::log(&state.db, Some(&admin.id), None, "user.delete", &id, "").await;
     // Suchindex der mitgelöschten Dokumente entfernen (DSGVO: wirklich weg)
     crate::documents::unindex_orphans(&state.db).await?;
     crate::storage::collect_garbage(&state).await;

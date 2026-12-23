@@ -161,7 +161,7 @@ pub struct PagesBody {
     delete: Vec<u32>,
 }
 
-fn edit_pdf(data: &[u8], rotate: &BTreeMap<u32, i64>, delete: &[u32]) -> anyhow::Result<Vec<u8>> {
+pub fn edit_pdf(data: &[u8], rotate: &BTreeMap<u32, i64>, delete: &[u32]) -> anyhow::Result<Vec<u8>> {
     use lopdf::{Document, Object};
     let mut doc = Document::load_mem(data)?;
     anyhow::ensure!(!doc.is_encrypted(), "Das PDF ist passwortgeschützt");
@@ -215,12 +215,16 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     if mime != "application/pdf" {
         return Err(bad("Seiten bearbeiten geht nur bei PDFs"));
     }
+    let sealed: bool = sqlx::query_scalar("SELECT source = 'signed' FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
+    if sealed {
+        return Err(bad("Dieses Dokument ist unterschrieben und versiegelt – eine Änderung würde das Siegel ungültig machen."));
+    }
     if status == "processing" || status == "pending" {
         return Err(bad("Das Dokument wird gerade gelesen – bitte kurz warten"));
     }
     let original = storage::read(&state, &id, Variant::Original).await?;
-    let (rotate, delete) = (b.rotate.clone(), b.delete.clone());
-    let edited = tokio::task::spawn_blocking(move || edit_pdf(&original, &rotate, &delete)).await.map_err(|e| anyhow::anyhow!("{e}"))?.map_err(|e| {
+    let job = |delete: Vec<u32>| serde_json::to_vec(&crate::signpdf::Edit { rotate: b.rotate.clone(), delete }).unwrap_or_default();
+    let edited = crate::process::pdf_helper("edit", &original, &job(b.delete.clone())).await.map_err(|e| {
         tracing::warn!("PDF bearbeiten {id}: {e}");
         bad("Die Seiten konnten nicht geändert werden – das PDF ist ungewöhnlich aufgebaut oder beschädigt.")
     })?;
@@ -228,9 +232,8 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     let mut keep_archive = has_archive && b.delete.is_empty();
     let archive = if keep_archive {
         let a = storage::read(&state, &id, Variant::Archive).await?;
-        let rotate = b.rotate.clone();
-        match tokio::task::spawn_blocking(move || edit_pdf(&a, &rotate, &[])).await {
-            Ok(Ok(v)) => Some(v),
+        match crate::process::pdf_helper("edit", &a, &job(vec![])).await {
+            Ok(v) => Some(v),
             _ => {
                 keep_archive = false;
                 None

@@ -218,6 +218,13 @@ async fn own_account(state: &AppState, user: &CurrentUser, id: &str) -> ApiResul
 pub async fn update_account(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<AccountBody>) -> ApiResult<Json<Value>> {
     own_account(&state, &user, &id).await?;
     check_account(&b)?;
+    // Anderer Server oder Benutzer: Passwort neu eingeben. Sonst könnte jemand mit einer fremden
+    // Sitzung das gespeicherte Passwort an einen eigenen Server schicken lassen.
+    let old = load_account(&state, &id).await?;
+    let moved = old.host != b.host.trim() || old.port != b.port as i64 || old.security != b.security || old.username != b.username.trim();
+    if moved && b.password.as_deref().is_none_or(str::is_empty) {
+        return Err(bad("Server oder Benutzername geändert – gib zur Sicherheit das Passwort des Postfachs noch einmal ein."));
+    }
     sqlx::query("UPDATE mail_accounts SET name = ?, host = ?, port = ?, security = ?, username = ?, enabled = ?, interval_min = ?, last_error = '' WHERE id = ?")
         .bind(b.name.trim())
         .bind(b.host.trim())
@@ -355,7 +362,9 @@ async fn preview_in(s: &mut Imap, rule: &Rule) -> anyhow::Result<Value> {
             let r2 = rule.clone();
             match tokio::task::spawn_blocking(move || parse_items(&r2, &raw)).await? {
                 Ok(None) => entry["reason"] = json!("Text passt nicht"),
-                Ok(Some((items, ..))) if items.is_empty() => entry["reason"] = json!("keine passenden Anhänge"),
+                Ok(Some((items, .., skipped))) if items.is_empty() => {
+                    entry["reason"] = json!(if skipped.is_empty() { "keine passenden Anhänge".to_string() } else { format!("nicht übernommen: {}", skipped.join(", ")) })
+                }
                 Ok(Some((items, ..))) => {
                     would += 1;
                     docs += items.len();
@@ -949,6 +958,31 @@ struct Item {
     title: String,
 }
 
+/// Kopfzeilen und Größe einer E-Mail; `None` = gibt es nicht mehr
+async fn fetch_header(s: &mut Imap, uid: u32) -> anyhow::Result<Option<(Vec<u8>, u32)>> {
+    let mut stream = s.uid_fetch(uid.to_string(), "(UID RFC822.SIZE BODY.PEEK[HEADER])").await?;
+    let mut found = None;
+    while let Some(f) = stream.next().await {
+        let f = f?;
+        if f.uid == Some(uid) || found.is_none() {
+            found = Some((f.header().map(<[u8]>::to_vec).unwrap_or_default(), f.size.unwrap_or(0)));
+        }
+    }
+    Ok(found)
+}
+
+/// Ganze E-Mail (höchstens 50 MB), ohne sie als gelesen zu markieren
+async fn fetch_body(s: &mut Imap, uid: u32) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut stream = s.uid_fetch(uid.to_string(), BODY_LIMITED.as_str()).await?;
+    let mut raw = None;
+    while let Some(f) = stream.next().await {
+        if let Some(b) = f?.body() {
+            raw = Some(b.to_vec());
+        }
+    }
+    Ok(raw)
+}
+
 async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) -> anyhow::Result<()> {
     // Darf der Besitzer des Postfachs in diesem Bereich (noch) ablegen?
     let role: Option<String> = sqlx::query_scalar("SELECT role FROM space_members WHERE space_id = ? AND user_id = ?").bind(&rule.space_id).bind(&acc.user_id).fetch_optional(&state.db).await?;
@@ -985,18 +1019,14 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
     for uid in todo {
         let key = format!("{prefix}{uid}");
         // 1. Nur Kopfzeilen und Größe
-        let (header, size) = {
-            let mut stream = s.uid_fetch(uid.to_string(), "(UID RFC822.SIZE BODY.PEEK[HEADER])").await?;
-            let mut found = None;
-            while let Some(f) = stream.next().await {
-                let f = f?;
-                if f.uid == Some(uid) || found.is_none() {
-                    found = Some((f.header().map(<[u8]>::to_vec).unwrap_or_default(), f.size.unwrap_or(0)));
-                }
-            }
-            match found {
-                Some(x) => x,
-                None => continue, // inzwischen gelöscht
+        let (header, size) = match fetch_header(s, uid).await {
+            Ok(Some(x)) => x,
+            Ok(None) => continue, // inzwischen gelöscht
+            Err(e) => {
+                // Eine E-Mail, die der Server nicht richtig ausliefert, darf nicht jeden Abruf
+                // blockieren: Fehlversuch merken – nach dreien wird sie übersprungen.
+                record(state, &acc.id, &rule.id, &key, "(nicht lesbar)", "", "failed", 0, "Der Mailserver liefert diese E-Mail nicht richtig aus.").await?;
+                return Err(e);
             }
         };
         let head = MessageParser::default().parse_headers(&header);
@@ -1014,18 +1044,12 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
         }
         // 2. Ganze E-Mail (ohne sie als gelesen zu markieren)
         let _slot = BODY_SLOTS.acquire().await?;
-        let raw = {
-            let mut stream = s.uid_fetch(uid.to_string(), BODY_LIMITED.as_str()).await?;
-            let mut raw = None;
-            while let Some(f) = stream.next().await {
-                let f = f?;
-                if let Some(b) = f.body() {
-                    raw = Some(b.to_vec());
-                }
-            }
-            match raw {
-                Some(r) => r,
-                None => continue,
+        let raw = match fetch_body(s, uid).await {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                record(state, &acc.id, &rule.id, &key, &subject, &from, "failed", 0, "Der Mailserver liefert diese E-Mail nicht richtig aus.").await?;
+                return Err(e);
             }
         };
         if raw.len() > MAX_MAIL_BYTES as usize {
@@ -1033,28 +1057,137 @@ async fn run_rule(state: &AppState, s: &mut Imap, acc: &Account, rule: &Rule) ->
             sqlx::query("UPDATE mail_processed SET attempts = 3 WHERE account_id = ? AND rule_id = ? AND msg_key = ?").bind(&acc.id).bind(&rule.id).bind(&key).execute(&state.db).await?;
             continue;
         }
+        // Versuch VOR dem Zerlegen merken: Sollte eine E-Mail den Dienst zum Absturz bringen, wird sie
+        // nach drei Versuchen übersprungen, statt ihn nach jedem Neustart wieder abzuschießen.
+        record(state, &acc.id, &rule.id, &key, &subject, &from, "failed", 0, "Verarbeitung abgebrochen").await?;
         let outcome = consume(state, acc, rule, &tags, &raw).await;
         match outcome {
             Ok(None) => {
                 record(state, &acc.id, &rule.id, &key, &subject, &from, "skipped", 0, "").await?;
             }
-            Ok(Some((n, note))) => {
-                record(state, &acc.id, &rule.id, &key, &subject, &from, "done", n, &note).await?;
-                if n > 0 {
+            Ok(Some(o)) => {
+                record(state, &acc.id, &rule.id, &key, &subject, &from, "done", o.created, &o.note()).await?;
+                // Auch wenn alles schon da war (z. B. nach einem Abbruch), gehört die E-Mail aufgeräumt.
+                // Gelöscht wird sie aber nie, solange ein Anhang nicht übernommen werden konnte.
+                let lossy = rule.action == "delete" && !o.skipped.is_empty();
+                if o.created + o.duplicates > 0 && !lossy {
                     if let Err(e) = after(s, rule, uid).await {
                         tracing::warn!("E-Mail-Import: Aktion nach dem Abholen fehlgeschlagen: {e:#}");
                     }
                 }
             }
             Err(e) => {
-                record(state, &acc.id, &rule.id, &key, &subject, &from, "failed", 0, &item_plain(&e)).await?;
+                // (der Versuch ist oben schon gezählt)
+                sqlx::query("UPDATE mail_processed SET error = ? WHERE account_id = ? AND rule_id = ? AND msg_key = ?").bind(item_plain(&e)).bind(&acc.id).bind(&rule.id).bind(&key).execute(&state.db).await?;
             }
         }
     }
     Ok(())
 }
 
-type Parsed = (Vec<Item>, String, String, Option<String>);
+/// (Dokumente, Hinweis, Absender, Absendername, nicht übernommene Anhänge)
+type Parsed = (Vec<Item>, String, String, Option<String>, Vec<String>);
+
+/// Was eine einzelne E-Mail höchstens ergeben darf – für alle Anhänge, ZIPs und weitergeleiteten
+/// E-Mails zusammen. Sonst würden viele kleine ZIPs den Arbeitsspeicher füllen.
+struct Budget {
+    files: usize,
+    bytes: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget { files: 100, bytes: 100 * 1024 * 1024 }
+    }
+}
+
+/// Anhänge einsammeln – auch aus weitergeleiteten E-Mails („als Anhang weiterleiten“) und ZIPs.
+/// Was nicht übernommen wird, landet mit Grund in `skipped`, damit nichts still verloren geht.
+fn collect_attachments(msg: &mail_parser::Message, rule: &Rule, depth: usize, left: &mut Budget, items: &mut Vec<Item>, skipped: &mut Vec<String>) {
+    for part in msg.attachments() {
+        if let Some(inner) = part.message() {
+            if depth < 4 {
+                collect_attachments(inner, rule, depth + 1, left, items, skipped);
+            } else {
+                skipped.push("weitergeleitete E-Mail (zu tief verschachtelt)".into());
+            }
+            continue;
+        }
+        if left.files == 0 {
+            if !skipped.iter().any(|s| s == TOO_MANY) {
+                skipped.push(TOO_MANY.into());
+            }
+            return;
+        }
+        let data = part.contents();
+        // Manche Programme schicken PDFs ohne Dateinamen
+        let name = match part.attachment_name() {
+            Some(n) => crate::documents::clean_filename(n),
+            None if data.starts_with(b"%PDF") => "Anhang.pdf".into(),
+            None => continue, // eingebettete Bilder, Textteile
+        };
+        if data.starts_with(b"PK") && name.to_lowercase().ends_with(".zip") {
+            match unzip(data, left) {
+                Ok(files) => files.into_iter().for_each(|(n, d)| take(rule, n, d, items, skipped)),
+                Err(e) => skipped.push(format!("{name} ({e})")),
+            }
+        } else {
+            left.files -= 1;
+            take(rule, name, data.to_vec(), items, skipped);
+        }
+    }
+}
+
+const TOO_MANY: &str = "weitere Anhänge (höchstens 100 Dateien je E-Mail)";
+
+/// Einen Anhang übernehmen, wenn Typ und Name zur Regel passen
+fn take(rule: &Rule, name: String, data: Vec<u8>, items: &mut Vec<Item>, skipped: &mut Vec<String>) {
+    let mime = guess_mime(&name, &data);
+    let explicit = !rule.filter_filename.trim().is_empty();
+    if !consumable(&mime) {
+        // Signaturen, Visitenkarten und Termine sind keine Dokumente – darüber nicht meckern
+        if !["p7s", "asc", "vcf", "ics", "gif", "svg", "htm", "html"].iter().any(|e| name.to_lowercase().ends_with(&format!(".{e}"))) {
+            skipped.push(format!("{name} (Dateityp nicht unterstützt)"));
+        }
+    } else if !type_allowed(&rule.file_types, &mime) || !glob_any(&rule.filter_filename, &name) || (mime.starts_with("image/") && data.len() < MIN_IMAGE_BYTES && !explicit) {
+        // von der Regel ausgeschlossen, oder Logo/Signaturbild
+    } else {
+        items.push(Item { name, data, title: String::new() });
+    }
+}
+
+/// Dateien aus einem ZIP-Anhang: nur im Speicher, mit festen Grenzen (gegen „ZIP-Bomben“).
+fn unzip(data: &[u8], left: &mut Budget) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).map_err(|_| "ZIP nicht lesbar")?;
+    if zip.len() > left.files {
+        return Err("zu viele Dateien");
+    }
+    left.files -= zip.len();
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let f = zip.by_index(i).map_err(|_| "ZIP mit Passwort oder beschädigt")?;
+        let name = f.name().map_err(|_| "ZIP mit ungültigen Dateinamen")?.to_string();
+        if f.is_dir() || name.starts_with("__MACOSX/") {
+            continue;
+        }
+        let name = crate::documents::clean_filename(&name);
+        let mut buf = Vec::new();
+        // Die angegebene Größe kann gelogen sein: beim Auspacken selbst begrenzen
+        let ok = f.take(left.bytes + 1).read_to_end(&mut buf).is_ok();
+        // Auch Fehlgeschlagenes zählt: Ein Budget, das leer ist, bleibt leer
+        let fits = buf.len() as u64 <= left.bytes;
+        left.bytes = left.bytes.saturating_sub(buf.len() as u64);
+        if !fits {
+            return Err("ausgepackt zu groß");
+        }
+        if !ok {
+            return Err("ZIP beschädigt");
+        }
+        out.push((name, buf));
+    }
+    Ok(out)
+}
 
 /// E-Mail zerlegen und die Dokumente bestimmen, die nach der Regel entstehen (ohne etwas abzulegen).
 /// `None` = Textfilter passt nicht.
@@ -1070,23 +1203,9 @@ fn parse_items(rule2: &Rule, raw: &[u8]) -> anyhow::Result<Option<Parsed>> {
     let from_text = addr_text(msg.from());
     let date = msg.date().map(|d| d.to_rfc3339()).unwrap_or_default();
     let mut items = Vec::new();
+    let mut skipped = Vec::new();
     if rule2.consume != "mail" {
-        for part in msg.attachments() {
-            if part.is_message() {
-                continue;
-            }
-            let Some(name) = part.attachment_name().map(crate::documents::clean_filename) else { continue };
-            let data = part.contents();
-            let mime = guess_mime(&name, data);
-            let explicit = !rule2.filter_filename.trim().is_empty();
-            if !consumable(&mime) || !type_allowed(&rule2.file_types, &mime) || !glob_any(&rule2.filter_filename, &name) {
-                continue;
-            }
-            if mime.starts_with("image/") && data.len() < MIN_IMAGE_BYTES && !explicit {
-                continue; // Logo, Signatur
-            }
-            items.push(Item { name: name.clone(), data: data.to_vec(), title: String::new() });
-        }
+        collect_attachments(&msg, rule2, 0, &mut Budget::default(), &mut items, &mut skipped);
     }
     if rule2.consume != "attachments" {
         let text = format!("Von: {from_text}\nAn: {}\nDatum: {date}\nBetreff: {subject}\n\n{}", addr_text(msg.to()), body.chars().take(200_000).collect::<String>());
@@ -1107,18 +1226,42 @@ fn parse_items(rule2: &Rule, raw: &[u8]) -> anyhow::Result<Option<Parsed>> {
         it.title = it.title.chars().take(200).collect();
     }
     let note = format!("Per E-Mail von {from_text}{}: „{subject}“", if date.is_empty() { String::new() } else { format!(" am {}", &date[..10.min(date.len())]) });
-    Ok(Some((items, note, from_text, sender_name)))
+    Ok(Some((items, note, from_text, sender_name, skipped)))
 }
 
-/// Dokumente aus der E-Mail ablegen. `None` = Textfilter passt nicht; sonst (Anzahl, Hinweis).
-async fn consume(state: &AppState, acc: &Account, rule: &Rule, tags: &[String], raw: &[u8]) -> anyhow::Result<Option<(i64, String)>> {
+/// Ergebnis einer übernommenen E-Mail
+struct Outcome {
+    created: i64,
+    duplicates: i64,
+    /// Anhänge, die nicht übernommen wurden
+    skipped: Vec<String>,
+}
+
+impl Outcome {
+    fn note(&self) -> String {
+        let mut parts = Vec::new();
+        if self.created == 0 && self.duplicates == 0 {
+            parts.push("Keine passenden Anhänge".to_string());
+        }
+        if self.duplicates > 0 {
+            parts.push(format!("{} schon vorhanden", self.duplicates));
+        }
+        if !self.skipped.is_empty() {
+            parts.push(format!("Nicht übernommen: {}", self.skipped.join(", ")));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Dokumente aus der E-Mail ablegen. `None` = Textfilter passt nicht.
+async fn consume(state: &AppState, acc: &Account, rule: &Rule, tags: &[String], raw: &[u8]) -> anyhow::Result<Option<Outcome>> {
     let raw = raw.to_vec();
     let rule2 = rule.clone();
     // Zerlegen kostet bei großen E-Mails Rechenzeit → nicht im Async-Thread
     let parsed = tokio::task::spawn_blocking(move || parse_items(&rule2, &raw)).await??;
-    let Some((items, note, _from, sender_name)) = parsed else { return Ok(None) };
+    let Some((items, note, _from, sender_name, skipped)) = parsed else { return Ok(None) };
     if items.is_empty() {
-        return Ok(Some((0, "Keine passenden Anhänge".into())));
+        return Ok(Some(Outcome { created: 0, duplicates: 0, skipped }));
     }
     let correspondent = match rule.correspondent_mode.as_str() {
         "fixed" => rule.correspondent_id.clone(),
@@ -1128,7 +1271,7 @@ async fn consume(state: &AppState, acc: &Account, rule: &Rule, tags: &[String], 
         },
         _ => None,
     };
-    let mut created = 0;
+    let (mut created, mut duplicates) = (0, 0);
     for it in items {
         let meta = NewDoc {
             title: Some(it.title),
@@ -1145,10 +1288,10 @@ async fn consume(state: &AppState, acc: &Account, rule: &Rule, tags: &[String], 
                 crate::audit::log(&state.db, Some(&acc.user_id), Some(&rule.space_id), "document.upload", &id, &format!("E-Mail: {}", it.name)).await;
                 created += 1;
             }
-            Ingested::Duplicate(_) => {}
+            Ingested::Duplicate(_) => duplicates += 1,
         }
     }
-    Ok(Some((created, String::new())))
+    Ok(Some(Outcome { created, duplicates, skipped }))
 }
 
 /// Was nach dem Abholen mit der E-Mail passiert
@@ -1297,6 +1440,59 @@ mod tests {
         assert_eq!(names("pdf,image,office"), ["r.pdf", "foto.png", "brief.doc"]);
         assert_eq!(names("pdf"), ["r.pdf"]);
         assert_eq!(names("image,office"), ["foto.png", "brief.doc"]);
+    }
+
+    fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (n, d) in files {
+            z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(d).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn contracts_in_forwarded_mails_zips_and_without_name() {
+        use base64::Engine;
+        let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+        let zip = zipped(&[("Unterlagen/AGB.pdf", b"%PDF-1.4 agb"), ("../../boese.pdf", b"%PDF-1.4 x"), ("setup.exe", b"MZ")]);
+        let raw = format!(
+            "From: Max <max@firma.de>\r\nSubject: WG: Serververtrag\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nsiehe Anhang\r\n\
+             --a\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=\"Vertrag.eml\"\r\n\r\nFrom: b@c.de\r\nSubject: Vertrag\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=i\r\n\r\n\
+             --i\r\nContent-Type: application/pdf; name=\"=?utf-8?q?Vertrag_M=C3=BCller.pdf?=\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--i--\r\n\
+             --a\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+             --a\r\nContent-Type: application/zip; name=\"Unterlagen.zip\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--a--\r\n",
+            b64(b"%PDF-1.4 vertrag"),
+            b64(b"%PDF-1.4 namenlos"),
+            b64(&zip)
+        );
+        let (items, .., skipped) = parse_items(&rule(), raw.as_bytes()).unwrap().unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Vertrag Müller.pdf", "Anhang.pdf", "AGB.pdf", "boese.pdf"]);
+        assert_eq!(items[0].data, b"%PDF-1.4 vertrag");
+        assert_eq!(skipped, ["setup.exe (Dateityp nicht unterstützt)"]);
+    }
+
+    #[test]
+    fn zip_limits() {
+        let many: Vec<(String, Vec<u8>)> = (0..101).map(|i| (format!("{i}.pdf"), vec![])).collect();
+        let refs: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+        assert!(unzip(&zipped(&refs), &mut Budget::default()).is_err());
+        assert!(unzip(b"PK kaputt", &mut Budget::default()).is_err());
+        // Viele kleine ZIPs, die je 40 MB ergeben: Die Grenze gilt für die ganze E-Mail
+        use base64::Engine;
+        let bomb = base64::engine::general_purpose::STANDARD.encode(zipped(&[("a.pdf", &[b"%PDF".as_slice(), &vec![0u8; 40 * 1024 * 1024]].concat())]));
+        let part = format!("--a\r\nContent-Type: application/zip; name=\"x.zip\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{bomb}\r\n");
+        let raw = format!("From: a@b.de\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n{}--a--\r\n", part.repeat(8));
+        let (items, .., skipped) = parse_items(&rule(), raw.as_bytes()).unwrap().unwrap();
+        assert_eq!((items.len(), skipped.len()), (2, 6), "{skipped:?}");
+    }
+
+    #[test]
+    fn word_contract_text() {
+        let doc = zipped(&[("word/document.xml", "<w:document><w:p><w:r><w:t>Serververtrag &amp; AGB</w:t></w:r></w:p><w:p><w:t>Laufzeit</w:t><w:tab/><w:t>12 Monate</w:t></w:p></w:document>".as_bytes())]);
+        assert_eq!(crate::process::office_text(&doc).unwrap(), "Serververtrag & AGB\nLaufzeit 12 Monate\n");
     }
 }
 

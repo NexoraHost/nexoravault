@@ -173,7 +173,7 @@ fn tool(name: &str, dir: &Path) -> Command {
 async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Result<String> {
     let (space, mime, name, content, has_archive, doc_date, title, matched, pdfa_before): (String, String, String, String, bool, Option<String>, String, bool, i64) =
         sqlx::query_as("SELECT space_id, mime, original_name, content, has_archive, doc_date, title, matched, pdfa FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
-    let mut data = storage::read(state, id, Variant::Original).await?;
+    let data = storage::read(state, id, Variant::Original).await?;
     let dir = tmpdir(state)?;
     let ext = Path::new(&name).extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 5 && e.chars().all(char::is_alphanumeric)).unwrap_or("bin");
     let input = dir.path().join(format!("input.{ext}"));
@@ -186,12 +186,15 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     let is_pdf = mime == "application/pdf";
     let is_image = mime.starts_with("image/");
     // PDF/A wie bei Paperless: jede Archivfassung im Langzeitformat (0 offen, 1 fertig, 2 nicht möglich)
-    let want_pdfa = f.pdfa && tools().ocrmypdf && (is_pdf || is_image);
+    // Versiegelte Dokumente (Modul „Verträge unterschreiben“) nie umwandeln: Eine Archivfassung
+    // hätte kein gültiges Siegel mehr.
+    let sealed: bool = sqlx::query_scalar("SELECT source = 'signed' FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
+    let want_pdfa = f.pdfa && tools().ocrmypdf && (is_pdf || is_image) && !sealed;
     let mut pdfa_state = pdfa_before;
     let mut pdfa_later = false;
     // Neu lesen nur, wenn die Texterkennung jetzt laufen darf – sonst bliebe das Dokument bis
     // dahin ohne Text. Bis dahin bleibt der alte Text, und es kommt später wieder dran.
-    let reread_wanted = reread && f.ocr_redo && tools().ocrmypdf && (is_pdf || is_image);
+    let reread_wanted = reread && !sealed && f.ocr_redo && tools().ocrmypdf && (is_pdf || is_image);
     let reread = reread_wanted && ocr_now;
     let old_text = if reread { std::mem::take(&mut text) } else { String::new() };
 
@@ -203,8 +206,10 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
                 text = pdftotext(&input, dir.path()).await.unwrap_or_default();
             }
             if text.trim().is_empty() {
-                text = extract_pdf_text(std::mem::take(&mut data)).await;
+                text = extract_text(&input, dir.path()).await;
             }
+        } else if office(&mime) {
+            text = extract_text(&input, dir.path()).await;
         } else if mime.starts_with("text/") {
             text = String::from_utf8_lossy(&data).chars().take(2_000_000).collect();
         }
@@ -213,7 +218,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     // Rechnungen per E-Mail), brauchen keine – das spart die meiste Rechenzeit.
     let mut deferred = false;
     let mut ocr_error: Option<String> = None;
-    let needs_ocr = (is_pdf || is_image) && meaningful(&text) < 40 && (!has_archive || reread);
+    let needs_ocr = (is_pdf || is_image) && !sealed && meaningful(&text) < 40 && (!has_archive || reread);
     if needs_ocr {
         if !ocr_now && (tools().ocrmypdf || tools().tesseract) {
             // Laut Einstellung später (Zeitraum / wenig Last): Dokument ist sofort sichtbar,
@@ -292,7 +297,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     // Scanner und Kopierer legen oft eine schlechte eigene Textschicht ab – die wird ersetzt.
     // Echter digitaler Text (Rechnung per E-Mail) bleibt unverändert, ocrmypdf liest dort nur
     // Bilder auf der Seite. Übernommen wird das Ergebnis nur, wenn es nicht schlechter ist.
-    if f.ocr_redo && tools().ocrmypdf && is_pdf && !needs_ocr && (!has_archive || reread) {
+    if f.ocr_redo && !sealed && tools().ocrmypdf && is_pdf && !needs_ocr && (!has_archive || reread) {
         if !ocr_now {
             pdfa_later = true;
         } else {
@@ -403,7 +408,8 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
 
     // Rechenarbeit (Datum, Angaben, Fingerabdruck) im Hintergrund-Thread, nicht im Webserver
     let (text, suggested_date, ex, hash) = {
-        let (want_extract, want_similar) = (f.extract, f.similar);
+        // Unterschriebene Fassung und Original haben denselben Text – trotzdem ist keines ein Duplikat
+        let (want_extract, want_similar) = (f.extract, f.similar && !sealed);
         let file_name = name.clone();
         tokio::task::spawn_blocking(move || {
             let suggested_date = if doc_date.is_none() { crate::dates::issue_date(&text, &file_name) } else { doc_date };
@@ -525,6 +531,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
         }
     }
     crate::documents::reindex_conn(&mut tx, id).await?;
+    crate::sign::document_read(&mut tx, id, &text).await?;
     tx.commit().await?;
     if let Some((newer, older)) = &duplicate {
         // Schreibsperre halten wir hier schon
@@ -542,7 +549,8 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     }
     crate::mirror::touch(state);
     // Brief zum vorhandenen Vertrag ablegen (Vertrags-/Kundennummer) oder eindeutigen Vertrag anlegen
-    if ex.contract_sure || !ex.contract_number.is_empty() || !ex.customer_number.is_empty() {
+    // (nicht für unterschriebene Fassungen – die hängen schon am Vertrag des Originals)
+    if !sealed && (ex.contract_sure || !ex.contract_number.is_empty() || !ex.customer_number.is_empty()) {
         match crate::suggest::auto_contract(state, id).await {
             Ok(Some(cid)) => tracing::info!("Vertrag {cid} aus Dokument {id} angelegt"),
             Ok(None) => {}
@@ -648,15 +656,121 @@ async fn pdftotext(pdf: &Path, dir: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).replace('\u{c}', "\n"))
 }
 
-async fn extract_pdf_text(data: Vec<u8>) -> String {
-    // Läuft im Programm selbst (ohne Speichergrenze) – nur für kleinere Dateien
-    if data.len() > 20 * 1024 * 1024 {
+/// Befehl, mit dem sich NexoraVault selbst zum PDF-Auslesen aufruft (siehe main.rs)
+pub const PDFTEXT_ARG: &str = "__pdftext";
+
+/// Word- und LibreOffice-Textdokumente (z. B. Verträge als .docx)
+fn office(mime: &str) -> bool {
+    matches!(mime, "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "application/vnd.oasis.opendocument.text")
+}
+
+/// Text aus .docx/.odt: ein ZIP mit einer XML-Datei. Gelesen werden höchstens 20 MB davon.
+pub fn office_text(data: &[u8]) -> Option<String> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
+    let name = ["word/document.xml", "content.xml"].into_iter().find(|n| zip.index_for_name(n).is_some())?;
+    let mut raw = Vec::new();
+    zip.by_name(name).ok()?.take(20 * 1024 * 1024).read_to_end(&mut raw).ok()?;
+    let xml = String::from_utf8_lossy(&raw);
+    let (mut out, mut rest) = (String::new(), xml.as_ref());
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let Some(gt) = rest[lt..].find('>') else { break };
+        let tag = &rest[lt + 1..lt + gt];
+        match tag.split([' ', '/']).find(|p| !p.is_empty()).unwrap_or("") {
+            "w:p" | "text:p" | "text:h" | "w:tr" | "table:table-row" if tag.starts_with('/') => out.push('\n'),
+            "w:br" | "text:line-break" => out.push('\n'),
+            "w:tab" | "text:tab" | "text:s" => out.push(' '),
+            "w:tc" | "table:table-cell" if tag.starts_with('/') => out.push(' '),
+            _ => {}
+        }
+        rest = &rest[lt + gt + 1..];
+    }
+    Some(out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
+}
+
+pub const PDFJOB_ARG: &str = "__pdfjob";
+
+/// Läuft im eigenen Prozess: `<aufgabe> <eingabe> <zusatz> <ausgabe>`. Rückgabe 3 = verständliche
+/// Meldung auf stderr.
+pub fn pdfjob_main(args: &[String]) -> i32 {
+    let [mode, input, extra, out] = args else { return 2 };
+    let (Ok(data), Ok(extra)) = (std::fs::read(input), std::fs::read(extra)) else { return 2 };
+    match crate::signpdf::job(mode, &data, &extra) {
+        Ok(v) => i32::from(std::fs::write(out, v).is_err()) * 2,
+        Err(e) => {
+            eprint!("{e}");
+            3
+        }
+    }
+}
+
+/// PDF im Hilfsprozess bearbeiten (Aufgaben: signpdf::job). Präparierte Dateien, die beim Lesen
+/// Gigabytes belegen, lassen nur den Hilfsprozess scheitern, nicht den Dienst.
+pub async fn pdf_helper(mode: &str, input: &[u8], extra: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    const FAILED: &str = "Das PDF ist zu aufwendig aufgebaut oder beschädigt. Drucke es als neues PDF („Als PDF speichern“) und versuche es damit.";
+    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    if cfg!(test) {
+        // Im Test ist „das eigene Programm“ das Testprogramm
+        return crate::signpdf::job(mode, input, extra);
+    }
+    let run = async {
+        let dir = tempfile::Builder::new().prefix("nexoravault-").tempdir()?;
+        let p = |n: &str| dir.path().join(n);
+        tokio::fs::write(p("in"), input).await?;
+        tokio::fs::write(p("extra"), extra).await?;
+        let mut cmd = tool(&std::env::current_exe()?.to_string_lossy(), dir.path());
+        cmd.arg(PDFJOB_ARG).arg(mode).arg(p("in")).arg(p("extra")).arg(p("out"));
+        let o = tokio::time::timeout(Duration::from_secs(120), output_group(cmd)).await??;
+        anyhow::Ok(match o.status.code() {
+            Some(0) => Ok(tokio::fs::read(p("out")).await?),
+            Some(3) => Err(String::from_utf8_lossy(&o.stderr).chars().take(400).collect()),
+            _ => Err(FAILED.to_string()),
+        })
+    };
+    run.await.unwrap_or_else(|e| {
+        tracing::warn!("PDF-Hilfsprozess ({mode}): {e:#}");
+        Err(FAILED.into())
+    })
+}
+
+/// Läuft im eigenen Prozess: Datei auslesen, Text nach stdout.
+pub fn pdftext_main(path: &str) {
+    use std::io::Write;
+    let Ok(data) = std::fs::read(path) else { return };
+    let text = if data.starts_with(b"PK") { office_text(&data).unwrap_or_default() } else { pdf_extract::extract_text_from_mem(&data).unwrap_or_default() };
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
+/// Text eines PDFs, das (noch) kein Dokument ist, z. B. eine Vorlage. Leer, wenn es keinen gibt.
+pub async fn pdf_text(data: &[u8]) -> String {
+    if cfg!(test) {
+        return pdf_extract::extract_text_from_mem(data).unwrap_or_default();
+    }
+    let run = async {
+        let dir = tempfile::Builder::new().prefix("nexoravault-").tempdir()?;
+        let input = dir.path().join("in.pdf");
+        tokio::fs::write(&input, data).await?;
+        anyhow::Ok(extract_text(&input, dir.path()).await)
+    };
+    run.await.unwrap_or_default()
+}
+
+/// Eingebaute PDF-Auslese als Rückfall. Sie läuft in einem eigenen Prozess mit Speichergrenze:
+/// Ein präpariertes PDF (z. B. endlos verschachtelt) kann den Stapelspeicher sprengen – das ließe
+/// sich im Programm selbst nicht abfangen und würde den ganzen Dienst beenden.
+async fn extract_text(input: &Path, dir: &Path) -> String {
+    if tokio::fs::metadata(input).await.map_or(true, |m| m.len() > 20 * 1024 * 1024) {
         return String::new();
     }
-    // pdf-extract kann bei kaputten PDFs in Panik geraten – abfangen.
-    tokio::task::spawn_blocking(move || std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&data).unwrap_or_default()).unwrap_or_default())
-        .await
-        .unwrap_or_default()
+    let Ok(exe) = std::env::current_exe() else { return String::new() };
+    let mut cmd = tool(&exe.to_string_lossy(), dir);
+    cmd.arg(PDFTEXT_ARG).arg(input);
+    match tokio::time::timeout(Duration::from_secs(120), output_group(cmd)).await {
+        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).chars().take(2_000_000).collect(),
+        _ => String::new(),
+    }
 }
 
 /// Wie viele Seiten ocrmypdf gleichzeitig liest: die Kerne auf die aktiven Arbeiter verteilt

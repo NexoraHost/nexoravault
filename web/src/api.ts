@@ -106,6 +106,7 @@ export interface Me {
   address: string
   is_admin: boolean
   notify_email: boolean
+  two_factor: boolean
   has_calendar: boolean
   calendar: { created_at: string | null; last_fetch: string | null; client: string } | null
 }
@@ -421,6 +422,8 @@ export interface Features {
   auto_title: boolean
   /** Auch PDFs mit vorhandenem Text selbst neu lesen */
   ocr_redo: boolean
+  /** Zusatzmodul „Verträge unterschreiben“ */
+  sign: boolean
 }
 
 export interface FeatureInfo {
@@ -440,6 +443,29 @@ export function loadFeatures(force = false): Promise<FeatureInfo> {
       throw e
     })
   return featureCache
+}
+
+/** Vorlage des Moduls „Verträge unterschreiben“ */
+export interface SignTemplate {
+  id: string
+  space_id: string
+  title: string
+  kind: 'text' | 'pdf'
+  body: string
+  message: string
+  days: number
+  sent: number
+  /** Felder, die beim Verschicken ausgefüllt werden */
+  fields: string[]
+  /** So viele Personen sieht der Text mindestens vor */
+  people: number
+}
+
+/** Datei per POST holen (z. B. Vorschau) */
+export async function postBuffer(path: string, body: unknown): Promise<ArrayBuffer> {
+  const res = await send('/api' + path, { method: 'POST', headers: { 'X-NV-Request': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' })
+  if (!res.ok) throw new ApiError(res.status, errorOf(res.status, await res.text().catch(() => '')))
+  return res.arrayBuffer()
 }
 
 /** Datei per POST holen und herunterladen (z. B. Kündigungsschreiben als PDF) */

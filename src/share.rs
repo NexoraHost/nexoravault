@@ -60,6 +60,12 @@ fn is_local_host(host: &str) -> bool {
     }
 }
 
+/// Zeigt die Adresse ins Internet (nicht ins Heimnetz, nicht auf den eigenen Rechner)?
+pub fn is_public_url(url: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+    !(host.is_empty() || is_local_host(host) || host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[::1]") || host.starts_with("0.0.0.0"))
+}
+
 /// Private IPv4-Adressen dieses Rechners (ohne Docker-/VM-Brücken).
 fn lan_ipv4() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
@@ -380,7 +386,7 @@ pub async fn public_page(State(state): State<AppState>, Path(token): Path<String
         Err(r) => return r,
     };
     if !unlocked(&headers, &link, &token) {
-        return password_page(&link.title, "");
+        return password_page("");
     }
     let docs: Vec<(String, String, String, i64)> = sqlx::query_as(
         "SELECT d.id, d.title, d.original_name, d.size FROM share_link_documents x JOIN documents d ON d.id = x.document_id AND d.space_id = ?
@@ -426,13 +432,16 @@ pub async fn public_unlock(State(state): State<AppState>, Path(token): Path<Stri
     };
     let Some(hash) = link.password_hash.clone() else { return redirect(&token) };
     let key = format!("share:{}", client_ip(&state, &addr, &headers));
-    if crate::auth::check_attempts(&state, &key).await.is_err() {
-        return password_page(&link.title, "Zu viele Versuche. Bitte in ein paar Minuten nochmal probieren.");
+    // Je Absender-IP und zusätzlich je Link (gegen Raten von vielen Adressen aus)
+    let link_key = format!("link:{}", link.id);
+    if crate::auth::reserve_attempt(&state, &key).await.is_err() || crate::auth::reserve_attempt(&state, &link_key).await.is_err() {
+        return password_page("Zu viele Versuche. Bitte in ein paar Minuten nochmal probieren.");
     }
     if f.password.len() > 200 || !verify_password_async(&f.password, &hash).await {
-        crate::auth::note_failure(&state, &key).await;
-        return password_page(&link.title, "Das Passwort stimmt nicht.");
+        return password_page("Das Passwort stimmt nicht.");
     }
+    crate::auth::release_attempt(&state, &key).await;
+    crate::auth::release_attempt(&state, &link_key).await;
     let max_age = chrono::DateTime::parse_from_rfc3339(&link.expires_at).map(|d| (d.timestamp() - chrono::Utc::now().timestamp()).max(0)).unwrap_or(0);
     let mut res = redirect(&token);
     let cookie = format!(
@@ -506,11 +515,12 @@ fn redirect(token: &str) -> Response {
     res
 }
 
-fn password_page(title: &str, error: &str) -> Response {
+/// Ohne Titel: Der verrät oft schon, worum es geht („Kündigung …“, „Befund …“).
+fn password_page(error: &str) -> Response {
     let err = if error.is_empty() { String::new() } else { format!("<p class=\"err\">{}</p>", esc(error)) };
     page(
         StatusCode::OK,
-        title,
+        "Geschützter Link",
         &format!(
             "<p>Dieser Link ist mit einem Passwort geschützt.</p>{err}<form method=\"post\"><input type=\"password\" name=\"password\" placeholder=\"Passwort\" autocomplete=\"off\" required autofocus><button class=\"btn\" type=\"submit\">Öffnen</button></form>"
         ),

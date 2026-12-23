@@ -1,4 +1,4 @@
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
 import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2, LockOpen } from 'lucide-react'
 import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
@@ -15,9 +15,15 @@ const Scan = lazy(() => import('./pages/Scan'))
 const Manage = lazy(() => import('./pages/Manage'))
 const Trash = lazy(() => import('./pages/Trash'))
 const Shares = lazy(() => import('./pages/Shares'))
+const Signatures = lazy(() => import('./pages/Signatures'))
+const Templates = lazy(() => import('./pages/Templates'))
+const TemplateEdit = lazy(() => import('./pages/Templates').then((m) => ({ default: m.TemplateEdit })))
+const Sign = lazy(() => import('./pages/Sign'))
 import { loadUpdate } from './components/UpdateCard'
+import { CONTRACT_PAGES } from './components/ContractTabs'
 import GlobalSearch from './components/GlobalSearch'
 import { setTimeZone } from './format'
+import { useFeatures } from './features'
 import { nativeApp, scheduleCalendarSync } from './native'
 
 interface Ctx {
@@ -289,6 +295,10 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <Route path="/scan" element={<Scan />} />
               <Route path="/trash" element={<Trash />} />
               <Route path="/shares" element={<Shares />} />
+              <Route path="/contracts/signatures" element={<Signatures />} />
+              <Route path="/contracts/templates" element={<Templates />} />
+              <Route path="/contracts/templates/new" element={<TemplateEdit key="new" />} />
+              <Route path="/contracts/templates/:id" element={<TemplateEdit />} />
               <Route path="/manage" element={<Manage />} />
               <Route path="/settings/*" element={<Settings />} />
               <Route path="*" element={<Navigate to="/" replace />} />
@@ -472,13 +482,14 @@ function ViewList() {
 
 function Sidebar({ onLogout }: { onLogout: () => void }) {
   const { me } = useApp()
+  const sign = useFeatures()?.features.sign
   return (
     <aside className="sticky top-0 hidden h-dvh w-64 shrink-0 flex-col border-r border-line bg-surface/60 px-4 py-5 md:flex">
       <Logo />
       <nav className="mt-6 flex flex-col gap-0.5">
         {NAV.map((n) => (
+          <Fragment key={n.to}>
           <NavLink
-            key={n.to}
             to={n.to}
             end={n.end}
             className={({ isActive }) => cx('flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors', isActive ? 'bg-surface-2 text-fg' : 'text-muted hover:bg-surface-2/60 hover:text-fg')}
@@ -486,6 +497,16 @@ function Sidebar({ onLogout }: { onLogout: () => void }) {
             <n.icon className="size-4" />
             {n.label}
           </NavLink>
+          {n.to === '/contracts' && sign && (
+            <div className="mb-1 ml-5 flex flex-col gap-0.5 border-l border-line pl-3">
+              {CONTRACT_PAGES.map((p) => (
+                <NavLink key={p.to} to={p.to} end={p.to === '/contracts'} className={({ isActive }) => cx('rounded-lg px-3 py-1.5 text-sm transition-colors', isActive ? 'font-medium text-accent' : 'text-muted hover:bg-surface-2/60 hover:text-fg')}>
+                  {p.label}
+                </NavLink>
+              ))}
+            </div>
+          )}
+          </Fragment>
         ))}
       </nav>
       <div className="mt-4">
@@ -648,7 +669,14 @@ export default function App() {
   return (
     <BrowserRouter>
       <ToastProvider>
-        <Gate />
+        {/* Seite für Empfänger ohne Konto (Verträge unterschreiben) – ohne Anmeldung, ohne den Rest der App */}
+        {location.pathname === '/sign' ? (
+          <Suspense fallback={<Loading />}>
+            <Sign />
+          </Suspense>
+        ) : (
+          <Gate />
+        )}
       </ToastProvider>
     </BrowserRouter>
   )

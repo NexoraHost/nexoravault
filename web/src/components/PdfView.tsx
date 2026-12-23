@@ -16,7 +16,7 @@ export async function openPdf(source: string | ArrayBuffer): Promise<PDFDocument
           if (!r.ok) throw new Error(String(r.status))
           return r.arrayBuffer()
         })
-      : source
+      : source.slice(0) // pdf.js übernimmt den Speicher – das Original muss brauchbar bleiben
   return pdfjs.getDocument({ data, isEvalSupported: false }).promise
 }
 
@@ -25,7 +25,7 @@ export async function openPdf(source: string | ArrayBuffer): Promise<PDFDocument
  * einbetten. Gezeichnet wird nur, was gerade im Bild ist (plus etwas Vorlauf): Die erste Seite
  * steht sofort da, auch bei dicken Dokumenten.
  */
-export default function PdfView({ url }: { url: string }) {
+export default function PdfView({ url }: { url: string | ArrayBuffer }) {
   const box = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<'loading' | 'done' | 'error'>('loading')
   const [pages, setPages] = useState(0)

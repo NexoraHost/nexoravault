@@ -37,8 +37,12 @@ mod storage;
 mod suggest;
 mod users;
 mod share;
+mod sign;
+mod signpdf;
+mod signtpl;
 mod title;
 mod trash;
+mod twofa;
 mod update;
 mod views;
 mod web;
@@ -93,6 +97,16 @@ fn ensure_writable(dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Hilfsprozess zum PDF-Auslesen: vor allem anderen, ohne Einstellungen, Schlüssel oder Datenbank
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some(process::PDFTEXT_ARG) => {
+            process::pdftext_main(args.get(1).map_or("", String::as_str));
+            return Ok(());
+        }
+        Some(process::PDFJOB_ARG) => std::process::exit(process::pdfjob_main(&args[1..])),
+        _ => {}
+    }
     // Vor dem Start der Laufzeit-Threads: Umgebungsvariablen aus der Konfigurationsdatei setzen.
     load_env_file();
     // Freigewordenen Speicher sofort ans System zurückgeben statt ihn „auf Vorrat“ zu halten.
@@ -117,7 +131,7 @@ async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
     let cfg = Config::from_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("version") {
+    if matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V")) {
         println!("nexoravault {VERSION}");
         return Ok(());
     }
@@ -198,6 +212,18 @@ async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Handy verloren: Zwei-Faktor-Anmeldung eines Kontos abschalten
+    if args.first().map(String::as_str) == Some("reset-2fa") {
+        let user = args.get(1).context("Aufruf: nexoravault reset-2fa <benutzername>")?;
+        let id: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE username = ?").bind(user).fetch_optional(&state.db).await?;
+        let id = id.with_context(|| format!("Benutzer {user} nicht gefunden"))?;
+        twofa::clear(&state, &id).await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
+        crate::audit::log(&state.db, None, None, "user.reset_2fa_cli", &id, "").await;
+        println!("Zwei-Faktor-Anmeldung für {user} abgeschaltet. Bitte nach der Anmeldung neu einrichten.");
+        return Ok(());
+    }
+
     let _ = sqlx::query("UPDATE import_jobs SET status = 'failed', message = 'Abgebrochen durch Neustart – einfach erneut starten, bereits übernommene Dokumente werden übersprungen', finished_at = ? WHERE status = 'running'")
         .bind(state::now())
         .execute(&state.db)
@@ -224,11 +250,15 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(housekeeping(state.clone()));
     tokio::spawn(mirror::run(state.clone()));
     tokio::spawn(mailimport::run(state.clone()));
+    tokio::spawn(sign::run(state.clone()));
     update::ensure_token(&state);
     tokio::spawn(update::run(state.clone()));
 
     let listen: SocketAddr = state.cfg.listen.parse().with_context(|| format!("NV_LISTEN ungültig: {}", state.cfg.listen))?;
     let app = router(state.clone());
+    if state.cfg.public_url.starts_with("http://") && share::is_public_url(&state.cfg.public_url) {
+        tracing::warn!("NV_PUBLIC_URL ist eine öffentliche Adresse ohne HTTPS ({}) – Passwörter und Dokumente gehen unverschlüsselt durchs Internet. Bitte einen Reverse-Proxy mit HTTPS davorsetzen und NV_PUBLIC_URL auf https:// ändern.", state.cfg.public_url);
+    }
     tracing::info!("NexoraVault {VERSION} hört auf {listen} ({})", state.cfg.public_url);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await?;
@@ -326,6 +356,9 @@ fn router(state: AppState) -> Router {
         .route("/auth/logout-others", post(auth::logout_others))
         .route("/me", get(users::me).put(users::update_me))
         .route("/me/password", put(users::change_password))
+        .route("/me/2fa/start", post(twofa::start))
+        .route("/me/2fa/enable", post(twofa::enable))
+        .route("/me/2fa/disable", post(twofa::disable))
         .route("/users", get(users::list).post(users::create))
         .route("/users/directory", get(users::directory))
         .route("/users/{id}", put(users::update).delete(users::delete))
@@ -364,6 +397,25 @@ fn router(state: AppState) -> Router {
         .route("/shares", get(share::list).post(share::create))
         .route("/shares/addresses", get(share::addresses_api))
         .route("/shares/{id}", delete(share::delete))
+        // Zusatzmodul „Verträge unterschreiben“: Absender (angemeldet) …
+        .route("/signatures", get(sign::list).post(sign::create))
+        .route("/signatures/{id}", get(sign::get).delete(sign::delete))
+        .route("/signatures/{id}/cancel", post(sign::cancel))
+        .route("/signatures/{id}/file", get(sign::signed_file))
+        .route("/signatures/{id}/signers/{signer}/resend", post(sign::resend))
+        .route("/sign-templates", get(signtpl::list).post(signtpl::create))
+        .route("/sign-templates/pdf", post(signtpl::upload).layer(DefaultBodyLimit::max(sign::MAX_PDF + 64 * 1024)))
+        .route("/sign-templates/preview", post(signtpl::preview))
+        .route("/sign-templates/{id}", put(signtpl::update).delete(signtpl::delete))
+        .route("/sign-templates/{id}/file", get(signtpl::file))
+        // … und Empfänger (ohne Konto, mit Link und Code)
+        .route("/sign/open", post(sign::open))
+        .route("/sign/code", post(sign::send_code))
+        .route("/sign/verify", post(sign::verify))
+        .route("/sign/details", get(sign::details))
+        .route("/sign/file", get(sign::file))
+        .route("/sign/submit", post(sign::submit))
+        .route("/sign/decline", post(sign::decline))
         .route("/trash", get(trash::list))
         .route("/trash/empty", post(trash::empty))
         .route("/trash/{id}", delete(trash::delete))

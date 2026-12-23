@@ -158,7 +158,11 @@ export function Modal({ open, onClose, title, children, footer, wide }: { open: 
           </button>
         </div>
         <div className="overflow-y-auto px-5 py-4">{children}</div>
-        {footer && <div className="nv-safe-bottom flex flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
+        {footer && (
+          <div className="nv-safe-bottom border-t border-line">
+            <div className="flex flex-wrap justify-end gap-2 px-5 py-3">{footer}</div>
+          </div>
+        )}
       </div>
     </div>,
     document.body,

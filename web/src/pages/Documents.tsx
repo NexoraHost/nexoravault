@@ -40,6 +40,7 @@ import {
   type SpaceMeta,
 } from "../api";
 import { useAllMeta, useApp, useViews } from "../app";
+import SentHits from "../components/SentHits";
 import FolderView from "../components/FolderView";
 import { fileKind, fmtCount, fmtDate, fmtSize } from "../format";
 import {
@@ -902,6 +903,7 @@ export default function Documents() {
           </div>
         }
       />
+      <SentHits q={filters.q ?? ""} space={space} />
       {views.length > 0 && (
         <div className="no-scrollbar -mx-4 mb-3 flex gap-2 overflow-x-auto px-4 md:hidden">
           {views.map((v) => (

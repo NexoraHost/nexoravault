@@ -1,3 +1,4 @@
+import { copyText } from '../clipboard'
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Check, Copy, Globe, Home, Link2, Lock, Trash2 } from 'lucide-react'
 import { api } from '../api'
@@ -30,8 +31,7 @@ export function loadAddresses(fresh = false) {
 }
 
 function copy(text: string, toast: ReturnType<typeof useToast>) {
-  navigator.clipboard
-    .writeText(text)
+  copyText(text)
     .then(() => toast.ok('Link kopiert'))
     .catch(() => toast.error('Kopieren nicht möglich – Link bitte markieren und kopieren'))
 }

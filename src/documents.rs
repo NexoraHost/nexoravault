@@ -680,6 +680,9 @@ async fn belongs(db: &sqlx::SqlitePool, table: &str, id: &str, space: &str) -> A
 pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<UpdateBody>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
     let title = b.title.trim();
+    if title.chars().any(char::is_control) {
+        return Err(bad("Der Titel darf keine Zeilenumbrüche enthalten"));
+    }
     if title.is_empty() || title.chars().count() > 200 {
         return Err(bad("Titel: 1–200 Zeichen"));
     }
@@ -795,6 +798,7 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
         gone
     };
     crate::trash::remove_files(&state, &gone).await;
+    crate::sign::cancel_for_documents(&state, std::slice::from_ref(&id)).await;
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.delete", &id, &title).await;
     crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
@@ -992,6 +996,7 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
     tx.commit().await?;
     drop(_write);
     crate::trash::remove_files(&state, &purged).await;
+    crate::sign::cancel_for_documents(&state, &deleted.iter().map(|d| d.0.clone()).collect::<Vec<_>>()).await;
     for (id, space, title) in &deleted {
         crate::audit::log(&state.db, Some(&user.id), Some(space), "document.delete", id, title).await;
     }

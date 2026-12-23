@@ -1,3 +1,4 @@
+import { copyText } from '../clipboard'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { ArrowLeft, Ban, Copy, FileText, Mail, Plus, Printer, Search, Trash2, X } from 'lucide-react'
@@ -493,7 +494,7 @@ function LetterModal({ letter, onClose, provider, contractId }: { letter: { text
           <Button
             icon={<Copy className="size-4" />}
             onClick={() => {
-              navigator.clipboard.writeText(text).then(() => toast.ok('Kopiert'))
+              copyText(text).then(() => toast.ok('Kopiert')).catch(toast.error)
             }}
           >
             Kopieren

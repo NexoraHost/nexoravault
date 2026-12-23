@@ -49,6 +49,7 @@ import {
 import { NewFieldModal, useFields } from "../components/DocTools";
 import MailImportTab from "./MailImport";
 import UpdateCard from "../components/UpdateCard";
+import TwoFactorCard from "../components/TwoFactorCard";
 import { useDocTypes, useFeatures } from "../features";
 import { invalidateMeta, useApp, useMeta } from "../app";
 import { currentTimeZone, fmtDate, fmtDateTime } from "../format";
@@ -417,6 +418,7 @@ function Account() {
         </div>
       </Card>
       <div className="space-y-6">
+        <TwoFactorCard />
         <Card>
           <CardHeader title="Passwort & Sitzungen" />
           <form onSubmit={changePw} className="space-y-3 px-5 py-4">
@@ -812,6 +814,15 @@ const ACTIONS: Record<string, string> = {
   "contract.price": "Vertragsbetrag aus Brief übernommen",
   "contract.update": "Vertrag geändert",
   "contract.delete": "Vertrag gelöscht",
+  "sign.create": "Vertrag zum Unterschreiben angelegt",
+  "sign.invite": "Einladung zum Unterschreiben verschickt",
+  "sign.signed": "unterschrieben",
+  "sign.done": "Vertrag fertig unterschrieben",
+  "sign.cancel": "Unterschrift zurückgezogen",
+  "sign.delete": "Unterschriften-Vorgang gelöscht",
+  "sign.template_create": "Vertragsvorlage angelegt",
+  "sign.template_update": "Vertragsvorlage geändert",
+  "sign.template_delete": "Vertragsvorlage gelöscht",
   "member.set": "Mitglied/Rolle gesetzt",
   "member.remove": "Mitglied entfernt",
   "import.paperless": "Paperless-Import gestartet",
@@ -1418,6 +1429,7 @@ interface UserRow {
   is_admin: boolean;
   disabled: boolean;
   created_at: string;
+  two_factor: boolean;
 }
 
 function UsersTab() {
@@ -1437,7 +1449,7 @@ function UsersTab() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const update = async (
     u: UserRow,
-    patch: Partial<UserRow> & { password?: string },
+    patch: Partial<UserRow> & { password?: string; reset_two_factor?: boolean },
   ) => {
     try {
       await api(`/users/${u.id}`, {
@@ -1508,8 +1520,9 @@ function UsersTab() {
             </div>
             {u.is_admin && <Badge tone="accent">Admin</Badge>}
             {u.disabled && <Badge tone="bad">gesperrt</Badge>}
+            <Badge tone={u.two_factor ? "ok" : "neutral"}>{u.two_factor ? "2FA an" : "ohne 2FA"}</Badge>
             {u.id !== me.id && (
-              <div className="flex gap-1">
+              <div className="flex flex-wrap gap-1">
                 <Button
                   variant="ghost"
                   onClick={() => update(u, { is_admin: !u.is_admin })}
@@ -1533,6 +1546,17 @@ function UsersTab() {
                 >
                   Passwort
                 </Button>
+                {u.two_factor && (
+                  <Button
+                    variant="ghost"
+                    onClick={() =>
+                      confirmAction(`Zwei-Faktor-Anmeldung von ${u.username} zurücksetzen? Nur, wenn du sicher bist, dass die Anfrage wirklich von dieser Person kommt.`) &&
+                      update(u, { reset_two_factor: true })
+                    }
+                  >
+                    2FA zurücksetzen
+                  </Button>
+                )}
                 <button
                   onClick={() => remove(u)}
                   className="p-2 text-muted hover:text-bad"
@@ -2163,6 +2187,7 @@ function Security() {
                 <Button
                   onClick={confirm}
                   disabled={!info}
+                  className="whitespace-normal!"
                   icon={<Check className="size-4" />}
                 >
                   Ich habe den Schlüssel sicher aufbewahrt
@@ -2291,6 +2316,14 @@ const SMART: { key: keyof Features; title: string; text: string }[] = [
   },
 ];
 
+const MODULES: typeof SMART = [
+  {
+    key: "sign",
+    title: "Verträge unterschreiben",
+    text: "Eigener Bereich „Unterschriften“: PDFs an Kunden schicken, die sie direkt am Handy unterschreiben – mit Bestätigungscode, Ablaufprotokoll und versiegeltem PDF. Dafür muss NexoraVault per https aus dem Internet erreichbar sein.",
+  },
+];
+
 function FeaturesTab({ part }: { part: "smart" | "power" }) {
   const toast = useToast();
   const [info, setInfo] = useState<FeatureInfo | null>(null);
@@ -2312,6 +2345,27 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
   const m = info.machine;
   return (
     <div className="max-w-3xl space-y-6">
+      {part === "smart" && (
+      <Card>
+        <CardHeader title="Zusatzmodule" subtitle="Größere Extras, anfangs ausgeschaltet." />
+        <ul className="divide-y divide-line">
+          {MODULES.map((x) => (
+            <li key={x.key} className="flex items-start justify-between gap-4 px-5 py-3.5">
+              <div className="min-w-0">
+                <p className="text-sm font-medium">{x.title}</p>
+                <p className="mt-0.5 text-xs text-muted">{x.text}</p>
+                {f[x.key] && (
+                  <Link to="/contracts/signatures" className="mt-1.5 inline-block text-xs text-accent hover:underline">
+                    Zu den Unterschriften
+                  </Link>
+                )}
+              </div>
+              <Switch on={f[x.key] as boolean} onChange={(v) => save({ ...f, [x.key]: v }).then(() => location.reload())} />
+            </li>
+          ))}
+        </ul>
+      </Card>
+      )}
       {part === "smart" && (
       <Card>
         <CardHeader

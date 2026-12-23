@@ -1,3 +1,4 @@
+import { copyText } from '../clipboard'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUpCircle, CheckCircle2, Copy, ExternalLink, Loader2, RefreshCw } from 'lucide-react'
 import { api } from '../api'
@@ -194,7 +195,7 @@ export default function UpdateCard() {
                 </p>
                 <div className="flex gap-2">
                   <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-md bg-bg px-3 py-2 font-mono text-xs">{cmd}</code>
-                  <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText(cmd).then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
+                  <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => copyText(cmd).then(() => toast.ok('Kopiert')).catch(toast.error)} aria-label="Kopieren" />
                 </div>
                 {info.mode === 'docker' && (
                   <details className="mt-3 text-xs text-muted">
@@ -204,14 +205,14 @@ export default function UpdateCard() {
                         In der <code className="font-mono">docker-compose.yml</code> bei <code className="font-mono">nexoravault</code> unter <code className="font-mono">environment:</code> ergänzen:
                         <div className="mt-1 flex gap-2">
                           <code className="min-w-0 flex-1 overflow-x-auto whitespace-pre rounded-md bg-bg px-3 py-2 font-mono">{'      NV_WATCHTOWER_URL: "http://updater:8080"'}</code>
-                          <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText('      NV_WATCHTOWER_URL: "http://updater:8080"').then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
+                          <Button variant="secondary" icon={<Copy className="size-4" />} onClick={() => copyText('      NV_WATCHTOWER_URL: "http://updater:8080"').then(() => toast.ok('Kopiert')).catch(toast.error)} aria-label="Kopieren" />
                         </div>
                       </li>
                       <li>
                         Am Ende unter <code className="font-mono">services:</code> diesen Dienst einfügen:
                         <div className="mt-1 flex gap-2">
                           <pre className="min-w-0 flex-1 overflow-x-auto rounded-md bg-bg px-3 py-2 font-mono">{UPDATER}</pre>
-                          <Button variant="secondary" className="self-start" icon={<Copy className="size-4" />} onClick={() => navigator.clipboard.writeText(UPDATER + '\n').then(() => toast.ok('Kopiert'))} aria-label="Kopieren" />
+                          <Button variant="secondary" className="self-start" icon={<Copy className="size-4" />} onClick={() => copyText(UPDATER + '\n').then(() => toast.ok('Kopiert')).catch(toast.error)} aria-label="Kopieren" />
                         </div>
                       </li>
                       <li>

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
-import { ArrowRight, FileText, Loader2, Search, X } from 'lucide-react'
+import { ArrowRight, FileSignature, FileText, Loader2, Search, X } from 'lucide-react'
 import { api, type DocRow } from '../api'
 import { fmtDate } from '../format'
 import { Snippet } from './Snippet'
+import { useFeatures } from '../features'
 import { cx } from '../ui'
 
 /**
@@ -17,6 +18,9 @@ export default function GlobalSearch({ className }: { className?: string }) {
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState<DocRow[]>([])
   const [total, setTotal] = useState(0)
+  // Verschickte, noch nicht unterschriebene Verträge (fertige sind normale Dokumente)
+  const sign = useFeatures()?.features.sign
+  const [sent, setSent] = useState<{ id: string; title: string; signers: { name: string }[] }[]>([])
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState(-1)
   const input = useRef<HTMLInputElement>(null)
@@ -53,10 +57,16 @@ export default function GlobalSearch({ className }: { className?: string }) {
     if (!term) {
       setItems([])
       setTotal(0)
+      setSent([])
       return
     }
     setBusy(true)
+    let old = false
     const t = setTimeout(() => {
+      if (sign)
+        api<{ items: typeof sent }>(`/signatures?state=open&per_page=3&q=${encodeURIComponent(term)}`)
+          .then((r) => !old && setSent(r.items))
+          .catch(() => {})
       api<{ items: DocRow[]; total: number }>(`/documents?q=${encodeURIComponent(term)}&per_page=8`)
         .then((r) => {
           setItems(r.items)
@@ -66,8 +76,11 @@ export default function GlobalSearch({ className }: { className?: string }) {
         .catch(() => {})
         .finally(() => setBusy(false))
     }, 180)
-    return () => clearTimeout(t)
-  }, [q])
+    return () => {
+      old = true
+      clearTimeout(t)
+    }
+  }, [q, sign])
 
   const all = () => {
     const term = q.trim()
@@ -129,10 +142,10 @@ export default function GlobalSearch({ className }: { className?: string }) {
       </div>
       {show && (
         <div className="absolute inset-x-0 top-full z-50 mt-2 overflow-hidden rounded-xl border border-line bg-surface shadow-2xl">
-          {items.length === 0 && !busy ? (
+          {items.length === 0 && sent.length === 0 && !busy ? (
             <div className="px-4 py-6 text-center text-sm text-muted">Nichts gefunden für „{q.trim()}“</div>
           ) : (
-            <ul className="max-h-[60vh] overflow-y-auto py-1">
+            <ul className={cx('max-h-[60vh] overflow-y-auto', items.length > 0 && 'py-1')}>
               {items.map((d, i) => (
                 <li key={d.id}>
                   <button
@@ -163,6 +176,23 @@ export default function GlobalSearch({ className }: { className?: string }) {
               ))}
             </ul>
           )}
+          {sent.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => {
+                setOpen(false)
+                input.current?.blur()
+                nav(`/contracts/signatures?${new URLSearchParams({ q: q.trim(), id: r.id })}`)
+              }}
+              className="flex w-full items-center gap-3 border-t border-line px-4 py-2.5 text-left hover:bg-surface-2/60"
+            >
+              <FileSignature className="size-4 shrink-0 text-accent" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium">{r.title}</span>
+                <span className="block truncate text-xs text-muted">wartet auf Unterschrift · {r.signers.map((s) => s.name).join(', ')}</span>
+              </span>
+            </button>
+          ))}
           {total > 0 && (
             <button onClick={all} className="flex w-full items-center justify-between border-t border-line px-4 py-2.5 text-sm font-medium text-accent hover:bg-surface-2/60">
               {total === 1 ? '1 Treffer' : `Alle ${total} Treffer anzeigen`}

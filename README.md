@@ -31,8 +31,9 @@ Ein Projekt von [NexoraHost](https://nexorahost.com).
 - **Zu erledigen:** NexoraVault findet in Briefen, was zu tun ist – bezahlen (nicht bei Lastschrift), unterschreiben, Unterlagen einreichen, antworten, Termine – und erkennt Verträge, neue Briefe zu bestehenden Verträgen und Kündigungsbestätigungen. Auf der Übersicht mit einem Klick eintragen, vorher anpassen oder ausblenden
 - **Weniger Papier:** Übersicht zeigt, was per Post kam und was digital (mit Verlauf), schlägt Absender vor, die dir regelmäßig Papier schicken, damit du im Kundenportal auf Online-Post umstellst, und sagt je gescanntem Dokument, ob das Papier weg kann oder das Original aufgehoben werden sollte (Urkunden, Zeugnisse, Fahrzeugbrief …). Auch im Wochenüberblick
 - **Tags in allen eigenen Bereichen** – einmal anlegen reicht (nur in Bereichen, die du allein nutzt; geteilte Bereiche und Absender bleiben getrennt); Dokumentarten lassen sich unter *Funktionen* ganz abschalten
-- **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Tags festlegen; danach als gelesen markieren, markieren, verschieben oder löschen
+- **E-Mail-Import mit Regeln:** Postfach per IMAP verbinden (Gmail, GMX, Web.de, T-Online, iCloud, IONOS …); Regeln nach Absender, Empfänger, Betreff, Text und Dateiname; Anhänge und/oder die Mail selbst als PDF übernehmen; Bereich, Absender, Art, Tags festlegen; danach als gelesen markieren, markieren, verschieben oder löschen. Findet auch Verträge in weitergeleiteten E-Mails und ZIP-Anhängen und sagt, was nicht übernommen wurde
 - Vorschau direkt im Browser, auch am Handy
+- **Verträge unterschreiben (Zusatzmodul):** PDF an Kunden schicken, die es ohne Konto direkt am Handy unterschreiben. Feste Verträge legst du als Vorlage an (Text mit Feldern wie Name oder Preis, oder ein fertiges PDF) und verschickst sie immer wieder. Alles Verschickte ist im Volltext durchsuchbar. Mit Einmalcode per E-Mail, Ablaufprotokoll, Unterschriftenblatt und digitalem Siegel gegen nachträgliche Änderungen. Einschalten unter *Einstellungen → Funktionen*. Es ist eine **einfache elektronische Signatur** (Art. 3 Nr. 10 eIDAS-VO): geeignet für Verträge ohne vorgeschriebene Form, nicht dort, wo das Gesetz Schriftform oder eine qualifizierte Signatur verlangt
 - **Teilen-Links:** einzelne Dokumente ohne Konto weitergeben (Steuerberater, Vermieter, Versicherung) – mit Ablaufdatum (1–90 Tage), optionalem Passwort und Zähler, wie oft geöffnet und heruntergeladen wurde. NexoraVault zeigt den Link fürs Internet und fürs Heimnetz und prüft, ob die Adressen erreichbar sind. Jederzeit beendbar
 - **Papierkorb:** Gelöschtes bleibt 30 Tage und lässt sich mit einem Klick zurückholen
 
@@ -187,6 +188,19 @@ E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellun
 **Ablage-Ordner:** Bereich öffnen (*Einstellungen → Bereiche*) und „Ablage-Ordner“ einschalten. Die Dateien liegen dann unter `ablage/<Bereich>/…` im Datenverzeichnis (Docker: `/data/ablage`) als Hardlinks – sie belegen keinen zusätzlichen Platz. NexoraVault hält den Ordner aktuell; dort nichts selbst ablegen, Änderungen gehören in die Oberfläche.
 
 Passwort vergessen? Auf dem Server: `sudo -u nexoravault nexoravault reset-password <benutzername>` (Docker: `docker exec nexoravault nexoravault reset-password <benutzername>`)
+
+Handy mit der Authenticator-App verloren und keine Notfallcodes? `sudo -u nexoravault nexoravault reset-2fa <benutzername>` (Docker: `docker exec nexoravault nexoravault reset-2fa <benutzername>`)
+
+## Auf einem öffentlichen Server betreiben
+
+1. **Nur über HTTPS:** Der Installer mit `--domain` richtet das ein. Bei Docker einen Reverse-Proxy davorsetzen und `NV_PUBLIC_URL=https://…` eintragen. Port 8090 darf von außen nicht erreichbar sein.
+2. **Zwei-Faktor-Anmeldung** für jedes Konto einschalten: *Einstellungen → Mein Konto*. Unter *Nutzer* sieht der Administrator, wer sie noch nicht hat.
+3. **Notfall-Schlüssel** außerhalb des Servers aufbewahren: *Einstellungen → Sicherheit*.
+4. **Sicherungen** täglich, verschlüsselt und auf einem anderen Server. Das Wiederherstellen einmal ausprobieren.
+5. **Updates zeitnah einspielen** – NexoraVault und das Betriebssystem.
+6. Docker: Der Dienst `updater` hat über den Docker-Socket volle Rechte auf dem Server. Wer das nicht möchte, löscht ihn und aktualisiert per Befehl.
+
+Fehlgeschlagene Anmeldungen stehen mit IP-Adresse im Protokoll (`Anmeldung fehlgeschlagen von …`), z. B. für fail2ban.
 
 ## Datenschutz (DSGVO)
 

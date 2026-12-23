@@ -3,7 +3,9 @@
 //! - Passwörter: Argon2id.
 //! - Sitzungen liegen serverseitig (widerrufbar): Cookie mit 256 Bit Zufall, in der DB nur der SHA-256.
 //! - CSRF: SameSite=Strict + Pflicht-Header `X-NV-Request` bei allen ändernden Anfragen.
-//! - Brute-Force: höchstens 10 Fehlversuche pro IP in 5 Minuten.
+//! - Brute-Force: höchstens 10 Fehlversuche pro IP in 5 Minuten. Gezählt wird VOR der Prüfung,
+//!   damit viele gleichzeitige Anfragen die Grenze nicht unterlaufen.
+//! - Zwei-Faktor-Anmeldung (TOTP) je Konto, siehe twofa.rs.
 //! - Bereiche: Jeder Zugriff auf Daten prüft die Mitgliedschaft im Bereich (`space_role`).
 
 use crate::{
@@ -185,7 +187,9 @@ pub fn client_ip(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> St
         None => addr.ip().is_loopback(),
     };
     if from_proxy {
-        let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+        // Der Header kann mehrfach vorkommen: Manche Proxys (HAProxy) hängen eine eigene Zeile an,
+        // statt die vorhandene zu verlängern. Nur die allerletzte stammt sicher vom Proxy.
+        let get = |n: &str| headers.get_all(n).iter().next_back().and_then(|v| v.to_str().ok());
         // Bei X-Forwarded-For zählt der letzte Eintrag (den hat unser Proxy angehängt – alles
         // davor kann der Client erfunden haben). X-Real-IP nur, wenn es den nicht gibt: Manche
         // Proxys reichen ein vom Client mitgeschicktes X-Real-IP unverändert durch.
@@ -213,33 +217,41 @@ fn attempt_key(key: &str) -> String {
     }
 }
 
-pub async fn check_attempts(state: &AppState, key: &str) -> ApiResult<()> {
+/// (höchstens so viele Fehlversuche, in so vielen Sekunden)
+fn limits(key: &str) -> (u32, u64) {
+    if key.starts_with("2fa:") {
+        // Sechsstellige Codes: strenger, sonst ließen sie sich mit Geduld erraten
+        (5, 900)
+    } else if key.starts_with("user:") || key.starts_with("link:") {
+        (MAX_ACCOUNT_ATTEMPTS, ATTEMPT_WINDOW_SECS)
+    } else {
+        (MAX_ATTEMPTS, ATTEMPT_WINDOW_SECS)
+    }
+}
+
+/// Einen Versuch belegen, BEVOR geprüft wird. Prüfen und Zählen passieren in einem Schritt:
+/// Auch tausend gleichzeitige Anfragen kommen nicht über die Grenze. Bei Erfolg den Versuch mit
+/// [`release_attempt`] zurückgeben.
+pub async fn reserve_attempt(state: &AppState, key: &str) -> ApiResult<()> {
     let key = &attempt_key(key);
     let mut map = state.login_attempts.lock().await;
-    map.retain(|_, (_, t)| t.elapsed().as_secs() < ATTEMPT_WINDOW_SECS);
-    let limit = if key.starts_with("user:") { MAX_ACCOUNT_ATTEMPTS } else { MAX_ATTEMPTS };
-    if map.get(key).is_some_and(|(n, _)| *n >= limit) {
-        return Err(ApiError::TooManyRequests);
-    }
+    map.retain(|k, (_, t)| t.elapsed().as_secs() < limits(k).1);
     // Liste voll (Flut von Versuchen): Neue Schlüssel werden nicht mehr einzeln gezählt –
     // dann gilt der gemeinsame Zähler, sonst wäre die Sperre einfach ausgehebelt.
-    if map.len() >= MAX_TRACKED && !map.contains_key(key) && map.get("overflow").is_some_and(|(n, _)| *n >= MAX_ATTEMPTS) {
+    let key = if map.len() >= MAX_TRACKED && !map.contains_key(key) { "overflow" } else { key };
+    let e = map.entry(key.to_string()).or_insert((0, Instant::now()));
+    if e.0 >= limits(key).0 {
         return Err(ApiError::TooManyRequests);
     }
+    e.0 += 1;
     Ok(())
 }
 
-pub async fn note_failure(state: &AppState, key: &str) {
-    let key = &attempt_key(key);
-    let mut map = state.login_attempts.lock().await;
-    if map.len() >= MAX_TRACKED && !map.contains_key(key) {
-        // Flut von Versuchen: alle neuen Schlüssel teilen sich einen Zähler
-        let e = map.entry("overflow".into()).or_insert((0, Instant::now()));
-        e.0 += 1;
-        return;
+/// Der Versuch war richtig: zählt nicht als Fehlversuch.
+pub async fn release_attempt(state: &AppState, key: &str) {
+    if let Some(e) = state.login_attempts.lock().await.get_mut(&attempt_key(key)) {
+        e.0 = e.0.saturating_sub(1);
     }
-    let e = map.entry(key.to_string()).or_insert((0, Instant::now()));
-    e.0 += 1;
 }
 
 fn session_cookie_header(state: &AppState, token: &str, max_age: i64) -> String {
@@ -268,6 +280,9 @@ pub async fn start_session(state: &AppState, user_id: &str, ip: &str, ua: &str) 
 pub struct LoginBody {
     username: String,
     password: String,
+    /// Code aus der Authenticator-App oder ein Notfallcode (nur bei Zwei-Faktor-Anmeldung)
+    #[serde(default)]
+    code: String,
 }
 
 pub async fn login(
@@ -278,8 +293,16 @@ pub async fn login(
 ) -> ApiResult<Response> {
     let ip = client_ip(&state, &addr, &headers);
     let account = format!("user:{}", body.username.trim().to_lowercase().chars().take(200).collect::<String>());
-    check_attempts(&state, &ip).await?;
-    check_attempts(&state, &account).await?;
+    // Von diesem Anschluss war das Konto schon angemeldet? Dann eigener Zähler – sonst könnte ein
+    // Fremder das Konto mit absichtlich falschen Passwörtern dauerhaft aussperren.
+    let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.ip = ?1 AND (u.username = ?2 OR (u.email <> '' AND lower(u.email) = lower(?2))))")
+        .bind(&ip)
+        .bind(body.username.trim())
+        .fetch_one(&state.db)
+        .await?;
+    let account = if known { format!("{account}|{ip}") } else { account };
+    reserve_attempt(&state, &ip).await?;
+    reserve_attempt(&state, &account).await?;
     let row: Option<(String, String, bool)> = sqlx::query_as("SELECT id, password_hash, disabled FROM users WHERE username = ? OR (email <> '' AND lower(email) = lower(?)) ORDER BY username = ?1 DESC LIMIT 1")
         .bind(body.username.trim())
         .bind(body.username.trim())
@@ -294,11 +317,26 @@ pub async fn login(
         }
     };
     if !ok {
-        note_failure(&state, &ip).await;
-        note_failure(&state, &account).await;
+        // Für den Administrator und Werkzeuge wie fail2ban ({:?} maskiert Zeilenumbrüche)
+        tracing::warn!("Anmeldung fehlgeschlagen von {ip}: {:?}", body.username.chars().take(64).collect::<String>());
         return Err(bad("Benutzername oder Passwort falsch"));
     }
+    release_attempt(&state, &ip).await;
+    release_attempt(&state, &account).await;
     let (user_id, ..) = row.expect("geprüft");
+    if crate::twofa::enabled(&state, &user_id).await? {
+        if body.code.trim().is_empty() {
+            // Passwort stimmt, es fehlt noch der Code – es gibt noch keine Sitzung
+            return Ok(Json(serde_json::json!({"ok": false, "second_factor": true})).into_response());
+        }
+        let key = format!("2fa:{user_id}");
+        reserve_attempt(&state, &key).await?;
+        if !crate::twofa::check(&state, &user_id, &body.code).await? {
+            tracing::warn!("Anmeldung fehlgeschlagen von {ip}: falscher Zwei-Faktor-Code");
+            return Err(bad("Der Code stimmt nicht oder ist abgelaufen. Nimm den aktuellen Code aus der App."));
+        }
+        release_attempt(&state, &key).await;
+    }
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let cookie = start_session(&state, &user_id, &ip, ua).await?;
     crate::audit::log(&state.db, Some(&user_id), None, "login", "", &ip).await;
@@ -413,14 +451,14 @@ pub async fn setup(
         return Err(ApiError::Forbidden);
     }
     let ip = client_ip(&state, &addr, &headers);
-    check_attempts(&state, &ip).await?;
+    reserve_attempt(&state, &ip).await?;
     let expected = std::fs::read_to_string(setup_code_path(&state)).unwrap_or_default();
     let given = body.setup_code.trim().to_uppercase();
     let expected = expected.trim();
     if expected.is_empty() || !bool::from(subtle::ConstantTimeEq::ct_eq(given.as_bytes(), expected.as_bytes())) {
-        note_failure(&state, &ip).await;
         return Err(bad("Einrichtungscode stimmt nicht. Er steht im Server-Protokoll (journalctl -u nexoravault) und in der Datei setup-code im Datenverzeichnis."));
     }
+    release_attempt(&state, &ip).await;
     let id = create_user(&state, body.username.trim(), &body.email, &body.password, true).await?;
     let _ = std::fs::remove_file(setup_code_path(&state));
     let cookie = start_session(&state, &id, &ip, "").await?;

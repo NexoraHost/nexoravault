@@ -9,6 +9,8 @@ export default function Login({ setup, onDone }: { setup: boolean; onDone: () =>
   const [password, setPassword] = useState('')
   const [password2, setPassword2] = useState('')
   const [code, setCode] = useState('')
+  const [second, setSecond] = useState(false)
+  const [otp, setOtp] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -19,7 +21,11 @@ export default function Login({ setup, onDone }: { setup: boolean; onDone: () =>
     setBusy(true)
     try {
       if (setup) await api('/setup', { body: { username, email, password, setup_code: code } })
-      else await api('/auth/login', { body: { username, password } })
+      else {
+        const r = await api<{ ok: boolean; second_factor?: boolean }>('/auth/login', { body: { username, password, code: otp } })
+        // Passwort stimmt, jetzt fehlt noch der Code vom Handy
+        if (r.second_factor) return setSecond(true)
+      }
       onDone()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -87,6 +93,11 @@ export default function Login({ setup, onDone }: { setup: boolean; onDone: () =>
             {setup && (
               <Field label="Passwort wiederholen">
                 <Input type="password" value={password2} onChange={(e) => setPassword2(e.target.value)} autoComplete="new-password" required />
+              </Field>
+            )}
+            {second && (
+              <Field label="Code aus deiner Authenticator-App" hint="Handy nicht da? Gib einen deiner Notfallcodes ein.">
+                <Input value={otp} onChange={(e) => setOtp(e.target.value)} autoComplete="one-time-code" autoFocus required className="font-mono tracking-wider" />
               </Field>
             )}
             {error && <p className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-sm text-bad">{error}</p>}

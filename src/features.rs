@@ -70,6 +70,9 @@ pub struct Features {
     /// Auch PDFs, die schon Text enthalten (Scanner mit eigener Texterkennung), selbst neu lesen
     #[serde(default = "yes")]
     pub ocr_redo: bool,
+    /// Zusatzmodul „Verträge unterschreiben“: PDFs an Außenstehende senden. Anfangs aus.
+    #[serde(default)]
+    pub sign: bool,
     /// Leistung: auto | eco | normal
     #[serde(default = "auto")]
     pub power: String,

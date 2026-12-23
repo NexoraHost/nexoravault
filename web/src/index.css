@@ -87,3 +87,8 @@ html.nv-app .nv-safe-top { padding-top: 0; }
   html.nv-app .nv-doc-bar { bottom: var(--nv-nav-h, 54px); }
   .nv-doc-bar-space { height: 64px; }
 }
+
+/* Handy: Eingabefelder mit mindestens 16px – sonst zoomt das iPhone beim Antippen hinein und bleibt so */
+@media (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
+}
