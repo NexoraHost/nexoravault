@@ -1,7 +1,7 @@
 import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
 import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2, LockOpen } from 'lucide-react'
-import { api, loadViews, onViewsChanged, setUnauthorizedHandler, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
+import { api, ApiError, loadViews, onViewsChanged, setUnauthorizedHandler, spaceLabel, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Modal, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
 const Overview = lazy(() => import('./pages/Overview'))
@@ -22,14 +22,17 @@ const Sign = lazy(() => import('./pages/Sign'))
 import { loadUpdate } from './components/UpdateCard'
 import { CONTRACT_PAGES } from './components/ContractTabs'
 import GlobalSearch from './components/GlobalSearch'
-import { setTimeZone } from './format'
+import { fmtSize, setTimeZone } from './format'
+import { dropDrafts } from './drafts'
 import { useFeatures } from './features'
 import { nativeApp, scheduleCalendarSync } from './native'
+import { clearShared, dropOldShared, readShared } from './shared'
 
 interface Ctx {
   me: Me
   status: Status
   spaces: Space[]
+  spacesLoaded: boolean
   /** null = alle Bereiche */
   space: string | null
   setSpace: (id: string | null) => void
@@ -181,11 +184,12 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
     if (loaded.current && space && !spaces.some((s) => s.id === space)) setSpace(null)
   }, [spaces, space, setSpace])
 
-  const targetSpace = useMemo(() => spaces.find((s) => s.id === space && s.role !== 'viewer') ?? spaces.find((s) => s.role !== 'viewer'), [spaces, space])
+  // Bereiche, in die jemand anderes einen eingetragen hat, nur nehmen, wenn sie ausgewählt sind
+  const targetSpace = useMemo(() => spaces.find((s) => s.id === space && s.role !== 'viewer') ?? spaces.find((s) => s.role !== 'viewer' && !s.invited), [spaces, space])
 
   const writable = useMemo(() => spaces.filter((s) => s.role !== 'viewer'), [spaces])
   // „Alle Bereiche“ gewählt und mehrere möglich → vor dem Hochladen fragen, wohin
-  const mustPick = writable.length > 1 && !writable.some((s) => s.id === space)
+  const mustPick = (writable.length > 1 || writable.some((s) => s.invited)) && !writable.some((s) => s.id === space)
   const [ask, setAsk] = useState<{ files: File[]; done: (ids: string[]) => void } | null>(null)
 
   const doUpload = useCallback(
@@ -261,7 +265,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
     }
   }, [uploadFiles])
 
-  const ctx: Ctx = { me, status, spaces, space, setSpace, reloadSpaces, reloadMe, targetSpace, mustPick, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
+  const ctx: Ctx = { me, status, spaces, spacesLoaded: loaded.current, space, setSpace, reloadSpaces, reloadMe, targetSpace, mustPick, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
 
   return (
     <AppCtx.Provider value={ctx}>
@@ -330,8 +334,8 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               className="flex w-full items-center gap-3 rounded-lg border border-line px-4 py-3 text-left hover:border-accent hover:bg-surface-2"
             >
               <FolderLock className="size-4 shrink-0 text-accent" />
-              <span className="flex-1 font-medium">{s.name}</span>
-              <span className="text-xs text-muted">{s.members > 1 ? `geteilt · ` : ''}{s.documents} {s.documents === 1 ? 'Dokument' : 'Dokumente'}</span>
+              <span className="flex-1 font-medium">{spaceLabel(s)}</span>
+              <span className="text-xs text-muted">{s.members > 1 && !s.invited ? `geteilt · ` : ''}{s.documents} {s.documents === 1 ? 'Dokument' : 'Dokumente'}</span>
             </button>
           ))}
         </div>
@@ -587,9 +591,6 @@ function BottomNav() {
   )
 }
 
-let sharedDone = ''
-
-/** Über „Teilen → NexoraVault“ (Android) empfangene Dateien hochladen. */
 /** Handy-Kalender beim Start und beim Zurückkehren in die App abgleichen. */
 function CalendarAutoSync() {
   useEffect(() => {
@@ -601,40 +602,91 @@ function CalendarAutoSync() {
   return null
 }
 
+/**
+ * Über „Teilen → NexoraVault“ empfangene Dateien: immer erst zeigen und fragen. Auch fremde Webseiten
+ * und Apps können etwas herüberreichen, und vielleicht hat jemand anderes geteilt.
+ */
 function SharedFiles() {
-  const { uploadFiles, targetSpace } = useApp()
+  const { me, uploadFiles, targetSpace, mustPick, spacesLoaded } = useApp()
   const loc = useLocation()
   const nav = useNavigate()
+  const n = Number(new URLSearchParams(loc.search).get('shared') || 0)
+  const [files, setFiles] = useState<File[] | null>(null)
+  const taken = useRef('')
+  const toast = useToast()
   useEffect(() => {
-    const n = Number(new URLSearchParams(loc.search).get('shared') || 0)
-    if (!n || !targetSpace || (!nativeApp && !('caches' in window))) return
-    // Effekt läuft erneut, wenn sich Bereich/Upload-Funktion ändern – geteilte Dateien nur einmal hochladen.
-    if (sharedDone === loc.key) return
-    sharedDone = loc.key
-    ;(async () => {
-      const cache = nativeApp ? null : await caches.open('nv-share')
-      const files: File[] = []
-      for (let i = 0; i < n; i++) {
-        // Android-App: liefert die geteilten Dateien selbst unter /__app_shared/<n>
-        const r = cache ? await cache.match(`/shared/${i}`) : await fetch(`/__app_shared/${i}`, { cache: 'no-store' }).then((x) => (x.ok ? x : undefined))
-        if (!r) continue
-        const blob = await r.blob()
-        files.push(new File([blob], decodeURIComponent(r.headers.get('x-name') || `geteilt-${i}`), { type: blob.type }))
-        if (cache) await cache.delete(`/shared/${i}`)
+    // Die App gibt jede Datei nur einmal heraus – pro Aufruf also nur einmal lesen
+    if (!(n > 0) || taken.current === loc.key) return
+    taken.current = loc.key
+    readShared(n)
+      .catch(() => [])
+      .then((f) => {
+        if (f.length) return setFiles(f)
+        clearShared()
+        nav('/documents', { replace: true })
+        toast.error('Die geteilten Dateien sind nicht mehr da. Bitte teile sie noch einmal.')
+      })
+  }, [n, loc.key]) // eslint-disable-line react-hooks/exhaustive-deps
+  const close = useCallback(() => {
+    setFiles(null)
+    clearShared()
+    nav('/documents', { replace: true })
+  }, [nav])
+  if (!files) return null
+  const many = files.length > 1
+  return (
+    <Modal
+      open
+      onClose={close}
+      title={many ? `${files.length} geteilte Dateien hochladen?` : 'Geteilte Datei hochladen?'}
+      footer={
+        <>
+          <Button variant="ghost" onClick={close}>
+            Verwerfen
+          </Button>
+          <Button
+            disabled={!targetSpace && !mustPick}
+            icon={<UploadIcon className="size-4" />}
+            onClick={() => {
+              close()
+              uploadFiles(files)
+            }}
+          >
+            Hochladen
+          </Button>
+        </>
       }
-      nav('/documents', { replace: true })
-      if (files.length) uploadFiles(files)
-    })()
-  }, [loc.search, targetSpace, uploadFiles, nav])
-  return null
+    >
+      <ul className="max-h-60 space-y-1.5 overflow-y-auto text-sm">
+        {files.map((f, i) => (
+          <li key={i} className="flex items-center gap-2.5">
+            <FileText className="size-4 shrink-0 text-accent" />
+            <span className="min-w-0 flex-1 break-words">{f.name}</span>
+            <span className="shrink-0 text-xs text-muted">{fmtSize(f.size)}</span>
+          </li>
+        ))}
+      </ul>
+      <p className="mt-4 text-sm text-muted">
+        {targetSpace || mustPick
+          ? `${mustPick ? 'Den Bereich wählst du im nächsten Schritt' : `Landet in „${targetSpace?.name}“`}, angemeldet als ${me.display_name || me.username}. Hast du nichts geteilt, wähle „Verwerfen“.`
+          : spacesLoaded && 'Du hast in keinem Bereich Schreibrechte – hochladen geht deshalb nicht.'}
+      </p>
+    </Modal>
+  )
 }
 
 function Gate() {
   const [status, setStatus] = useState<Status | null>(null)
   const [me, setMe] = useState<Me | null | undefined>(undefined)
+  // War auf dieser Seite schon jemand angemeldet? Dann liegen noch dessen Daten im Speicher.
+  const used = useRef(false)
+  const toast = useToast()
   const loadMe = useCallback(async () => {
     try {
-      setMe(await api<Me>('/me'))
+      const m = await api<Me>('/me')
+      used.current = true
+      dropDrafts(m.id)
+      setMe(m)
     } catch {
       setMe(null)
     }
@@ -642,11 +694,22 @@ function Gate() {
   useEffect(() => {
     api<Status>('/status').then(setStatus).catch(() => {})
     loadMe()
-    setUnauthorizedHandler(() => setMe(null))
+    setUnauthorizedHandler(() => {
+      clearShared()
+      setMe(null)
+    })
+    dropOldShared().catch(() => {})
   }, [loadMe])
   const logout = async () => {
-    await api('/auth/logout', { method: 'POST' }).catch(() => {})
+    try {
+      await api('/auth/logout', { method: 'POST' })
+    } catch (e) {
+      // Ohne Antwort des Servers gilt die Anmeldung weiter – das darf nicht nach „abgemeldet“ aussehen
+      if (!(e instanceof ApiError && e.status === 401)) return toast.error('Abmelden hat nicht geklappt – du bist noch angemeldet. Bitte versuche es gleich noch einmal.')
+    }
     invalidateMeta()
+    dropDrafts()
+    await clearShared()
     setMe(null)
   }
   if (status) setTimeZone(status.timezone, status.timezone_set)
@@ -656,6 +719,8 @@ function Gate() {
       <Login
         setup={status.setup_needed}
         onDone={async () => {
+          // Neu laden: nichts vom vorigen Nutzer (Ansichten, Tags, Zwischenspeicher) bleibt stehen
+          if (used.current) return location.reload()
           // Nach der Anmeldung liefert der Server auch Version und Werkzeuge
           setStatus(await api<Status>('/status').catch(() => ({ ...status, setup_needed: false })))
           await loadMe()

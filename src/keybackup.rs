@@ -25,9 +25,12 @@ pub async fn is_confirmed(state: &AppState) -> bool {
 #[derive(Deserialize)]
 pub struct RevealBody {
     password: String,
+    /// nur bei Zwei-Faktor-Anmeldung
+    #[serde(default)]
+    code: String,
 }
 
-/// Schlüssel anzeigen – nur Admin, nur mit erneuter Passwort-Eingabe, wird protokolliert.
+/// Schlüssel anzeigen – nur Admin, nur mit erneuter Passwort-Eingabe (und Code), wird protokolliert.
 pub async fn reveal(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
@@ -36,12 +39,17 @@ pub async fn reveal(
     Json(b): Json<RevealBody>,
 ) -> ApiResult<Response> {
     let ip = client_ip(&state, &addr, &headers);
-    crate::auth::reserve_attempt(&state, &ip).await?;
-    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&admin.id).fetch_one(&state.db).await?;
-    if !crate::auth::verify_password_async(&b.password, &hash).await {
-        return Err(bad("Passwort stimmt nicht"));
+    // Ohne Verschlüsselung braucht man ihn nicht – und eine untergeschobene offene Datenbank
+    // (mit eigenem Administrator) bekäme sonst den Schlüssel zu den echten, verschlüsselten Daten.
+    if state.vault.mode != crate::crypto::FileMode::Encrypted {
+        return Err(bad("Die Speicherung ist unverschlüsselt – hier gibt es keinen Notfall-Schlüssel."));
     }
-    crate::auth::release_attempt(&state, &ip).await;
+    if let Err(e) = crate::twofa::confirm(&state, &admin, &b.password, &b.code).await {
+        if !b.password.is_empty() && !matches!(e, crate::error::ApiError::TooManyRequests) {
+            crate::audit::log(&state.db, Some(&admin.id), None, "key.reveal_failed", "", &ip).await;
+        }
+        return Err(e);
+    }
     let key = state.vault.key_hex();
     let grouped: String = key.as_bytes().chunks(8).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(" ");
     let qr = qrcode::QrCode::with_error_correction_level(key.as_bytes(), qrcode::EcLevel::M)

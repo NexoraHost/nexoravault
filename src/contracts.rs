@@ -503,6 +503,11 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(b): J
 /// Vertrag speichern (Rechte prüft der Aufrufer). `user` = None: automatisch angelegt.
 pub async fn insert(state: &AppState, mut b: Body, user: Option<&str>) -> ApiResult<String> {
     validate(&mut b)?;
+    // Übersicht und Vorschläge vergleichen immer alle Verträge
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contracts WHERE space_id = ?").bind(&b.space_id).fetch_one(&state.db).await?;
+    if count >= 10_000 {
+        return Err(bad("In diesem Bereich gibt es schon 10.000 Verträge – lösche zuerst alte."));
+    }
     let id = new_id();
     sqlx::query(
         "INSERT INTO contracts (id, space_id, title, provider, provider_address, category, contract_number, customer_number, amount_cents, billing_interval, start_date, initial_term_months, renewal_mode, renewal_months, notice_value, notice_unit, cancelled_on, ends_on, remind_days, notes, created_at, updated_at)

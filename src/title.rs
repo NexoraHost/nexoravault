@@ -24,6 +24,10 @@ const MONTHS: [&str; 12] = ["Januar", "Februar", "März", "April", "Mai", "Juni"
 /// Höchstlänge des ganzen Titels (Zeichen)
 const MAX: usize = 80;
 
+/// Mehr von einem Absendernamen bzw. einer Betreffzeile (Zeichen) wird nicht angesehen
+const MAX_NAME: usize = 200;
+const MAX_SUBJECT: usize = 400;
+
 pub struct Input<'a> {
     pub text: &'a str,
     /// Absender (zugeordneter Absender oder erkannter Name)
@@ -97,6 +101,8 @@ pub fn short_sender(name: &str) -> String {
     static ACAD: OnceLock<Regex> = OnceLock::new();
     static COUNTRY: OnceLock<Regex> = OnceLock::new();
     static LABELP: OnceLock<Regex> = OnceLock::new();
+    // Längere „Namen“ gibt es nicht; ohne Grenze würde das Abschneiden unten quadratisch teuer
+    let name = name.char_indices().nth(MAX_NAME).map_or(name, |(i, _)| &name[..i]);
     // „Verkäufer: Stefan Lehner“
     let name = re(&LABELP, r"^[\p{L}-]+:\s*").replace(name.trim(), "");
     let s = re(&PAREN, r"\s*\([^)]*\)").replace_all(&name, "");
@@ -301,7 +307,8 @@ fn clean_subject(raw: &str, sender: Option<&str>) -> String {
     static LIQ: OnceLock<Regex> = OnceLock::new();
     static TAX: OnceLock<Regex> = OnceLock::new();
     static EVENT: OnceLock<Regex> = OnceLock::new();
-    let mut s = raw.trim().to_string();
+    let raw = raw.trim();
+    let mut s = raw.char_indices().nth(MAX_SUBJECT).map_or(raw, |(i, _)| &raw[..i]).to_string();
     loop {
         let next = re(&PREFIX, r"(?i)^(?:betreff|betr\.|subject|thema|gegenstand|hier|re|aw|wg|wtr|fwd?|fw|vorgang)\s*[:.]\s*").replace(&s, "").into_owned();
         if next == s {
@@ -363,10 +370,8 @@ fn clean_subject(raw: &str, sender: Option<&str>) -> String {
     // Absender am Anfang des Betreffs: „Telekom Mobilfunk Rechnung“ → „Mobilfunk Rechnung“
     if let Some(sender) = sender {
         for name in [sender.to_string(), short_sender(sender)] {
-            let lower = s.to_lowercase();
-            let n = name.to_lowercase();
-            if n.chars().count() >= 2 && lower.starts_with(&n) {
-                let rest = s[name.len()..].trim_start_matches([' ', ':', '-', '–', '·', ',']).to_string();
+            if let Some(len) = crate::detect::prefix_len(&s, &name).filter(|_| name.chars().count() >= 2) {
+                let rest = s[len..].trim_start_matches([' ', ':', '-', '–', '·', ',']).to_string();
                 if subject_word().is_match(&rest) {
                     s = rest;
                 }
@@ -715,7 +720,7 @@ fn mail_from(lines: &[&str]) -> Option<String> {
     static R: OnceLock<Regex> = OnceLock::new();
     let c = lines.iter().take(8).find_map(|l| re(&R, r#"(?i)^(?:von|from)\s*:\s*"?([^"<@]*?)"?\s*<?([\w.+-]+)@([\w-]+)\.[\w.]+>?\s*$"#).captures(l))?;
     let name = c[1].trim();
-    if name.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
+    if name.chars().filter(|c| c.is_alphabetic()).count() >= 3 && name.chars().count() <= MAX_NAME {
         return Some(name.to_string());
     }
     let dom = &c[3];
@@ -789,7 +794,7 @@ fn recipient(lines: &[&str]) -> Option<String> {
 
 /// Titel für ein Dokument, oder nichts, wenn sich keiner sicher genug bilden lässt
 pub fn generate(i: &Input) -> Option<String> {
-    let cleaned = ocr_digits(&crate::ocrfix::clean(i.text));
+    let cleaned = ocr_digits(&crate::ocrfix::clean(&crate::detect::bounded(i.text)));
     let lines: Vec<&str> = cleaned.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() {
         return None;
@@ -1133,7 +1138,7 @@ pub fn generate(i: &Input) -> Option<String> {
     let fits = |prefix: &Option<String>, subject: &str| prefix.as_ref().map_or(0, |p| p.chars().count() + 3) + join_len(&[subject, &period]) + suffix.chars().count() <= MAX;
     if !fits(&prefix, &subject) {
         if let Some(m) = subject_word().find(&subject) {
-            let start = subject[..m.start()].rfind(char::is_whitespace).map_or(0, |p| p + 1);
+            let start = subject[..m.start()].char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(p, c)| p + c.len_utf8());
             if start > 0 {
                 subject = capitalize(&subject[start..]);
             }
@@ -1356,7 +1361,7 @@ pub fn template_of(title: &str) -> Option<String> {
 
 /// Zeitraum, für den ein Dokument gilt: (Monat, Jahr) – aus dem Text oder dem Datum
 pub fn period_of(text: &str, date: Option<&str>) -> (Option<u32>, Option<i32>) {
-    let cleaned = ocr_digits(&crate::ocrfix::clean(text));
+    let cleaned = ocr_digits(&crate::ocrfix::clean(&crate::detect::bounded(text)));
     let date = date.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).or_else(|| first_date(&cleaned));
     if let Some(p) = period_in_text(&cleaned) {
         // „November 2026“, „November–Dezember 2026“
@@ -1436,6 +1441,34 @@ pub fn learned(examples: &[String], text: &str, date: Option<&str>) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn titel(text: &str, doc_type: Option<&str>, sender: Option<&str>) {
+        generate(&Input { text, sender, doc_type, date: None, ex: &Extracted::default(), own: &[] });
+    }
+
+    #[test]
+    fn riesige_zeilen_bremsen_nicht() {
+        let start = std::time::Instant::now();
+        clean_subject(&"Re: ".repeat(200_000), Some("Telekom"));
+        short_sender(&"Firma GmbH ".repeat(100_000));
+        for text in [format!("Betreff: {}", "Re: Ihr Schreiben vom ".repeat(50_000)), format!("Von: {}<a@b.de>\nBetreff: Hallo", "Firma GmbH ".repeat(50_000))] {
+            titel(&text, None, None);
+        }
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    /// Zeichen, die beim Kleinschreiben ihre Länge ändern, und geschützte Leerzeichen
+    #[test]
+    fn sonderzeichen_stuerzen_nicht_ab() {
+        for name in ["A\u{212A}\u{212A}", "GROẞ", "İİ"] {
+            for s in ["Akkü Rechnung", "groß Rechnung für März", "i̇i̇ Rechnung"] {
+                clean_subject(s, Some(name));
+            }
+        }
+        let long = format!("Rechnung\u{a0}{}", "wort\u{a0}".repeat(40));
+        titel("Betreff: Rechnung Nummer 4711 vom 01.12.2026", Some(&long), Some(&long));
+        titel(&format!("Betreff: {}\u{a0}Zahlungsaufforderung", "Letzte\u{a0}außergerichtliche\u{a0}".repeat(4)), None, Some("Telekom"));
+    }
 
     #[test]
     fn weak_names() {

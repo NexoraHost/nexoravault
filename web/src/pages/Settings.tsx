@@ -37,8 +37,10 @@ import { PLAY_URL, nativeApp, hasCalendar, calendarItems, calendarStatus, type C
 import { DEADLINE_KINDS } from "../format";
 import {
   api,
+  ApiError,
   FIELD_TYPES,
   loadFeatures,
+  spaceLabel,
   type CustomField,
   type FeatureInfo,
   type Features,
@@ -825,7 +827,15 @@ const ACTIONS: Record<string, string> = {
   "sign.template_delete": "Vertragsvorlage gelöscht",
   "member.set": "Mitglied/Rolle gesetzt",
   "member.remove": "Mitglied entfernt",
+  "share.download": "über Teilen-Link abgerufen",
+  "share.guessing": "Teilen-Link: viele falsche Passwörter",
+  "space.owner": "Besitzer übertragen",
   "import.paperless": "Paperless-Import gestartet",
+  "document.title_auto": "Titel automatisch vergeben",
+  "titles.preview": "Titelvorschläge vom Administrator angesehen",
+  "import.cancel": "Paperless-Import abgebrochen",
+  export: "Alle Dokumente exportiert",
+  "export.tax": "Steuer-Export heruntergeladen",
 };
 
 const ALGOS: { id: MatchAlgo; label: string; hint: string }[] = [
@@ -1260,6 +1270,8 @@ interface Job {
   message: string;
   source: string;
   created_at: string;
+  /** läuft in einem fremden Bereich (sehen nur Administratoren) */
+  foreign: boolean;
 }
 
 function Import() {
@@ -1270,14 +1282,19 @@ function Import() {
   // Bereiche kommen evtl. erst nach dem ersten Anzeigen – dann gilt der erste, den die Auswahl zeigt
   const spaceId = owned.some((s) => s.id === form.space_id)
     ? form.space_id
-    : (owned[0]?.id ?? "");
+    : (owned.find((s) => !s.invited)?.id ?? "");
   const [jobs, setJobs] = useState<Job[]>([]);
   const [busy, setBusy] = useState(false);
   const load = () =>
     api<Job[]>("/import/jobs")
       .then(setJobs)
       .catch(() => {});
-  const running = jobs.some((j) => j.status === "running");
+  const running = jobs.some((j) => j.status === "running" && !j.foreign);
+  const cancel = (id: string) =>
+    api(`/import/jobs/${id}`, { method: "DELETE" })
+      .then(() => toast.ok("Import abgebrochen"))
+      .catch((err) => toast.error(err))
+      .finally(load);
   useEffect(() => {
     load();
   }, []);
@@ -1340,11 +1357,17 @@ function Import() {
           <Field label="In Bereich">
             <Select
               value={spaceId}
+              required
               onChange={(e) => setForm({ ...form, space_id: e.target.value })}
             >
+              {!spaceId && (
+                <option value="" disabled>
+                  Bitte wählen
+                </option>
+              )}
               {owned.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name}
+                  {spaceLabel(s)}
                 </option>
               ))}
             </Select>
@@ -1375,7 +1398,9 @@ function Import() {
             return (
               <div key={j.id} className="space-y-2 px-5 py-3 text-sm">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-muted">{j.source}</span>
+                  <span className="truncate text-muted">
+                    {j.foreign ? "Import eines anderen Benutzers" : j.source}
+                  </span>
                   <Badge
                     tone={
                       j.status === "done"
@@ -1404,6 +1429,15 @@ function Import() {
                   {j.imported} übernommen · {j.skipped} übersprungen ·{" "}
                   {j.failed} Fehler · von {j.total} · {fmtDate(j.created_at)}
                 </div>
+                {j.status === "running" && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => cancel(j.id)}
+                  >
+                    Import abbrechen
+                  </Button>
+                )}
                 {j.summary && (
                   <div className="text-xs text-muted">{j.summary}</div>
                 )}
@@ -1443,6 +1477,10 @@ function UsersTab() {
     password: "",
     is_admin: false,
   });
+  // Bei fremden Zugängen und Adminrechten fragt der Server nach dem eigenen Passwort (und Code)
+  const [ask, setAsk] = useState<{ text: string; run: (own: { current_password: string; code: string }) => Promise<void> } | null>(null);
+  const [own, setOwn] = useState({ current_password: "", code: "" });
+  const [busy, setBusy] = useState(false);
   const load = () => api<UserRow[]>("/users").then(setUsers).catch(toast.error);
   useEffect(() => {
     load();
@@ -1451,15 +1489,34 @@ function UsersTab() {
     u: UserRow,
     patch: Partial<UserRow> & { password?: string; reset_two_factor?: boolean },
   ) => {
-    try {
+    const send = async (extra: object) => {
       await api(`/users/${u.id}`, {
         method: "PUT",
-        body: { is_admin: u.is_admin, disabled: u.disabled, ...patch },
+        body: { is_admin: u.is_admin, disabled: u.disabled, ...patch, ...extra },
       });
       load();
       if (patch.password) toast.ok("Passwort gesetzt");
+    };
+    if (patch.password || patch.reset_two_factor || patch.is_admin || (u.is_admin && patch.disabled === false))
+      return setAsk({ text: patch.password ? `Neues Passwort für ${u.username} setzen` : patch.reset_two_factor ? `Zwei-Faktor-Anmeldung von ${u.username} zurücksetzen` : `${u.username} zum Administrator machen`, run: send });
+    try {
+      await send({});
     } catch (e) {
       toast.error(e);
+    }
+  };
+  const confirmOwn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ask) return;
+    setBusy(true);
+    try {
+      await ask.run(own);
+      setAsk(null);
+      setOwn({ current_password: "", code: "" });
+    } catch (err) {
+      toast.error(err);
+    } finally {
+      setBusy(false);
     }
   };
   const remove = async (u: UserRow) => {
@@ -1469,21 +1526,38 @@ function UsersTab() {
       )
     )
       return;
-    try {
-      await api(`/users/${u.id}`, { method: "DELETE" });
+    const send = async (query = "") => {
+      await api(`/users/${u.id}${query}`, { method: "DELETE" });
       load();
+    };
+    try {
+      try {
+        await send();
+      } catch (e) {
+        // Geteilte Bereiche, in denen sonst nur Leser sind
+        if (!(e instanceof ApiError) || e.status !== 409) throw e;
+        if (confirmAction(`${e.message}\n\nOK: Die Person wird Besitzer.`)) await send("?readonly_spaces=handover");
+        else if (confirmAction("Stattdessen diese Bereiche mit allen Dokumenten endgültig löschen?")) await send("?readonly_spaces=delete");
+      }
     } catch (e) {
       toast.error(e);
     }
   };
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      await api("/users", { body: form });
+    const send = async (extra: object) => {
+      await api("/users", { body: { ...form, ...extra } });
       setCreate(false);
       setForm({ username: "", email: "", password: "", is_admin: false });
       toast.ok("Konto angelegt – jetzt unter „Bereiche & Teilen“ einladen");
       load();
+    };
+    if (form.is_admin) {
+      setCreate(false);
+      return setAsk({ text: `${form.username} als Administrator anlegen`, run: send });
+    }
+    try {
+      await send({});
     } catch (err) {
       toast.error(err);
     }
@@ -1569,6 +1643,28 @@ function UsersTab() {
           </div>
         ))}
       </div>
+      <Modal
+        open={!!ask}
+        onClose={() => (setAsk(null), setOwn({ current_password: "", code: "" }))}
+        title="Mit deinem Passwort bestätigen"
+        footer={
+          <Button type="submit" form="own-form" loading={busy}>
+            Bestätigen
+          </Button>
+        }
+      >
+        <form id="own-form" onSubmit={confirmOwn} className="space-y-4">
+          <p className="text-sm">{ask?.text}</p>
+          <Field label="Dein eigenes Passwort">
+            <Input type="password" value={own.current_password} onChange={(e) => setOwn({ ...own, current_password: e.target.value })} autoComplete="current-password" required autoFocus />
+          </Field>
+          {me.two_factor && (
+            <Field label="Code aus deiner Authenticator-App" hint="Jeder Code gilt nur einmal.">
+              <Input value={own.code} onChange={(e) => setOwn({ ...own, code: e.target.value })} autoComplete="one-time-code" required className="font-mono tracking-wider" />
+            </Field>
+          )}
+        </form>
+      </Modal>
       <Modal
         open={create}
         onClose={() => setCreate(false)}
@@ -1991,9 +2087,10 @@ interface KeyInfo {
 
 /** Notfall-Schlüssel und Verschlüsselungsstatus (nur Admins). */
 function Security() {
-  const { status, keyBackedUp } = useApp();
+  const { me, status, keyBackedUp } = useApp();
   const toast = useToast();
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
   const [info, setInfo] = useState<KeyInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(!status.key_backup_needed);
@@ -2002,8 +2099,9 @@ function Security() {
     e.preventDefault();
     setBusy(true);
     try {
-      setInfo(await api<KeyInfo>("/admin/key", { body: { password } }));
+      setInfo(await api<KeyInfo>("/admin/key", { body: { password, code } }));
       setPassword("");
+      setCode("");
     } catch (err) {
       toast.error(err);
     } finally {
@@ -2134,6 +2232,11 @@ function Security() {
                     required
                   />
                 </Field>
+                {me.two_factor && (
+                  <Field label="Code aus der App">
+                    <Input value={code} onChange={(e) => setCode(e.target.value)} autoComplete="one-time-code" required className="font-mono tracking-wider" />
+                  </Field>
+                )}
                 <Button
                   type="submit"
                   loading={busy}
@@ -2576,15 +2679,17 @@ function FeaturesTab({ part }: { part: "smart" | "power" }) {
 function AutoTitleExisting() {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
-  const [list, setList] = useState<{ total: number; items: { id: string; old: string; new: string }[] } | null>(null);
+  const [list, setList] = useState<{ total: number; others: number; items: { id: string; old: string; new: string }[] } | null>(null);
   const [skip, setSkip] = useState<Set<string>>(new Set());
+  const [others, setOthers] = useState(false);
   const check = async () => {
     setBusy(true);
     try {
-      const r = await api<{ total: number; items: { id: string; old: string; new: string }[] }>("/settings/titles/preview");
+      const r = await api<{ total: number; others: number; items: { id: string; old: string; new: string }[] }>("/settings/titles/preview");
       if (r.total === 0) toast.ok("Alle vorhandenen Dokumente haben schon sprechende Titel");
       else {
         setSkip(new Set());
+        setOthers(false);
         setList(r);
       }
     } catch (e) {
@@ -2597,10 +2702,9 @@ function AutoTitleExisting() {
     if (!list) return;
     setBusy(true);
     try {
-      const all = skip.size === 0 && list.total === list.items.length;
       const ids = list.items.filter((x) => !skip.has(x.id)).map((x) => x.id);
-      const r = await api<{ changed: number }>("/settings/titles/apply", { method: "POST", body: all ? {} : { ids } });
-      toast.ok(`${r.changed} $Titel geändert – zurückholen geht am Dokument`);
+      const r = await api<{ changed: number }>("/settings/titles/apply", { method: "POST", body: { ids, others } });
+      toast.ok(`${r.changed} Titel geändert – zurückholen geht am Dokument`);
       setList(null);
     } catch (e) {
       toast.error(e);
@@ -2608,7 +2712,8 @@ function AutoTitleExisting() {
       setBusy(false);
     }
   };
-  const chosen = list ? list.items.filter((x) => !skip.has(x.id)).length : 0;
+  const chosen = list ? list.items.filter((x) => !skip.has(x.id)).length + (others ? list.others : 0) : 0;
+  const own = list ? list.total - list.others : 0;
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3 text-xs">
       <span className="text-muted">Vorhandene Dokumente mit nichtssagendem Titel nachträglich umbenennen – vorher siehst du jeden Vorschlag.</span>
@@ -2633,33 +2738,46 @@ function AutoTitleExisting() {
       >
         {list && (
           <div className="space-y-2">
-            <p className="text-xs text-muted">
-              {list.total} {list.total === 1 ? "Dokument hat" : "Dokumente haben"} einen nichtssagenden Titel
-              {list.total > list.items.length ? ` – die neuesten ${list.items.length} stehen hier, der Rest geht in einem weiteren Durchgang` : ""}. Haken weg, wo du den alten Titel behalten willst.
-            </p>
-            <ul className="max-h-[55vh] divide-y divide-line overflow-y-auto rounded-lg border border-line">
-              {list.items.map((x) => (
-                <li key={x.id}>
-                  <label className="flex cursor-pointer items-start gap-3 px-3 py-2">
-                    <input
-                      type="checkbox"
-                      className="mt-1"
-                      checked={!skip.has(x.id)}
-                      onChange={(e) => {
-                        const n = new Set(skip);
-                        if (e.target.checked) n.delete(x.id);
-                        else n.add(x.id);
-                        setSkip(n);
-                      }}
-                    />
-                    <span className="min-w-0">
-                      <span className="block truncate text-xs text-muted line-through">{x.old}</span>
-                      <span className="block text-sm font-medium">{x.new}</span>
-                    </span>
-                  </label>
-                </li>
-              ))}
-            </ul>
+            {own > 0 && (
+              <p className="text-xs text-muted">
+                {own} {own === 1 ? "Dokument hat" : "Dokumente haben"} einen nichtssagenden Titel
+                {own > list.items.length ? ` – die neuesten ${list.items.length} stehen hier, der Rest geht in einem weiteren Durchgang` : ""}. Haken weg, wo du den alten Titel behalten willst.
+              </p>
+            )}
+            {list.others > 0 && (
+              <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-line px-3 py-2 text-xs">
+                <input type="checkbox" className="mt-0.5" checked={others} onChange={(e) => setOthers(e.target.checked)} />
+                <span>
+                  {own > 0 ? "Dazu " : ""}
+                  {list.others} {list.others === 1 ? "Dokument" : "Dokumente"} in Bereichen, in denen du nicht Mitglied bist. Deren Titel siehst du hier nicht – mit Haken werden sie trotzdem umbenannt.
+                </span>
+              </label>
+            )}
+            {own > 0 && (
+              <ul className="max-h-[55vh] divide-y divide-line overflow-y-auto rounded-lg border border-line">
+                {list.items.map((x) => (
+                  <li key={x.id}>
+                    <label className="flex cursor-pointer items-start gap-3 px-3 py-2">
+                      <input
+                        type="checkbox"
+                        className="mt-1"
+                        checked={!skip.has(x.id)}
+                        onChange={(e) => {
+                          const n = new Set(skip);
+                          if (e.target.checked) n.delete(x.id);
+                          else n.add(x.id);
+                          setSkip(n);
+                        }}
+                      />
+                      <span className="min-w-0">
+                        <span className="block truncate text-xs text-muted line-through">{x.old}</span>
+                        <span className="block text-sm font-medium">{x.new}</span>
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
       </Modal>

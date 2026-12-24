@@ -29,10 +29,11 @@ struct Row {
     doc_type: Option<String>,
     correspondent_id: Option<String>,
     doc_type_id: Option<String>,
+    created_by: Option<String>,
 }
 
 const SELECT: &str = "SELECT d.id, d.space_id, d.title, d.original_name, d.content, d.source, d.doc_date, d.extracted,
-    c.name AS correspondent, t.name AS doc_type, d.correspondent_id, d.doc_type_id
+    c.name AS correspondent, t.name AS doc_type, d.correspondent_id, d.doc_type_id, d.created_by
     FROM documents d LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN doc_types t ON t.id = d.doc_type_id";
 
 /// Kommt für einen automatischen Titel in Frage (ohne den Text anzusehen)
@@ -108,12 +109,14 @@ async fn examples(state: &AppState, r: &Row) -> Vec<String> {
 }
 
 async fn proposals(state: &AppState, rows: Vec<Row>) -> Vec<(Row, String)> {
-    let mut own_by_space: std::collections::HashMap<String, Vec<String>> = Default::default();
+    let mut own_by_space: std::collections::HashMap<(String, Option<String>), Vec<String>> = Default::default();
     let mut items = Vec::with_capacity(rows.len());
     let mut cache: std::collections::HashMap<(String, Option<String>, Option<String>), Vec<String>> = Default::default();
     for r in rows {
-        if !own_by_space.contains_key(&r.space_id) {
-            own_by_space.insert(r.space_id.clone(), crate::process::own_names(state, &r.space_id).await);
+        let who = (r.space_id.clone(), r.created_by.clone());
+        if !own_by_space.contains_key(&who) {
+            let names = crate::process::own_names(state, &r.space_id, r.created_by.as_deref()).await;
+            own_by_space.insert(who, names);
         }
         // Gleicher Absender und gleiche Art: Beispiele nur einmal holen
         let key = (r.space_id.clone(), r.correspondent_id.clone(), r.doc_type_id.clone());
@@ -131,51 +134,73 @@ async fn proposals(state: &AppState, rows: Vec<Row>) -> Vec<(Row, String)> {
         items
             .into_iter()
             .filter_map(|(r, ex)| {
-                let own = own_by_space.get(&r.space_id).cloned().unwrap_or_default();
-                propose(&r, &own, &ex).map(|t| (r, t))
+                let own = own_by_space.get(&(r.space_id.clone(), r.created_by.clone())).cloned().unwrap_or_default();
+                // Ein Dokument, an dem die Regeln scheitern, darf die anderen nicht mitreißen
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| propose(&r, &own, &ex))) {
+                    Ok(t) => t.map(|t| (r, t)),
+                    Err(_) => {
+                        tracing::warn!("Titel für {}: Absturz beim Berechnen abgefangen", r.id);
+                        None
+                    }
+                }
             })
             .collect()
     })
     .await
+    .map_err(|e| tracing::warn!("Titelvorschläge: {e}"))
     .unwrap_or_default()
 }
 
 /// Titel setzen, nur wenn er sich seit dem Lesen nicht geändert hat. Der Aufrufer hält die Schreibsperre.
-async fn write(state: &AppState, r: &Row, new: &str) -> ApiResult<bool> {
-    let done = sqlx::query("UPDATE documents SET title_before = title, title = ? WHERE id = ? AND title = ? AND title_locked = 0 AND title_before IS NULL")
+/// `user`: wer das ausgelöst hat (None = beim Verarbeiten)
+async fn write(state: &AppState, r: &Row, new: &str, user: Option<&str>) -> ApiResult<bool> {
+    let done = sqlx::query("UPDATE documents SET title_before = title, title = ? WHERE id = ? AND title = ? AND space_id = ? AND title_locked = 0 AND title_before IS NULL")
         .bind(new)
         .bind(&r.id)
         .bind(&r.title)
+        .bind(&r.space_id)
         .execute(&state.db)
         .await?
         .rows_affected()
         == 1;
     if done {
         crate::documents::reindex(&state.db, &r.id).await?;
-        crate::audit::log(&state.db, None, Some(&r.space_id), "document.title_auto", &r.id, &format!("{} → {new}", r.title)).await;
+        crate::audit::log(&state.db, user, Some(&r.space_id), "document.title_auto", &r.id, &format!("{} → {new}", r.title)).await;
     }
     Ok(done)
 }
 
-/// Nach dem Lesen eines Dokuments (Verarbeitung). Der Aufrufer hält die Schreibsperre.
+/// Nach dem Lesen eines Dokuments (Verarbeitung). Rechnet ohne Schreibsperre und nimmt sie nur
+/// zum Speichern – der Aufrufer darf sie nicht halten.
 pub async fn apply(state: &AppState, id: &str) -> ApiResult<Option<String>> {
     let rows = load(state, "AND d.id = ?", Some(id)).await?;
     for (r, new) in proposals(state, rows).await {
-        if write(state, &r, &new).await? {
+        let _write = state.write_lock.lock().await;
+        if write(state, &r, &new, None).await? {
             return Ok(Some(new));
         }
     }
     Ok(None)
 }
 
-/// Vorschau für vorhandene Dokumente: was würde wie umbenannt
-pub async fn preview(State(state): State<AppState>, _a: AdminUser) -> ApiResult<Json<Value>> {
+/// Bereiche, in denen der Benutzer Mitglied ist
+async fn own_spaces(state: &AppState, user: &str) -> ApiResult<std::collections::HashSet<String>> {
+    let list: Vec<String> = sqlx::query_scalar("SELECT space_id FROM space_members WHERE user_id = ?").bind(user).fetch_all(&state.db).await?;
+    Ok(list.into_iter().collect())
+}
+
+/// Vorschau für vorhandene Dokumente: was würde wie umbenannt. Titel nur aus den Bereichen, in denen
+/// der Administrator Mitglied ist – aus allen anderen nur die Anzahl (`others`, in `total` enthalten).
+pub async fn preview(State(state): State<AppState>, AdminUser(admin): AdminUser) -> ApiResult<Json<Value>> {
     let rows = load(&state, "AND d.status = 'done' ORDER BY d.added_at DESC", None).await?;
     let list = proposals(&state, rows).await;
     let total = list.len();
+    let mine = own_spaces(&state, &admin.id).await?;
+    let own: Vec<_> = list.into_iter().filter(|(r, _)| mine.contains(&r.space_id)).collect();
     Ok(Json(json!({
         "total": total,
-        "items": list.into_iter().take(500).map(|(r, new)| json!({"id": r.id, "old": r.title, "new": new})).collect::<Vec<_>>(),
+        "others": total - own.len(),
+        "items": own.into_iter().take(500).map(|(r, new)| json!({"id": r.id, "old": r.title, "new": new})).collect::<Vec<_>>(),
     })))
 }
 
@@ -183,9 +208,12 @@ pub async fn preview(State(state): State<AppState>, _a: AdminUser) -> ApiResult<
 pub struct ApplyBody {
     /// Nur diese Dokumente; fehlt die Liste, alle in Frage kommenden
     ids: Option<Vec<String>>,
+    /// Zusätzlich zu `ids`: alle aus Bereichen, in denen man nicht Mitglied ist (Vorschau zeigt nur die Anzahl)
+    #[serde(default)]
+    others: bool,
 }
 
-pub async fn apply_existing(State(state): State<AppState>, _a: AdminUser, Json(b): Json<ApplyBody>) -> ApiResult<Json<Value>> {
+pub async fn apply_existing(State(state): State<AppState>, AdminUser(admin): AdminUser, Json(b): Json<ApplyBody>) -> ApiResult<Json<Value>> {
     if b.ids.as_ref().is_some_and(|v| v.len() > 10_000) {
         return Err(bad("Zu viele Dokumente auf einmal"));
     }
@@ -193,7 +221,8 @@ pub async fn apply_existing(State(state): State<AppState>, _a: AdminUser, Json(b
     let rows: Vec<Row> = match &b.ids {
         Some(ids) => {
             let set: std::collections::HashSet<&String> = ids.iter().collect();
-            rows.into_iter().filter(|r| set.contains(&r.id)).collect()
+            let mine = own_spaces(&state, &admin.id).await?;
+            rows.into_iter().filter(|r| set.contains(&r.id) || (b.others && !mine.contains(&r.space_id))).collect()
         }
         None => rows,
     };
@@ -203,7 +232,7 @@ pub async fn apply_existing(State(state): State<AppState>, _a: AdminUser, Json(b
         // in Häppchen, damit Uploads dazwischen nicht warten
         let _write = state.write_lock.lock().await;
         for (r, new) in chunk {
-            if write(&state, r, new).await? {
+            if write(&state, r, new, Some(&admin.id)).await? {
                 changed += 1;
             }
         }

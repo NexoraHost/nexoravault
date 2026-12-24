@@ -1,16 +1,19 @@
 package com.nexorahost.nexoravault
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Color
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
@@ -31,6 +34,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -61,11 +65,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    /** Über „Teilen“ empfangene Dateien, bis die Weboberfläche sie abholt (Name, Typ, Datei). */
-    private val shared = mutableListOf<Triple<String, String, File>>()
+    /** Wartende Datei. Abholen darf sie nur der Server, für den sie gedacht war – und nur einmal. */
+    private class Pending(val name: String, val type: String, val quad: String, val file: File, val server: String?)
+
+    /** Über „Teilen“ empfangene Dateien, bis die Weboberfläche sie abholt. */
+    private val shared = mutableListOf<Pending?>()
 
     /** Seiten aus dem eigenen Scanner (Foto + erkannte Ecken), bis die Scan-Seite sie abholt. */
-    private val scans = mutableListOf<Pair<File, String>>()
+    private val scans = mutableListOf<Pending?>()
 
     private val prefs by lazy { getSharedPreferences("nexoravault", MODE_PRIVATE) }
     val calendar by lazy { CalendarSync(this) }
@@ -136,9 +143,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowInsets.CONSUMED
             else @Suppress("DEPRECATION") insets.consumeSystemWindowInsets()
         }
-        if (!handleConnectLink(intent)) {
-            if (server == null) showSetup(null) else openServer(savedInstanceState)
-        }
+        if (server == null) showSetup(null) else openServer(savedInstanceState)
+        handleConnectLink(intent)
         handleShare(intent)
     }
 
@@ -170,6 +176,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     @Volatile private var searchRun = 0
 
     fun showSetup(error: String?) {
+        openRun++
+        offlineHint = null
         web?.let { root.removeView(it) }
         root.removeAllViews()
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
@@ -209,9 +217,6 @@ class MainActivity : androidx.activity.ComponentActivity() {
         box.addView(go)
         box.addView(text("Tipp: Unter Einstellungen → Über & Update zeigt NexoraVault einen QR-Code – mit der Handy-Kamera scannen, dann verbindet sich die App von selbst.", 13f, MUTED).apply { setPadding(0, dp(20), 0, 0) })
 
-        var typed = false
-        input.setOnKeyListener { _, _, _ -> typed = true; false }
-
         val connect = { raw: String ->
             if (raw.isEmpty()) {
                 status.setTextColor(0xFFF87171.toInt())
@@ -229,8 +234,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
                             status.text = if (NetPolicy.blocked(if (raw.contains("://")) raw else "http://$raw")) NetPolicy.BLOCKED + " (Mit https:// antwortet unter dieser Adresse kein NexoraVault.)"
                             else "Unter dieser Adresse antwortet kein NexoraVault. Stimmt die Adresse, und ist das Handy im selben Netz (oder im VPN)?"
                         } else {
-                            remember(found)
-                            openServer(null)
+                            switchServer(found)
                         }
                     }
                 }
@@ -241,7 +245,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val scroll = android.widget.ScrollView(this).apply { isFillViewport = true; addView(box) }
         root.addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Automatisch im WLAN suchen. Genau ein Server gefunden → gleich verbinden.
+        // Automatisch im WLAN suchen. Verbunden wird erst nach Antippen: Jedes Gerät im WLAN kann sich als Server ausgeben.
         val run = ++searchRun
         if (Discovery.ownAddress(this) == null) {
             searchBusy.visibility = View.GONE
@@ -255,29 +259,103 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     list.addView(Button(this).apply {
                         text = f.url.removePrefix("http://").removePrefix("https://")
                         isAllCaps = false
-                        setOnClickListener { remember(f); searchRun++; openServer(null) }
+                        setOnClickListener { switchServer(f) }
                     })
                 }
             }
             main.post {
                 if (run != searchRun) return@post
                 searchBusy.visibility = View.GONE
-                when {
-                    all.size == 1 && !typed && error == null && server == null -> {
-                        searchState.text = "Gefunden: ${all[0].url} – verbinde …"
-                        remember(all[0])
-                        openServer(null)
-                    }
-                    all.isEmpty() -> searchState.text = "Im WLAN wurde kein NexoraVault gefunden. Läuft der Server, und ist das Handy im selben Netz?"
-                    else -> searchState.text = "Gefunden – antippen zum Verbinden:"
+                searchState.text = when {
+                    all.isEmpty() -> "Im WLAN wurde kein NexoraVault gefunden. Läuft der Server, und ist das Handy im selben Netz?"
+                    all.groupBy { it.id }.any { it.key.isNotEmpty() && it.value.size > 1 } ->
+                        "Achtung: Mehrere Geräte melden sich als derselbe Server. Tippe nur auf eine Adresse, die du kennst – sicherer ist der QR-Code (siehe unten)."
+                    else -> "Gefunden – antippen zum Verbinden. Tippe nur auf eine Adresse, die du kennst:"
                 }
             }
         }.start()
     }
 
-    /** Adresse, Kennung und Internet-Adresse des Servers merken (zum Wiederfinden). */
-    private fun remember(f: Discovery.Found) {
-        prefs.edit().putString("server", f.url).putString("server_id", f.id).putString("public_url", f.publicUrl).apply()
+    /**
+     * Mit einem vom Nutzer bestätigten Server verbinden. Ist es ein anderer als bisher, bleibt nichts
+     * zurück: Anmeldung, Verlauf, gespeicherte Seitendaten sowie geteilte und gescannte Dateien.
+     */
+    private fun switchServer(f: Discovery.Found) {
+        val same = f.url == server && f.id == prefs.getString("server_id", "")
+        prefs.edit().putString("server", f.url).putString("server_id", f.id).putString("public_url", f.publicUrl)
+            .putStringSet("networks", if (same) prefs.getStringSet("networks", null).orEmpty() else emptySet()).apply()
+        if (f.url.startsWith("http://")) trustNetwork()
+        searchRun++
+        openRun++
+        if (same) return openServer(null)
+        forgetSession { openServer(null) }
+    }
+
+    /** Gleicher Server unter anderer Adresse. Die Anmeldung für die Internet-Adresse bleibt, sie geht an keinen anderen Host. */
+    private fun moveServer(url: String) {
+        val sameHost = NetPolicy.hostPart(url) == NetPolicy.hostPart(server ?: "")
+        prefs.edit().putString("server", url).apply()
+        openRun++
+        if (sameHost) return forgetSession { openServer(null) } // Cookies gelten für alle Ports eines Hosts
+        dropPending()
+        closeWeb()
+        openServer(null)
+    }
+
+    private fun forgetSession(then: () -> Unit) {
+        dropPending()
+        closeWeb()
+        WebStorage.getInstance().deleteAllData()
+        CookieManager.getInstance().removeAllCookies {
+            CookieManager.getInstance().flush()
+            if (!isDestroyed) then()
+        }
+    }
+
+    /** Geteilte und gescannte Dateien verwerfen. */
+    private fun dropPending() {
+        synchronized(shared) { shared.clear() }
+        synchronized(scans) { scans.clear() }
+        for (d in listOf("shared", "scan", "camera")) File(cacheDir, d).listFiles()?.forEach { it.delete() }
+    }
+
+    /** WebView samt Verlauf schließen – die Seite des alten Servers läuft nicht weiter. */
+    private fun closeWeb() {
+        fileCallback?.onReceiveValue(null)
+        fileCallback = null
+        val w = web ?: return
+        web = null
+        root.removeView(w)
+        w.stopLoading()
+        w.destroy()
+    }
+
+    private var dialog: AlertDialog? = null
+    private var dialogNo: (() -> Unit)? = null
+
+    /** Offene Frage schließen – sie gilt als verneint. */
+    private fun closeDialog() {
+        dialog?.dismiss()
+        dialog = null
+        dialogNo.also { dialogNo = null }?.invoke()
+    }
+
+    private fun ask(title: String, text: String, yes: String, no: () -> Unit = {}, onYes: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        closeDialog()
+        dialogNo = no
+        dialog = AlertDialog.Builder(this).setTitle(title).setMessage(text)
+            .setPositiveButton(yes) { _, _ -> dialogNo = null; onYes() }
+            .setNegativeButton("Abbrechen") { _, _ -> closeDialog() }
+            .setOnCancelListener { closeDialog() }
+            .show()
+    }
+
+    private fun problem(text: String) {
+        if (server == null) return showSetup(text)
+        if (isFinishing || isDestroyed) return
+        closeDialog()
+        dialog = AlertDialog.Builder(this).setMessage(text).setPositiveButton("OK", null).show()
     }
 
     /** Ohne „http(s)://“ erst HTTPS, dann HTTP probieren. Erkennt den Server an /api/app/hello (ältere an /healthz). */
@@ -286,77 +364,220 @@ class MainActivity : androidx.activity.ComponentActivity() {
         for (c in candidates) {
             if (NetPolicy.blocked(c)) continue
             Discovery.hello(c, 6000)?.let { return it }
-            try {
-                val conn = URL("$c/healthz").openConnection() as HttpURLConnection
-                conn.connectTimeout = 6000
-                conn.readTimeout = 6000
-                val ok = conn.responseCode == 200 && conn.inputStream.use { it.readBytes().decodeToString().trim() } == "ok"
-                conn.disconnect()
-                if (ok) return Discovery.Found(c, "", null)
-            } catch (_: Exception) {
-            }
+            if (Discovery.get("$c/healthz", 6000)?.trim() == "ok") return Discovery.Found(c, "", null)
         }
         return null
     }
 
-    /** QR-Code aus den Einstellungen: nexoravault://connect?url=… */
-    private fun handleConnectLink(intent: Intent?): Boolean {
-        val data = intent?.data ?: return false
-        if (data.scheme != "nexoravault" || data.host != "connect") return false
-        val url = data.getQueryParameter("url")?.trim()?.trimEnd('/') ?: return false
+    /**
+     * QR-Code aus den Einstellungen: nexoravault://connect?url=… Solche Links kann auch jede Webseite
+     * enthalten – ohne ausdrückliche Bestätigung ändert sich nichts.
+     */
+    private fun handleConnectLink(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme != "nexoravault" || data.host != "connect") return
+        val raw = data.getQueryParameter("url")
         intent.data = null
-        if (!(url.startsWith("http://") || url.startsWith("https://"))) return false
-        searchRun++
-        toast("Verbinde mit $url …")
-        io.execute {
-            val found = findServer(url)
-            main.post {
-                if (found == null && NetPolicy.blocked(url)) showSetup(NetPolicy.BLOCKED)
-                else if (found == null) showSetup("$url antwortet nicht. Ist das Handy im selben Netz wie der Server (oder im VPN)?")
-                else {
-                    remember(found)
-                    openServer(null)
+        val url = NetPolicy.cleanAddress(raw) ?: return toast("Der Link enthält keine gültige Server-Adresse")
+        if (url == server) return openServer(null)
+        if (NetPolicy.blocked(url)) return problem(NetPolicy.BLOCKED)
+        val old = server
+        val text = "Neuer Server:\n${NetPolicy.hostPart(url)}\n($url)\n\n" +
+            (if (old != null) "Bisheriger Server:\n${NetPolicy.hostPart(old)}\n($old)\n\n" else "") +
+            "Ein Link oder QR-Code möchte die App mit diesem Server verbinden. Bestätige nur, wenn du ihn kennst – dort gibst du gleich dein Passwort ein." +
+            (if (url.startsWith("http://")) " Die Verbindung ist unverschlüsselt, also nur im eigenen Netz." else "") +
+            (if (old != null) " Beim bisherigen Server wirst du abgemeldet." else "")
+        ask("Mit diesem Server verbinden?", text, "Verbinden") {
+            searchRun++
+            toast("Verbinde mit $url …")
+            io.execute {
+                val found = findServer(url)
+                main.post {
+                    if (found == null) problem("$url antwortet nicht. Ist das Handy im selben Netz wie der Server (oder im VPN)?")
+                    else switchServer(found)
                 }
             }
         }
-        return true
     }
 
     /** Server nicht erreichbar: andere IP im Heimnetz oder unterwegs die Internet-Adresse probieren. */
     private var relocating = false
     private fun relocate() {
-        val id = prefs.getString("server_id", null)?.takeIf { it.isNotEmpty() } ?: return
+        val id = prefs.getString("server_id", null)?.takeIf { it.isNotEmpty() } ?: run {
+            offlineHint?.text = ""
+            return
+        }
         if (relocating) return
         relocating = true
         val old = server
+        val public = prefs.getString("public_url", null)
         io.execute {
-            val f = Discovery.relocate(this, id, prefs.getString("public_url", null))
+            val r = Discovery.relocate(this, id, public)
             main.post {
                 relocating = false
-                if (f != null && f.url != old && !NetPolicy.blocked(f.url)) {
-                    remember(f)
-                    toast("Server gefunden: ${f.url}")
-                    openServer(null)
+                val hint = offlineHint ?: return@post // inzwischen woanders
+                if (server != old) return@post relocate()
+                val claims = r.claims.filter { it.url != old && !NetPolicy.blocked(it.url) }
+                if (r.proven != null && r.proven.url != old && NetPolicy.mayMoveSilently(r.proven.url, public)) {
+                    toast("Server gefunden: ${r.proven.url}")
+                    moveServer(r.proven.url)
+                } else if (claims.isEmpty()) {
+                    hint.text = "Server nicht gefunden – weder im WLAN noch über das Internet."
                 } else {
-                    offlineHint?.text = "Server nicht gefunden – weder im WLAN noch über das Internet."
+                    hint.text = if (claims.size == 1) "Im WLAN meldet sich dein Server unter einer anderen Adresse:"
+                    else "Achtung: Im WLAN melden sich mehrere Geräte als dein Server. Wähle nur eine Adresse, die du kennst:"
+                    offlineClaims?.removeAllViews()
+                    for (f in claims) offlineClaims?.addView(Button(this).apply {
+                        text = f.url
+                        isAllCaps = false
+                        setOnClickListener { askMove(f.url) }
+                    })
                 }
             }
         }
     }
+
+    private fun askMove(url: String) {
+        val old = server ?: return
+        ask(
+            "Neue Adresse übernehmen?",
+            "Neu:\n$url\n\nBisher:\n$old\n\nIn einem fremden WLAN kann sich auch ein anderes Gerät als dein Server ausgeben. Übernimm die Adresse nur, wenn du zu Hause bzw. in deinem eigenen Netz bist." +
+                if (old.startsWith("https://") && url.startsWith("http://")) "\n\nAchtung: Die neue Verbindung ist unverschlüsselt, die bisherige war verschlüsselt." else "",
+            "Übernehmen",
+        ) {
+            trustNetwork()
+            moveServer(url)
+        }
+    }
+
+    // ---------------- http im Heimnetz ----------------
+
+    private enum class Trust { OK, OFFLINE, OTHER_SERVER, NEW_NETWORK }
+
+    private val trustLock = Any()
+    /** Netz (und Adresse), für die der Server zuletzt geprüft wurde. */
+    private var trusted: Pair<Any, String>? = null
+    /** Letzte Ablehnung. Ohne [trustLock], denn der ist während der Prüfung belegt – der Haupt-Thread darf nie darauf warten. */
+    @Volatile private var refused: Triple<Pair<Any, String>, Trust, Long>? = null
+    /** Zählt neue Versuche: Das Ergebnis einer davor begonnenen Prüfung wird nicht mehr gemerkt. */
+    @Volatile private var retries = 0
+
+    /** Beim nächsten Mal neu prüfen (nur im Haupt-Thread aufrufen). */
+    private fun recheck() {
+        retries++
+        refused = null
+    }
+
+    /**
+     * Unverschlüsselter Server: bevor Anmeldung und Dokumente übertragen werden, ohne Cookies nachsehen,
+     * ob dort noch derselbe Server antwortet und ob das Handy in einem bekannten Netz ist. In einem
+     * fremden WLAN kann unter derselben IP jemand anderes sitzen. Nicht im Haupt-Thread aufrufen.
+     */
+    private fun checkServer(base: String): Trust {
+        if (!base.startsWith("http://")) return Trust.OK
+        val local = NetPolicy.hostPart(base) in listOf("localhost", "127.0.0.1", "[::1]")
+        val net: Any = if (local) "lokal" else getSystemService(ConnectivityManager::class.java)?.activeNetwork ?: "ohne"
+        val now = net to base
+        synchronized(trustLock) {
+            if (trusted == now) return Trust.OK
+            refused?.let { if (it.first == now && SystemClock.elapsedRealtime() - it.third < 5000) return it.second }
+            val attempt = retries
+            val id = prefs.getString("server_id", null).orEmpty()
+            val hello = Discovery.hello(base, 5000)
+            val known = prefs.getStringSet("networks", null)
+            val key = if (local) "lokal" else Discovery.networkKey(this)
+            val result = when {
+                id.isNotEmpty() && hello == null -> Trust.OFFLINE
+                id.isNotEmpty() && hello?.id != id -> Trust.OTHER_SERVER
+                known != null && !local && key !in known -> Trust.NEW_NETWORK
+                else -> Trust.OK
+            }
+            if (result == Trust.OK) {
+                // Ältere App-Version kannte noch keine Netze: das erste gilt als bekannt
+                if (known == null) prefs.edit().putStringSet("networks", setOf(key)).apply()
+                trusted = now
+                refused = null
+            } else if (attempt == retries) {
+                refused = Triple(now, result, SystemClock.elapsedRealtime())
+            }
+            return result
+        }
+    }
+
+    private fun trustNetwork() {
+        prefs.edit().putStringSet("networks", prefs.getStringSet("networks", null).orEmpty() + Discovery.networkKey(this)).apply()
+        recheck()
+    }
+
+    private fun askNetwork(base: String, then: () -> Unit) {
+        val declined = { showOffline(null, "In diesem Netz nicht verbunden, weil die Verbindung unverschlüsselt wäre.") }
+        if (dialog?.isShowing == true) return declined()
+        ask(
+            "Diesem Netz vertrauen?",
+            "Dein Server $base ist nur unverschlüsselt erreichbar, und in diesem Netz hast du ihn mit der App noch nicht benutzt.\n\nVerbinde dich nur, wenn es dein eigenes Netz oder VPN ist. In einem fremden WLAN könnten andere dein Passwort und deine Dokumente mitlesen.",
+            "Netz vertrauen",
+            no = declined,
+        ) {
+            trustNetwork()
+            then()
+        }
+    }
+
+    /** Läuft vor jeder Anfrage der Weboberfläche: Nach einem Netzwechsel geht nichts ungeprüft unverschlüsselt raus. */
+    private fun guardResponse(request: WebResourceRequest): WebResourceResponse? {
+        val base = server ?: return null
+        if (!base.startsWith("http://") || request.url.scheme != "http" || request.url.host?.lowercase() != Uri.parse(base).host?.lowercase()) return null
+        val t = checkServer(base)
+        if (t == Trust.OK) return null
+        main.post {
+            if (server != base || web?.parent == null) return@post
+            if (t == Trust.NEW_NETWORK) {
+                if (dialog?.isShowing != true) askNetwork(base) { if (request.isForMainFrame) openServer(null) }
+            }
+            else if (request.isForMainFrame) showOffline(null, if (t == Trust.OTHER_SERVER) OTHER_SERVER else null)
+        }
+        return WebResourceResponse("text/plain", "utf-8", 503, "Offline", mapOf("cache-control" to "no-store"), "".byteInputStream())
+    }
+
     private var offlineHint: TextView? = null
+    private var offlineClaims: LinearLayout? = null
 
     // ---------------- Weboberfläche ----------------
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun openServer(state: Bundle?) {
+    /** Zählt mit, damit eine überholte Prüfung nichts mehr öffnet. */
+    private var openRun = 0
+
+    private fun openServer(state: Bundle?, path: String = "") {
         val base = server ?: return showSetup(null)
         if (NetPolicy.blocked(base)) return showSetup(NetPolicy.BLOCKED)
         searchRun++
+        val run = ++openRun
         offlineHint = null
+        if (!base.startsWith("http://")) return showServer(base + path, state)
+        if (web?.parent == null) {
+            root.removeAllViews()
+            root.addView(ProgressBar(this), FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        }
+        recheck()
+        Thread {
+            val t = checkServer(base)
+            main.post {
+                if (run != openRun || isDestroyed) return@post
+                when (t) {
+                    Trust.OK -> showServer(base + path, state)
+                    Trust.OFFLINE -> showOffline(null)
+                    Trust.OTHER_SERVER -> showOffline(null, OTHER_SERVER)
+                    Trust.NEW_NETWORK -> askNetwork(base) { openServer(state, path) }
+                }
+            }
+        }.start()
+    }
+
+    private fun showServer(url: String, state: Bundle?) {
         root.removeAllViews()
         val w = web ?: WebView(this).also { web = it; setupWebView(it) }
         root.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        if (state == null || w.restoreState(state) == null) w.loadUrl(base)
+        if (state == null || w.restoreState(state) == null) w.loadUrl(url)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -383,10 +604,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 return true
             }
 
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) = sharedResponse(request)
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) = sharedResponse(request) ?: guardResponse(request)
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) showOffline(error.description?.toString())
+                if (request.isForMainFrame && view === web && view.parent != null) showOffline(error.description?.toString())
             }
         }
         // Mit aktivem Service Worker laufen Anfragen über ihn – auch dort die geteilten Dateien liefern.
@@ -422,9 +643,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    private fun showOffline(detail: String?) {
-        val w = web ?: return
-        root.removeView(w)
+    private fun showOffline(detail: String?, reason: String? = null) {
+        openRun++
         root.removeAllViews()
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt() }
         val box = LinearLayout(this).apply {
@@ -434,13 +654,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
         box.addView(TextView(this).apply { text = "Server nicht erreichbar"; textSize = 22f; setTextColor(Color.WHITE); setPadding(0, 0, 0, dp(10)) })
         box.addView(TextView(this).apply {
-            text = "${server}\n\nBist du im selben Netz wie der Server (oder im VPN)? Läuft der Server?" + (detail?.let { "\n\nTechnisch: $it" } ?: "")
+            text = "${server}\n\n" + (reason ?: "Bist du im selben Netz wie der Server (oder im VPN)? Läuft der Server?") + (detail?.let { "\n\nTechnisch: $it" } ?: "")
             textSize = 15f
             setTextColor(MUTED)
             setPadding(0, 0, 0, dp(20))
         })
         offlineHint = TextView(this).apply { text = "Suche den Server …"; textSize = 14f; setTextColor(MUTED); setPadding(0, 0, 0, dp(16)) }
         box.addView(offlineHint)
+        offlineClaims = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(16)) }
+        box.addView(offlineClaims)
         relocate()
         box.addView(Button(this).apply { text = "Erneut versuchen"; setOnClickListener { openServer(null) } })
         box.addView(Button(this).apply { text = "Server-Adresse ändern"; setOnClickListener { showSetup(null) } })
@@ -499,7 +721,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val quads = data?.getStringArrayExtra("quads").orEmpty()
             synchronized(scans) {
                 scans.clear()
-                files.forEachIndexed { i, f -> scans.add(File(f) to (quads.getOrNull(i) ?: "")) }
+                files.forEachIndexed { i, f -> scans.add(Pending("", "image/jpeg", quads.getOrNull(i) ?: "", File(f), server)) }
             }
             if (resultCode == RESULT_OK && files.isNotEmpty()) {
                 web?.evaluateJavascript("window.dispatchEvent(new CustomEvent('nv-app-scan',{detail:${files.size}}))", null)
@@ -508,12 +730,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
         val cb = fileCallback ?: return
         fileCallback = null
-        val result: Array<Uri>? = when {
+        val picked: Array<Uri>? = when {
             resultCode != RESULT_OK -> null
             requestCode == REQ_CAMERA -> cameraUri?.let { arrayOf(it) }
             else -> data?.clipData?.let { c -> Array(c.itemCount) { c.getItemAt(it).uri } } ?: data?.data?.let { arrayOf(it) }
         }
-        cb.onReceiveValue(result)
+        // Auch eine Datei-Auswahl-App darf uns keine eigenen Dateien unterschieben
+        cb.onReceiveValue(if (requestCode == REQ_CAMERA) picked else picked?.filter { isForeignFile(it) }?.toTypedArray())
     }
 
     // ---------------- Teilen → NexoraVault ----------------
@@ -521,14 +744,15 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun handleShare(intent: Intent?) {
         if (intent == null || (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE)) return
         @Suppress("DEPRECATION")
-        val uris: List<Uri> = if (intent.action == Intent.ACTION_SEND) {
+        val sent: List<Uri> = if (intent.action == Intent.ACTION_SEND) {
             listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
         } else {
             intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
         }
+        val uris = sent.filter { isForeignFile(it) }
         intent.action = null
         if (uris.isEmpty()) return toast("Nur Dateien lassen sich in NexoraVault ablegen")
-        if (server == null) return toast("Bitte zuerst die Server-Adresse eintragen und danach noch einmal teilen")
+        val target = server ?: return toast("Bitte zuerst die Server-Adresse eintragen und danach noch einmal teilen")
         io.execute {
             val dir = File(cacheDir, "shared").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }
@@ -538,21 +762,35 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     val type = contentResolver.getType(uri) ?: "application/octet-stream"
                     val f = File(dir, "$i")
                     contentResolver.openInputStream(uri)?.use { input -> f.outputStream().use { input.copyTo(it) } } ?: return@mapIndexedNotNull null
-                    Triple(name, type, f)
+                    Pending(name, type, "", f, target)
                 } catch (_: Exception) {
                     null
                 }
             }
             main.post {
+                if (server != target) { // inzwischen anderer Server
+                    files.forEach { it.file.delete() }
+                    return@post
+                }
                 synchronized(shared) {
                     shared.clear()
                     shared.addAll(files)
                 }
                 if (files.isEmpty()) return@post toast("Die Datei ließ sich nicht lesen")
-                if (web == null || web?.parent == null) openServer(null)
-                web?.loadUrl("${server}/documents?shared=${files.size}")
+                openServer(null, "/documents?shared=${files.size}")
             }
         }
+    }
+
+    /**
+     * Datei einer anderen App? Gelesen wird mit den Rechten von NexoraVault – `file://` und die eigenen
+     * Anbieter könnten auf unsere privaten Dateien zeigen (z. B. die Anmeldung).
+     */
+    private fun isForeignFile(uri: Uri): Boolean {
+        if (uri.scheme != "content") return false
+        val authority = uri.authority?.substringAfterLast('@') ?: return false // „0@…“ = Nutzerprofil
+        if (authority.lowercase().startsWith(packageName)) return false
+        return packageManager.resolveContentProvider(authority, 0)?.packageName != packageName
     }
 
     private fun displayName(uri: Uri): String? =
@@ -568,20 +806,35 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    /** Die Weboberfläche holt geteilte Dateien unter /__app_shared/<n> ab – kommt nie beim Server an. */
+    /**
+     * Die Weboberfläche holt geteilte Dateien unter /__app_shared/<n> ab – kommt nie beim Server an.
+     * Nur als Daten (nie als Seite), nur einmal und nur für den Server, für den sie gedacht waren.
+     */
     private fun sharedResponse(request: WebResourceRequest): WebResourceResponse? {
         val url = request.url
         val path = url.path ?: return null
-        if (path.startsWith("/__app_scan/") && isOwn(url)) {
-            val i = path.removePrefix("/__app_scan/").toIntOrNull() ?: return null
-            val item = synchronized(scans) { scans.getOrNull(i) } ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
-            return WebResourceResponse("image/jpeg", null, 200, "OK", mapOf("x-quad" to item.second, "cache-control" to "no-store"), item.first.inputStream())
+        val scan = path.startsWith("/__app_scan/")
+        if (!scan && !path.startsWith("/__app_shared/") || !isOwn(url)) return null
+        val i = path.substringAfterLast('/').toIntOrNull() ?: -1
+        val list = if (scan) scans else shared
+        val item = if (request.isForMainFrame) null else synchronized(list) {
+            list.getOrNull(i)?.takeIf { it.server == server }?.also { list[i] = null }
         }
-        if (!path.startsWith("/__app_shared/") || !isOwn(url)) return null
-        val i = path.removePrefix("/__app_shared/").toIntOrNull() ?: return null
-        val item = synchronized(shared) { shared.getOrNull(i) } ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
-        val headers = mapOf("x-name" to Uri.encode(item.first), "cache-control" to "no-store")
-        return WebResourceResponse(item.second, null, 200, "OK", headers, item.third.inputStream())
+        // Geöffnet bleibt die Datei lesbar, auch wenn sie schon gelöscht ist
+        val data = item?.let { p -> runCatching { p.file.inputStream() }.getOrNull().also { p.file.delete() } }
+            ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
+        val headers = mutableMapOf(
+            "cache-control" to "no-store",
+            "x-content-type-options" to "nosniff",
+            "content-security-policy" to "sandbox; default-src 'none'",
+            "content-disposition" to "attachment",
+        )
+        if (scan) headers["x-quad"] = item.quad
+        else {
+            headers["x-name"] = Uri.encode(item.name)
+            if (item.type.matches(Regex("[\\w.+-]+/[\\w.+-]+"))) headers["x-type"] = item.type
+        }
+        return WebResourceResponse(if (scan) "image/jpeg" else "application/octet-stream", null, 200, "OK", headers, data)
     }
 
     // ---------------- Downloads ----------------
@@ -590,6 +843,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         toast("Lade „$name“ herunter …")
         io.execute {
             try {
+                if (isOwn(Uri.parse(url)) && checkServer(server ?: "") != Trust.OK) throw IllegalStateException("Server nicht geprüft")
                 val conn = URL(url).openConnection() as HttpURLConnection
                 CookieManager.getInstance().getCookie(url)?.let { conn.setRequestProperty("Cookie", it) }
                 conn.setRequestProperty("User-Agent", ua)
@@ -636,10 +890,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     /** Server wechseln: Anmeldung beim alten Server wird gelöscht. */
     fun resetServer() {
         main.post {
-            CookieManager.getInstance().removeAllCookies(null)
-            web?.clearHistory()
-            web?.loadUrl("about:blank")
-            showSetup(null)
+            openRun++
+            forgetSession { showSetup(null) }
         }
     }
 
@@ -647,6 +899,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         private const val REQ_CAMERA = 1
         private const val REQ_FILES = 2
         private const val REQ_SCAN = 3
+        private const val OTHER_SERVER = "Unter dieser Adresse antwortet gerade nicht dein Server, sondern ein anderer. Bist du in einem fremden Netz? Wurde der Server neu aufgesetzt, verbinde dich über „Server-Adresse ändern“ neu."
         private val BG = 0xFF0C0D10.toInt()
         private val MUTED = 0xFF9CA3AF.toInt()
     }

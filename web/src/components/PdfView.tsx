@@ -1,14 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { PDFDocumentProxy } from 'pdfjs-dist'
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
 import { ChevronLeft, ChevronRight, X, ZoomIn } from 'lucide-react'
 import { Spinner } from '../ui'
 
 const MAX_PAGES = 300
 
-/** pdf.js einmal laden (eigener Teil des Programms, nur wenn ein PDF angezeigt wird). */
-export async function openPdf(source: string | ArrayBuffer): Promise<PDFDocumentProxy> {
-  const pdfjs = await import('pdfjs-dist')
-  const worker = (await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default
+/** Was fehlt, wenn ein Dokument nicht vollständig angezeigt werden konnte. */
+export type PdfCheck = { state: 'checking'; page: number; pages: number } | { state: 'ok'; pages: number } | { state: 'bad'; pages: number[] }
+
+/**
+ * pdf.js einmal laden (eigener Teil des Programms, nur wenn ein PDF angezeigt wird).
+ * Mit `lost` streng: Fehler im PDF brechen die Seite ab, statt Inhalt wegzulassen, und jede fehlende
+ * Schrift und jedes fehlende Bild wird gemeldet (Seite 0 = irgendwo im Dokument).
+ */
+export async function openPdf(source: string | ArrayBuffer, lost?: (page: number) => void): Promise<PDFDocumentProxy> {
+  const [pdfjs, { CMapFiles, FontFiles }] = await Promise.all([import('pdfjs-dist'), import('../pdfAssets')])
+  const worker = (await import('../pdfWorker.ts?worker&url')).default
   pdfjs.GlobalWorkerOptions.workerSrc = worker
   const data =
     typeof source === 'string'
@@ -17,23 +24,151 @@ export async function openPdf(source: string | ArrayBuffer): Promise<PDFDocument
           return r.arrayBuffer()
         })
       : source.slice(0) // pdf.js übernimmt den Speicher – das Original muss brauchbar bleiben
-  return pdfjs.getDocument({ data, isEvalSupported: false }).promise
+  const params = { data, isEvalSupported: false, CMapReaderFactory: CMapFiles, StandardFontDataFactory: FontFiles }
+  if (!lost) return pdfjs.getDocument(params).promise
+
+  const port = new Worker(worker, { type: 'module' })
+  try {
+    port.addEventListener('message', (e) => e.data?.nvLost && lost(0))
+    watchPages(port, lost)
+    const broken = new Promise<never>((_, reject) => port.addEventListener('error', () => reject(new Error('pdf.js startet nicht'))))
+    const doc = await Promise.race([pdfjs.getDocument({ ...params, stopAtErrors: true, worker: pdfjs.PDFWorker.fromPort({ port }) }).promise, broken])
+    broken.catch(() => lost(0))
+    const destroy = doc.destroy.bind(doc)
+    doc.destroy = () => destroy().finally(() => port.terminate())
+    const getPage = doc.getPage.bind(doc)
+    doc.getPage = async (n) => {
+      const page = await getPage(n)
+      watchObjects(page.objs, () => lost(n))
+      watchObjects(page.commonObjs, () => lost(0))
+      return page
+    }
+    return doc
+  } catch (e) {
+    port.terminate()
+    throw e
+  }
+}
+
+const STREAM_ERROR = 5 // StreamKind.ERROR in pdf.js
+
+/**
+ * Bricht das Lesen einer Seite mittendrin ab, zeichnet pdf.js nur den Teil davor und meldet trotzdem
+ * Erfolg – die Seite wäre halb oder ganz leer. Deshalb hier mitlesen, welche Seite den Fehler hatte.
+ */
+function watchPages(port: Worker, lost: (page: number) => void) {
+  const pages = new Map<number, number>()
+  const post = port.postMessage.bind(port) as (message: unknown, transfer?: unknown) => void
+  port.postMessage = (message: { action?: string; streamId?: number; data?: { pageIndex: number } }, transfer?: unknown) => {
+    if (message?.action === 'GetOperatorList' && message.streamId && message.data) pages.set(message.streamId, message.data.pageIndex + 1)
+    post(message, transfer)
+  }
+  // Vor pdf.js angemeldet: gemeldet, bevor die Seite als gezeichnet gilt
+  port.addEventListener('message', ({ data }) => {
+    if (data?.stream === STREAM_ERROR && pages.has(data.streamId)) lost(pages.get(data.streamId)!)
+  })
+}
+
+type PdfObjects = { resolve(id: string, data?: unknown): void; get(id: string, callback?: unknown): unknown }
+const watched = new WeakSet<object>()
+
+/** pdf.js liefert für unlesbare Bilder `null` und für unlesbare Schriften einen Fehlertext – und zeichnet sie dann einfach nicht. */
+function watchObjects(objs: PdfObjects, lost: () => void) {
+  if (watched.has(objs)) return
+  watched.add(objs)
+  const resolve = objs.resolve.bind(objs)
+  const get = objs.get.bind(objs)
+  objs.resolve = (id, data) => {
+    if (data == null || (typeof data === 'string' && !id.includes('_path_'))) lost()
+    resolve(id, data)
+  }
+  objs.get = (id, callback) => {
+    try {
+      return get(id, callback)
+    } catch (e) {
+      lost() // Umriss eines Zeichens fehlt
+      throw e
+    }
+  }
+}
+
+/** Zeichengröße für eine gewünschte Breite. Zu große Zeichenflächen bleiben im Browser ohne Fehler leer – deshalb gedeckelt. */
+function fitScale(vb: { width: number; height: number }, width: number) {
+  return Math.min(width / vb.width, 16_000 / vb.height, Math.sqrt(16e6 / (vb.width * vb.height)))
+}
+
+async function renderPage(page: PDFPageProxy, width: number): Promise<HTMLCanvasElement> {
+  const viewport = page.getViewport({ scale: fitScale(page.getViewport({ scale: 1 }), width) })
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, viewport.width)
+  canvas.height = Math.max(1, viewport.height)
+  const canvasContext = canvas.getContext('2d')
+  if (!canvasContext) throw new Error('Kein Speicher zum Zeichnen')
+  await page.render({ canvasContext, viewport }).promise
+  return canvas
+}
+
+/** Seite nur probeweise zeichnen. Der Speicher der Zeichenfläche wird sofort frei – Handys haben davon wenig. */
+async function tryPage(doc: PDFDocumentProxy, n: number) {
+  const page = await doc.getPage(n)
+  const canvas = await renderPage(page, 300)
+  canvas.width = canvas.height = 0
+  page.cleanup()
+}
+
+/**
+ * Lässt sich jede Seite vollständig anzeigen? Gleich streng wie beim Unterschreiben, nur ohne Anzeige.
+ * Ergebnis: betroffene Seiten (0 = irgendwo im Dokument). Lässt sich die Datei gar nicht öffnen, wirft es.
+ */
+export async function checkPdf(source: string, stop: AbortSignal, onPage: (page: number, pages: number) => void): Promise<number[]> {
+  const bad = new Set<number>()
+  const doc = await openPdf(source, (n) => bad.add(n))
+  try {
+    for (let i = 1; i <= doc.numPages; i++) {
+      if (stop.aborted) break
+      onPage(i, doc.numPages)
+      await tryPage(doc, i).catch(() => bad.add(i))
+    }
+  } finally {
+    void doc.destroy()
+  }
+  return [...bad].sort((a, b) => a - b)
+}
+
+/** „Seite 3“ oder „Die Seiten 3, 5“ – leer, wenn die Stelle unbekannt ist. */
+export function pageNames(pages: number[]) {
+  const known = pages.filter((n) => n > 0)
+  if (known.length < 2) return known.length ? `Seite ${known[0]}` : ''
+  return `Die Seiten ${known.slice(0, 20).join(', ')}${known.length > 20 ? ' …' : ''}`
 }
 
 /**
  * Zeigt ein PDF seitenweise an (pdf.js) – funktioniert auch am Handy, wo Browser PDFs nicht
  * einbetten. Gezeichnet wird nur, was gerade im Bild ist (plus etwas Vorlauf): Die erste Seite
  * steht sofort da, auch bei dicken Dokumenten.
+ *
+ * Mit `onCheck` wird zusätzlich jede Seite einmal probeweise gezeichnet und gemeldet, ob alles
+ * angezeigt werden kann – niemand soll etwas unterschreiben, das er nicht sehen konnte.
  */
-export default function PdfView({ url }: { url: string | ArrayBuffer }) {
+export default function PdfView({ url, onCheck }: { url: string | ArrayBuffer; onCheck?: (c: PdfCheck) => void }) {
   const box = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<'loading' | 'done' | 'error'>('loading')
   const [pages, setPages] = useState(0)
   const docRef = useRef<PDFDocumentProxy | null>(null)
   const [zoomPage, setZoomPage] = useState<number | null>(null)
+  const check = useRef(onCheck)
+  check.current = onCheck
+  const strict = !!onCheck
+  const maxPages = strict ? Infinity : MAX_PAGES
 
   useEffect(() => {
     let cancelled = false
+    const bad = new Set<number>()
+    const lost = (n: number) => {
+      if (cancelled || bad.has(n)) return
+      bad.add(n)
+      check.current?.({ state: 'bad', pages: [...bad].sort((a, b) => a - b) })
+    }
     let observer: IntersectionObserver | null = null
     let doc: PDFDocumentProxy | null = null
     const el = box.current
@@ -42,8 +177,8 @@ export default function PdfView({ url }: { url: string | ArrayBuffer }) {
     setState('loading')
     ;(async () => {
       try {
-        doc = await openPdf(url)
-        if (cancelled) return
+        doc = await openPdf(url, strict ? lost : undefined)
+        if (cancelled) return void doc.destroy()
         docRef.current = doc
         setPages(doc.numPages)
         const width = el.clientWidth || 600
@@ -51,23 +186,26 @@ export default function PdfView({ url }: { url: string | ArrayBuffer }) {
         // Seitenformat der ersten Seite als Platzhalter für alle (meist gleich groß)
         const first = await doc.getPage(1)
         const base = first.getViewport({ scale: 1 })
-        const count = Math.min(doc.numPages, MAX_PAGES)
+        const count = Math.min(doc.numPages, maxPages)
         const drawn = new Set<number>()
         const draw = async (slot: HTMLDivElement, n: number) => {
           if (drawn.has(n) || !doc || cancelled) return
           drawn.add(n)
-          const page = n === 1 ? first : await doc.getPage(n)
-          const vb = page.getViewport({ scale: 1 })
-          const viewport = page.getViewport({ scale: (width / vb.width) * ratio })
-          const canvas = document.createElement('canvas')
-          canvas.width = viewport.width
-          canvas.height = viewport.height
-          canvas.style.width = '100%'
-          canvas.className = 'rounded-md bg-white shadow-sm'
-          await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise
-          if (cancelled) return
-          slot.style.aspectRatio = ''
-          slot.replaceChildren(canvas)
+          try {
+            const canvas = await renderPage(n === 1 ? first : await doc.getPage(n), width * ratio)
+            if (cancelled) return
+            canvas.style.width = '100%'
+            canvas.className = 'rounded-md bg-white shadow-sm'
+            slot.style.aspectRatio = ''
+            slot.replaceChildren(canvas)
+          } catch {
+            if (cancelled) return
+            lost(n)
+            const note = document.createElement('p')
+            note.className = 'px-4 py-10 text-center text-sm text-red-700'
+            note.textContent = `Seite ${n} ließ sich nicht anzeigen – öffne die Datei, um sie zu sehen.`
+            slot.replaceChildren(note)
+          }
         }
         observer = new IntersectionObserver(
           (entries) => {
@@ -92,9 +230,23 @@ export default function PdfView({ url }: { url: string | ArrayBuffer }) {
           if (i === 1) await draw(slot, 1)
           else observer.observe(slot)
         }
-        if (!cancelled) setState('done')
+        if (cancelled) return
+        setState('done')
+        if (!strict) return
+        for (let i = 2; i <= count; i++) {
+          check.current?.(bad.size ? { state: 'bad', pages: [...bad].sort((a, b) => a - b) } : { state: 'checking', page: i, pages: count })
+          try {
+            await tryPage(doc, i)
+          } catch {
+            lost(i)
+          }
+          if (cancelled) return
+        }
+        if (!bad.size) check.current?.({ state: 'ok', pages: doc.numPages })
       } catch {
-        if (!cancelled) setState('error')
+        if (cancelled) return
+        lost(0)
+        setState('error')
       }
     })()
     return () => {
@@ -104,7 +256,7 @@ export default function PdfView({ url }: { url: string | ArrayBuffer }) {
       setZoomPage(null)
       doc?.destroy()
     }
-  }, [url])
+  }, [url, strict, maxPages])
 
   return (
     <div>
@@ -121,9 +273,9 @@ export default function PdfView({ url }: { url: string | ArrayBuffer }) {
       )}
       <div ref={box} />
       {zoomPage !== null && docRef.current && (
-        <ZoomView doc={docRef.current} page={zoomPage} count={Math.min(pages, MAX_PAGES)} setPage={setZoomPage} onClose={() => setZoomPage(null)} />
+        <ZoomView doc={docRef.current} page={zoomPage} count={Math.min(pages, maxPages)} setPage={setZoomPage} onClose={() => setZoomPage(null)} />
       )}
-      {pages > MAX_PAGES && <p className="text-center text-xs text-muted">Vorschau zeigt die ersten {MAX_PAGES} von {pages} Seiten.</p>}
+      {pages > maxPages && <p className="text-center text-xs text-muted">Vorschau zeigt die ersten {MAX_PAGES} von {pages} Seiten.</p>}
     </div>
   )
 }
@@ -138,6 +290,7 @@ function ZoomView({ doc, page, count, setPage, onClose }: { doc: PDFDocumentProx
   const [zoom, setZoom] = useState(1)
   const [aspect, setAspect] = useState(1.414)
   const [sharp, setSharp] = useState(1) // Zoomstufe, für die zuletzt gezeichnet wurde
+  const [failed, setFailed] = useState(false)
   const pinch = useRef<{ d: number; z: number; cx: number; cy: number } | null>(null)
   const lastTap = useRef(0)
 
@@ -162,6 +315,9 @@ function ZoomView({ doc, page, count, setPage, onClose }: { doc: PDFDocumentProx
   useEffect(() => {
     setZoom(1)
     setSharp(1)
+    // Nie die vorige Seite unter der neuen Seitenzahl stehen lassen
+    const c = canvasRef.current
+    if (c) c.width = c.height = 1
   }, [page])
 
   // Nach dem Zoomen schärfer neu zeichnen (gedeckelt, damit Handys nicht überlaufen)
@@ -172,23 +328,23 @@ function ZoomView({ doc, page, count, setPage, onClose }: { doc: PDFDocumentProx
 
   useEffect(() => {
     let cancelled = false
+    setFailed(false)
     ;(async () => {
-      const p = await doc.getPage(page)
-      if (cancelled || !canvasRef.current || !scroller.current) return
-      const vb = p.getViewport({ scale: 1 })
-      setAspect(vb.height / vb.width)
-      const ratio = Math.min(window.devicePixelRatio || 1, 2)
-      const width = Math.min(scroller.current.clientWidth * Math.max(1, sharp) * ratio, 4000)
-      const viewport = p.getViewport({ scale: width / vb.width })
-      const off = document.createElement('canvas')
-      off.width = viewport.width
-      off.height = viewport.height
-      await p.render({ canvasContext: off.getContext('2d')!, viewport }).promise
-      if (cancelled || !canvasRef.current) return
-      const c = canvasRef.current
-      c.width = off.width
-      c.height = off.height
-      c.getContext('2d')!.drawImage(off, 0, 0)
+      try {
+        const p = await doc.getPage(page)
+        if (cancelled || !scroller.current) return
+        const vb = p.getViewport({ scale: 1 })
+        setAspect(vb.height / vb.width)
+        const ratio = Math.min(window.devicePixelRatio || 1, 2)
+        const off = await renderPage(p, Math.min(scroller.current.clientWidth * Math.max(1, sharp) * ratio, 4000))
+        if (cancelled || !canvasRef.current) return
+        const c = canvasRef.current
+        c.width = off.width
+        c.height = off.height
+        c.getContext('2d')!.drawImage(off, 0, 0)
+      } catch {
+        if (!cancelled) setFailed(true)
+      }
     })()
     return () => {
       cancelled = true
@@ -267,7 +423,8 @@ function ZoomView({ doc, page, count, setPage, onClose }: { doc: PDFDocumentProx
         onTouchEnd={onTouchEnd}
         onDoubleClick={(e) => zoomAt(zoom > 1.2 ? 1 : 2.5, e.clientX, e.clientY)}
       >
-        <div style={{ width: `${zoom * 100}%` }} className="mx-auto">
+        {failed && <p className="px-4 py-10 text-center text-sm">Seite {page} ließ sich nicht anzeigen – öffne die Datei, um sie zu sehen.</p>}
+        <div hidden={failed} style={{ width: `${zoom * 100}%` }} className="mx-auto">
           <canvas ref={canvasRef} className="block w-full bg-white" style={{ aspectRatio: `1 / ${aspect}` }} />
         </div>
       </div>

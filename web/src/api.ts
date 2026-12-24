@@ -125,7 +125,12 @@ export interface Space {
   auto_correspondents: boolean
   auto_types: boolean
   auto_paths: boolean
+  /** Von jemand anderem hinzugefügt – nie von selbst als Ziel nehmen */
+  invited?: boolean
 }
+
+/** Bereich in einer Auswahl: fremde erkennbar machen, sie können wie der eigene heißen */
+export const spaceLabel = (s: Pick<Space, 'name' | 'invited'>) => (s.invited ? `${s.name} (geteilt)` : s.name)
 
 export type MatchAlgo = 'none' | 'any' | 'all' | 'literal' | 'regex' | 'fuzzy' | 'auto'
 
@@ -428,6 +433,7 @@ export interface Features {
 
 export interface FeatureInfo {
   features: Features
+  /** machine und ocr nur für Administratoren; Zahlen sonst nur aus den eigenen Bereichen */
   machine: { memory_mb: number; cpus: number; power: 'eco' | 'normal'; workers: number }
   ocr: { busy_percent: number; allowed_now: boolean; waiting: number }
   pdfa: { available: boolean; open: number; queued: number }

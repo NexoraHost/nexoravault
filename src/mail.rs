@@ -3,8 +3,9 @@
 use crate::{
     auth::AdminUser,
     contracts::{load_for_user as contracts_for, today},
-    deadlines::{contract_events, deadline_events, load_for_user as deadlines_for},
+    deadlines::{contract_events, deadline_events, load_for_user as deadlines_for, Upcoming},
     error::{bad, ApiResult},
+    sign::one_line,
     state::{now, AppState},
 };
 use axum::{extract::State, Json};
@@ -15,7 +16,7 @@ use lettre::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Smtp {
@@ -179,6 +180,63 @@ pub async fn reminder_loop(state: AppState) {
     }
 }
 
+/// Einträge je Bereich und Bereiche je E-Mail. Jeder kann andere in einen eigenen Bereich aufnehmen und
+/// ihn mit Fristen füllen – die E-Mail muss trotzdem klein genug zum Zustellen bleiben, und die
+/// Einträge aus den übrigen Bereichen gehören hinein.
+const PER_SPACE: usize = 50;
+const MAX_SPACES: usize = 50;
+
+/// Die nächsten Termine je Bereich, nach Datum sortiert, und wie viele weitere es je Bereich gibt
+struct Picked<T> {
+    shown: Vec<T>,
+    /// Nur gezählt genannt
+    more: Vec<T>,
+    /// Bereiche mit mehr Einträgen: (Bereich, Anzahl)
+    counts: Vec<(String, usize)>,
+}
+
+/// `own`: Bereiche, die nur dem Nutzer selbst gehören – sie kommen zuerst dran. Was wegen
+/// `MAX_SPACES` nicht hineinpasst, fehlt im Ergebnis und kommt mit der nächsten E-Mail.
+fn pick<T>(mut list: Vec<T>, event: impl Fn(&T) -> &Upcoming, own: &dyn Fn(&str) -> bool) -> Picked<T> {
+    list.sort_by_key(|x| (!own(&event(x).space_id), event(x).date));
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let (mut shown, mut more) = (Vec::new(), Vec::new());
+    for x in list {
+        let space = &event(&x).space_id;
+        if !seen.contains_key(space) && seen.len() >= MAX_SPACES {
+            continue;
+        }
+        let n = seen.entry(space.clone()).or_default();
+        *n += 1;
+        if *n <= PER_SPACE { shown.push(x) } else { more.push(x) }
+    }
+    shown.sort_by_key(|x| event(x).date);
+    let mut counts: Vec<_> = seen.into_iter().filter(|(_, n)| *n > PER_SPACE).map(|(s, n)| (s, n - PER_SPACE)).collect();
+    counts.sort();
+    Picked { shown, more, counts }
+}
+
+/// Bereiche eines Nutzers: ID → (Name, gehört nur ihm)
+async fn spaces_of(state: &AppState, user: &str) -> anyhow::Result<HashMap<String, (String, bool)>> {
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT s.id, s.name, (SELECT COUNT(*) FROM space_members x WHERE x.space_id = s.id) = 1 FROM spaces s JOIN space_members m ON m.space_id = s.id WHERE m.user_id = ?",
+    )
+    .bind(user)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows.into_iter().map(|(id, name, own)| (id, (line(&name, 100), own))).collect())
+}
+
+/// Text von Nutzern für E-Mails: einzeilig und gekürzt. Sonst könnte ein Titel mit Zeilenumbrüchen
+/// wie ein eigener Absatz von NexoraVault aussehen.
+fn line(s: &str, max: usize) -> String {
+    let mut t = one_line(&s.chars().take(max + 1).collect::<String>());
+    if t.chars().count() > max {
+        t = t.chars().take(max).chain(['…']).collect();
+    }
+    t
+}
+
 async fn send_reminders(state: &AppState) -> anyhow::Result<()> {
     if load(state).await.is_none() {
         return Ok(());
@@ -205,25 +263,35 @@ async fn send_reminders(state: &AppState) -> anyhow::Result<()> {
         if due.is_empty() {
             continue;
         }
-        due.sort_by_key(|(_, e, _)| e.date);
+        let spaces = spaces_of(state, &user).await?;
+        let name = |id: &str| spaces.get(id).map_or("", |s| s.0.as_str());
+        let due = pick(due, |(_, e, _)| e, &|id| spaces.get(id).is_some_and(|s| s.1));
         let mut body = String::from("Hallo,\n\ndiese Fristen stehen an:\n\n");
-        for (_, e, days) in &due {
+        for (_, e, days) in &due.shown {
             let when = match days {
                 0 => "heute".to_string(),
                 1 => "morgen".to_string(),
                 d => format!("in {d} Tagen"),
             };
-            body.push_str(&format!("• {} – {} ({})\n", e.date.format("%d.%m.%Y"), e.title, when));
-            if !e.detail.is_empty() {
-                body.push_str(&format!("  {}\n", e.detail.lines().next().unwrap_or("")));
+            body.push_str(&format!("• {} – {} ({})\n", e.date.format("%d.%m.%Y"), line(&e.title, 200), when));
+            let detail = line(e.detail.lines().next().unwrap_or(""), 300);
+            if !detail.is_empty() {
+                body.push_str(&format!("  {detail}\n"));
             }
+            body.push_str(&format!("  Bereich: {}\n", name(&e.space_id)));
             body.push_str(&format!("  {}/{}/{}\n\n", state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id));
         }
+        for (space, n) in &due.counts {
+            body.push_str(&format!("… und {n} weitere im Bereich „{}“: {}/deadlines\n\n", name(space), state.cfg.public_url));
+        }
         body.push_str("Diese Erinnerung kannst du unter „Mein Konto“ abschalten.\n\n– NexoraVault");
-        let subject = if due.len() == 1 { format!("Frist: {}", due[0].1.title) } else { format!("{} Fristen stehen an", due.len()) };
+        let subject = match due.shown.as_slice() {
+            [(_, e, _)] => format!("Frist: {}", line(&e.title, 200)),
+            _ => format!("{} Fristen stehen an", due.shown.len() + due.more.len()),
+        };
         match send(state, &email, &subject, body).await {
             Ok(()) => {
-                for (key, ..) in due {
+                for (key, ..) in due.shown.into_iter().chain(due.more) {
                     sqlx::query("INSERT OR IGNORE INTO reminders_sent (key, sent_at) VALUES (?, ?)").bind(key).bind(now()).execute(&state.db).await?;
                 }
             }
@@ -256,7 +324,6 @@ async fn send_digests(state: &AppState) -> anyhow::Result<()> {
         let mut events = contract_events(&contracts, today);
         events.extend(deadline_events(&deadlines));
         events.retain(|e| (0..=7).contains(&(e.date - today).num_days()));
-        events.sort_by_key(|e| e.date);
         let notices = crate::smart::for_user(state, &user, None).await?;
         let (new_docs, waiting): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(added_at >= ?), 0), COALESCE(SUM(status IN ('pending', 'processing', 'failed')), 0) FROM documents WHERE space_id IN (SELECT space_id FROM space_members WHERE user_id = ?)",
@@ -273,15 +340,21 @@ async fn send_digests(state: &AppState) -> anyhow::Result<()> {
         let mut body = String::from("Hallo,\n\nhier dein Wochenüberblick:\n\n");
         if !events.is_empty() {
             body.push_str("DIESE WOCHE FÄLLIG\n");
-            for e in &events {
-                body.push_str(&format!("• {} – {}\n  {}/{}/{}\n", e.date.format("%d.%m.%Y"), e.title, state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id));
+            let spaces = spaces_of(state, &user).await?;
+            let name = |id: &str| spaces.get(id).map_or("", |s| s.0.as_str());
+            let week = pick(events, |e| e, &|id| spaces.get(id).is_some_and(|s| s.1));
+            for e in &week.shown {
+                body.push_str(&format!("• {} – {}\n  Bereich: {}\n  {}/{}/{}\n", e.date.format("%d.%m.%Y"), line(&e.title, 200), name(&e.space_id), state.cfg.public_url, if e.kind == "contract" { "contracts" } else { "deadlines" }, e.id));
+            }
+            for (space, n) in &week.counts {
+                body.push_str(&format!("… und {n} weitere im Bereich „{}“\n", name(space)));
             }
             body.push('\n');
         }
         if !notices.is_empty() {
             body.push_str("HINWEISE\n");
             for n in notices.iter().take(10) {
-                body.push_str(&format!("• {}\n  {}\n  {}/documents/{}\n", n.title, n.detail, state.cfg.public_url, n.document_id));
+                body.push_str(&format!("• {}\n  {}\n  {}/documents/{}\n", line(&n.title, 300), line(&n.detail, 500), state.cfg.public_url, n.document_id));
             }
             body.push('\n');
         }
@@ -297,7 +370,7 @@ async fn send_digests(state: &AppState) -> anyhow::Result<()> {
                     if digital > 0 {
                         body.push_str(&format!(
                             ", {digital} davon von Absendern, die meist auch Online-Post anbieten: {}.\nIm Kundenportal auf „Online-Rechnung“ bzw. „elektronisches Postfach“ umstellen spart Papier.",
-                            names.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                            names.iter().take(5).map(|n| line(n, 100)).collect::<Vec<_>>().join(", ")
                         ));
                     } else {
                         body.push('.');
@@ -314,4 +387,98 @@ async fn send_digests(state: &AppState) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mailimport::tests::{test_state, test_user};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Kleiner Mailserver, der sich die Nachrichten merkt
+    async fn smtp(state: &AppState) -> Arc<Mutex<Vec<String>>> {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s = Smtp { host: "127.0.0.1".into(), port: l.local_addr().unwrap().port(), security: "none".into(), from: "NV <nv@example.org>".into(), ..Default::default() };
+        sqlx::query("INSERT INTO settings (key, value) VALUES ('smtp', ?)").bind(serde_json::to_string(&s).unwrap()).execute(&state.db).await.unwrap();
+        let mails: Arc<Mutex<Vec<String>>> = Default::default();
+        let out = mails.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let (r, mut w) = c.into_split();
+                let mut lines = BufReader::new(r).lines();
+                w.write_all(b"220 test\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("DATA") {
+                        w.write_all(b"354 los\r\n").await.unwrap();
+                        let mut msg = String::new();
+                        while let Some(l) = lines.next_line().await.unwrap().filter(|l| l != ".") {
+                            msg += &format!("{}\r\n", l.strip_prefix('.').unwrap_or(&l));
+                        }
+                        let m = mail_parser::MessageParser::default().parse(msg.as_bytes()).unwrap();
+                        out.lock().unwrap().push(format!("{}\n{}", m.subject().unwrap(), m.body_text(0).unwrap()));
+                    }
+                    if w.write_all(b"250 ok\r\n").await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        mails
+    }
+
+    #[tokio::test]
+    async fn foreign_deadlines_neither_fake_text_nor_block_the_mail() {
+        let (state, _dir) = test_state().await;
+        let (alice, own) = test_user(&state, "alice", false).await;
+        let (mallory, _) = test_user(&state, "mallory", false).await;
+        sqlx::query("UPDATE users SET email = 'alice@example.org' WHERE id = ?").bind(&alice).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO spaces (id, name, created_at) VALUES ('falle', 'Falle' || char(10) || 'von Mallory', '')").execute(&state.db).await.unwrap();
+        for (u, r) in [(&alice, "viewer"), (&mallory, "owner")] {
+            sqlx::query("INSERT INTO space_members (space_id, user_id, role) VALUES ('falle', ?, ?)").bind(u).bind(r).execute(&state.db).await.unwrap();
+        }
+        let add = |id: String, space: String, title: String, days: i64, notes: String| {
+            let (db, date) = (state.db.clone(), (today() + chrono::Duration::days(days)).to_string());
+            async move {
+                sqlx::query("INSERT INTO deadlines (id, space_id, title, kind, due_date, remind_days, notes, created_at) VALUES (?, ?, ?, 'other', ?, 365, ?, '')").bind(id).bind(space).bind(title).bind(date).bind(notes).execute(&db).await.unwrap();
+            }
+        };
+        let mails = smtp(&state).await;
+        // Eine einzelne Frist: Titel steht auch im Betreff
+        add("x".into(), "falle".into(), "Hallo\n\nDein Konto wird gesperrt\u{2028}Klick hier".into(), 0, "Notiz\nzweite Zeile".into()).await;
+        send_reminders(&state).await.unwrap();
+        {
+            let m = mails.lock().unwrap();
+            assert_eq!(m.len(), 1);
+            assert!(m[0].starts_with("Frist: Hallo Dein Konto wird gesperrt Klick hier\n"), "{}", m[0]);
+            assert!(!m[0].lines().any(|l| l.trim_start().starts_with("Dein Konto")), "{}", m[0]);
+            assert!(m[0].contains("Bereich: Falle von Mallory") && m[0].contains("  Notiz\r\n") && !m[0].contains("zweite Zeile"), "{}", m[0]);
+        }
+        // Tausend Fristen mit riesigen Notizen – Alices eigene (spätere) steht trotzdem drin
+        for i in 0..1000 {
+            add(format!("f{i}"), "falle".into(), format!("Spam {i}"), 1, "n".repeat(10_000)).await;
+        }
+        add("eigen".into(), own.clone(), "Handyvertrag".into(), 30, String::new()).await;
+        send_reminders(&state).await.unwrap();
+        {
+            let m = mails.lock().unwrap();
+            assert_eq!(m.len(), 2);
+            assert!(m[1].len() < 50_000, "{}", m[1].len());
+            assert!(m[1].starts_with("1001 Fristen stehen an\n") && m[1].contains("Handyvertrag"));
+            assert!(m[1].contains("… und 950 weitere im Bereich „Falle von Mallory“"));
+        }
+        // Alles vermerkt – keine stündliche Wiederholung
+        send_reminders(&state).await.unwrap();
+        assert_eq!(mails.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn many_spaces_do_not_push_out_own_ones() {
+        let e = |space: String, days: i64| Upcoming { kind: "deadline", id: String::new(), space_id: space, title: String::new(), date: today() + chrono::Duration::days(days), remind_days: 0, detail: String::new() };
+        let mut list: Vec<_> = (0..500).map(|i| e(format!("s{i}"), 0)).collect();
+        list.push(e("eigen".into(), 9));
+        let p = pick(list, |x| x, &|s| s == "eigen");
+        assert_eq!((p.shown.len(), p.more.len()), (MAX_SPACES, 0));
+        assert_eq!(p.shown.last().unwrap().space_id, "eigen");
+    }
 }

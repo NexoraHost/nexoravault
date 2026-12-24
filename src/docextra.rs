@@ -9,11 +9,11 @@ use crate::{
     auth::{require_space, CurrentUser, Role},
     documents::access,
     error::{bad, ApiError, ApiResult},
+    gate::Gate,
     state::{new_id, now, AppState},
     storage::{self, Variant},
 };
 use axum::{
-    body::Body,
     extract::{Path, State},
     http::{header, HeaderValue},
     response::Response,
@@ -21,7 +21,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::LazyLock,
+    time::Duration,
+};
 
 // ---------------------------------------------------------------- Verlauf
 
@@ -38,9 +42,12 @@ pub struct HistoryRow {
 pub async fn history(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Vec<HistoryRow>>> {
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
     let rows = sqlx::query_as(
+        // Grenze je Person und getrennt für bloßes Ansehen: Niemand kann durch viele Zugriffe
+        // andere Einträge aus dem Verlauf drängen.
         "SELECT a.at, a.action, a.detail, COALESCE(NULLIF(u.display_name, ''), u.username) AS user
-         FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
-         WHERE a.target = ? AND a.space_id = ? AND a.action LIKE 'document.%' ORDER BY a.at DESC, a.id DESC LIMIT 300",
+         FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id, action = 'document.view' ORDER BY id DESC) AS n
+               FROM audit_log WHERE target = ? AND space_id = ? AND action LIKE 'document.%') a
+         LEFT JOIN users u ON u.id = a.user_id WHERE a.n <= 300 ORDER BY a.at DESC, a.id DESC",
     )
     .bind(&id)
     .bind(&space)
@@ -96,13 +103,16 @@ pub struct SendBody {
 }
 
 const MAX_MAIL_BYTES: usize = 20 * 1024 * 1024;
-/// Versand nacheinander, damit die Höchstzahl nicht durch gleichzeitige Anfragen umgangen wird
-static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Je Person nacheinander, damit die Höchstzahl nicht durch gleichzeitige Anfragen umgangen wird;
+/// insgesamt höchstens vier, damit ein langsamer Mailserver nicht den Speicher füllt
+static SENDING: LazyLock<Gate> = LazyLock::new(|| Gate::new(4, 1));
+/// Eine Zustellung (20 MB über eine langsame Leitung brauchen ein paar Minuten)
+const SEND_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<SendBody>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Viewer).await?;
     let to: Vec<String> = b.to.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
-    if to.is_empty() || to.len() > 5 || to.iter().any(|a| a.len() > 200 || !a.contains('@')) {
+    if to.is_empty() || to.len() > 5 || to.iter().any(|a| a.len() > 200 || a.parse::<lettre::Address>().is_err()) {
         return Err(bad("Bitte 1–5 gültige E-Mail-Adressen angeben"));
     }
     if b.subject.len() > 300 || b.message.len() > 10_000 {
@@ -110,7 +120,7 @@ pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     }
     // Kein Massenversand über das Postfach der Installation: je Person höchstens
     // 20 Empfänger pro Stunde und 60 pro Tag (gezählt aus dem Protokoll).
-    let _send = SEND_LOCK.lock().await;
+    let _send = SENDING.acquire(&user.id, 1, SEND_TIMEOUT).await.ok_or(ApiError::TooManyRequests)?;
     let sent = |since: chrono::DateTime<chrono::Utc>| {
         let (db, uid) = (state.db.clone(), user.id.clone());
         async move {
@@ -129,7 +139,12 @@ pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     let (title, name, mime, has_archive): (String, String, String, bool) =
         sqlx::query_as("SELECT title, original_name, mime, has_archive FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
     let archive = b.variant == "archive" && has_archive;
-    let data = storage::read(&state, &id, if archive { Variant::Archive } else { Variant::Original }).await?;
+    let variant = if archive { Variant::Archive } else { Variant::Original };
+    // Erst die Größe, dann lesen (gespeichert ist die Datei höchstens ein paar Bytes größer)
+    if storage::stored_size(&state, &id, variant).await > MAX_MAIL_BYTES as u64 + 1024 {
+        return Err(bad("Die Datei ist zu groß für eine E-Mail (höchstens 20 MB)"));
+    }
+    let data = storage::read(&state, &id, variant).await?;
     if data.len() > MAX_MAIL_BYTES {
         return Err(bad("Die Datei ist zu groß für eine E-Mail (höchstens 20 MB)"));
     }
@@ -143,9 +158,24 @@ pub async fn send(State(state): State<AppState>, user: CurrentUser, Path(id): Pa
     let sender = if user.display_name.is_empty() { user.username.clone() } else { user.display_name.clone() };
     let body = format!("{}\n\n—\nGesendet von {sender} mit NexoraVault", if b.message.trim().is_empty() { format!("Anbei: {title}") } else { b.message.trim().to_string() });
     for addr in &to {
-        crate::mail::send_with_attachment(&state, addr, &subject, body.clone(), &file, &mime, data.clone()).await.map_err(|e| bad(format!("Die E-Mail an {addr} wurde nicht verschickt: {}", crate::mail::smtp_plain(&e))))?;
+        // Vor dem Verschicken eintragen: Zählt also auch, wenn die Zustellung scheitert oder jemand
+        // mittendrin abbricht – und ohne Eintrag geht nichts raus.
+        let entry = sqlx::query("INSERT INTO audit_log (at, user_id, space_id, action, target, detail) VALUES (?, ?, ?, 'document.send', ?, ?)")
+            .bind(now())
+            .bind(&user.id)
+            .bind(&space)
+            .bind(&id)
+            .bind(addr)
+            .execute(&state.db)
+            .await?
+            .last_insert_rowid();
+        let mail = crate::mail::send_with_attachment(&state, addr, &subject, body.clone(), &file, &mime, data.clone());
+        let sent = tokio::time::timeout(SEND_TIMEOUT, mail).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Der Mailserver antwortet zu langsam.")));
+        if let Err(e) = sent {
+            let _ = sqlx::query("UPDATE audit_log SET detail = detail || ' (nicht zugestellt)' WHERE id = ?").bind(entry).execute(&state.db).await;
+            return Err(bad(format!("Die E-Mail an {addr} wurde nicht verschickt: {}", crate::mail::smtp_plain(&e))));
+        }
     }
-    crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.send", &id, &to.join(", ")).await;
     Ok(Json(json!({"ok": true, "sent": to.len()})))
 }
 
@@ -168,6 +198,17 @@ pub fn edit_pdf(data: &[u8], rotate: &BTreeMap<u32, i64>, delete: &[u32]) -> any
     let pages = doc.get_pages();
     anyhow::ensure!(delete.iter().all(|p| pages.contains_key(p)) && rotate.keys().all(|p| pages.contains_key(p)), "Seite gibt es nicht");
     anyhow::ensure!(delete.iter().collect::<HashSet<_>>().len() < pages.len(), "Mindestens eine Seite muss bleiben");
+    // Präparierte PDFs können sich im Kreis verweisen („Parent“ auf sich selbst) – vor dem Ändern
+    // prüfen, sonst läuft das Löschen endlos
+    for page in delete.iter().chain(rotate.keys()) {
+        let mut node = Some(pages[page]);
+        let mut depth = 0;
+        while let Some(id) = node {
+            depth += 1;
+            anyhow::ensure!(depth <= 64, "Seitenbaum des PDFs ist fehlerhaft");
+            node = doc.get_object(id)?.as_dict()?.get(b"Parent").and_then(Object::as_reference).ok();
+        }
+    }
     for (page, deg) in rotate {
         let deg = deg.rem_euclid(360);
         if deg == 0 || delete.contains(page) {
@@ -178,11 +219,7 @@ pub fn edit_pdf(data: &[u8], rotate: &BTreeMap<u32, i64>, delete: &[u32]) -> any
         // Bisherige Drehung (kann auch von der übergeordneten Seitenliste geerbt sein)
         let mut current = 0;
         let mut node = Some(oid);
-        // Präparierte PDFs können sich im Kreis verweisen („Parent“ auf sich selbst): begrenzen
-        let mut depth = 0;
         while let Some(id) = node {
-            depth += 1;
-            anyhow::ensure!(depth <= 64, "Seitenbaum des PDFs ist fehlerhaft");
             let dict = doc.get_object(id)?.as_dict()?;
             if let Ok(r) = dict.get(b"Rotate").and_then(Object::as_i64) {
                 current = r;
@@ -211,28 +248,64 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     if b.delete.len() > 2000 || b.rotate.len() > 2000 {
         return Err(bad("Zu viele Seiten auf einmal"));
     }
-    let (mime, has_archive, status): (String, bool, String) = sqlx::query_as("SELECT mime, has_archive, status FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
+    // Erst der Platz, dann die Datei: Wartende Anfragen halten kein PDF im Speicher
+    let slot = crate::process::pdf_slot(&user.id).await.map_err(bad)?;
+    // Eigene Aufgabe: Wird die Seite geschlossen, läuft die Änderung trotzdem ganz durch
+    tokio::spawn(async move {
+        let before: Option<String> = sqlx::query_scalar("SELECT status FROM documents WHERE id = ? AND space_id = ?").bind(&id).bind(&space).fetch_optional(&state.db).await?;
+        let before = before.ok_or(ApiError::NotFound)?;
+        // Dokument übernehmen wie die Texterkennung: Solange es „processing“ ist, fasst es sonst niemand an
+        let mine = sqlx::query("UPDATE documents SET status = 'processing' WHERE id = ? AND space_id = ? AND status = ? AND status NOT IN ('processing', 'pending')")
+            .bind(&id)
+            .bind(&space)
+            .bind(&before)
+            .execute(&state.db)
+            .await?
+            .rows_affected();
+        if mine == 0 {
+            return Err(bad("Das Dokument wird gerade gelesen – bitte kurz warten"));
+        }
+        let done = {
+            let (state, id, space) = (state.clone(), id.clone(), space.clone());
+            tokio::spawn(async move { edit_pages(&state, &slot, &id, &space, &b).await }).await
+        };
+        let detail = match done {
+            Ok(Ok(detail)) => detail,
+            other => {
+                // Nichts geändert: wieder freigeben
+                let _ = sqlx::query("UPDATE documents SET status = ? WHERE id = ? AND status = 'processing'").bind(&before).bind(&id).execute(&state.db).await;
+                return Err(other.map_or_else(|e| anyhow::Error::from(e).into(), |r| r.err().unwrap_or(ApiError::NotFound)));
+            }
+        };
+        crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.pages", &id, &detail).await;
+        state.worker.notify_one();
+        crate::mirror::touch(&state);
+        Ok(Json(json!({"ok": true})))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+}
+
+/// Der eigentliche Umbau. Schlägt etwas fehl, sind Dateien und Datenbank unverändert.
+async fn edit_pages(state: &AppState, slot: &crate::process::PdfSlot, id: &str, space: &str, b: &PagesBody) -> ApiResult<String> {
+    let (mime, has_archive, sealed): (String, bool, bool) = sqlx::query_as("SELECT mime, has_archive, source = 'signed' FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
     if mime != "application/pdf" {
         return Err(bad("Seiten bearbeiten geht nur bei PDFs"));
     }
-    let sealed: bool = sqlx::query_scalar("SELECT source = 'signed' FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
     if sealed {
         return Err(bad("Dieses Dokument ist unterschrieben und versiegelt – eine Änderung würde das Siegel ungültig machen."));
     }
-    if status == "processing" || status == "pending" {
-        return Err(bad("Das Dokument wird gerade gelesen – bitte kurz warten"));
-    }
-    let original = storage::read(&state, &id, Variant::Original).await?;
+    let original = storage::read(state, id, Variant::Original).await?;
     let job = |delete: Vec<u32>| serde_json::to_vec(&crate::signpdf::Edit { rotate: b.rotate.clone(), delete }).unwrap_or_default();
-    let edited = crate::process::pdf_helper("edit", &original, &job(b.delete.clone())).await.map_err(|e| {
+    let edited = crate::process::pdf_helper_in(slot, "edit", &original, &job(b.delete.clone())).await.map_err(|e| {
         tracing::warn!("PDF bearbeiten {id}: {e}");
         bad("Die Seiten konnten nicht geändert werden – das PDF ist ungewöhnlich aufgebaut oder beschädigt.")
     })?;
     // Durchsuchbares PDF hat dieselben Seiten → gleich mitändern (sonst neu erkennen)
     let mut keep_archive = has_archive && b.delete.is_empty();
     let archive = if keep_archive {
-        let a = storage::read(&state, &id, Variant::Archive).await?;
-        match crate::process::pdf_helper("edit", &a, &job(vec![])).await {
+        let a = storage::read(state, id, Variant::Archive).await?;
+        match crate::process::pdf_helper_in(slot, "edit", &a, &job(vec![])).await {
             Ok(v) => Some(v),
             _ => {
                 keep_archive = false;
@@ -242,12 +315,14 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     } else {
         None
     };
+    // Unkomprimiert neu geschrieben kann ein PDF stark wachsen – nicht über die Upload-Grenze hinaus
+    let most = state.cfg.max_upload_bytes.max(original.len() + original.len() / 10);
+    if edited.len() > most || archive.as_ref().is_some_and(|a| a.len() > most.max(crate::process::max_archive(state) as usize)) {
+        return Err(bad("Das geänderte PDF wäre zu groß. Drucke es als neues PDF („Als PDF speichern“) und lade das hoch."));
+    }
+    drop(original);
     let sha = crate::crypto::sha256_hex(&edited);
     let size = edited.len() as i64;
-    storage::write(&state, &id, Variant::Original, &edited).await?;
-    if let Some(a) = &archive {
-        storage::write(&state, &id, Variant::Archive, a).await?;
-    }
     let detail = [
         (!b.delete.is_empty()).then(|| format!("{} Seite(n) gelöscht", b.delete.len())),
         b.rotate.values().any(|d| d.rem_euclid(360) != 0).then(|| "Seiten gedreht".to_string()),
@@ -256,30 +331,42 @@ pub async fn pages(State(state): State<AppState>, user: CurrentUser, Path(id): P
     .flatten()
     .collect::<Vec<_>>()
     .join(", ");
+    // Erst die Datenbank (sie kennt gleiche Dateien und Verschobenes), dann die Dateien, dann festschreiben
+    let _write = state.write_lock.lock().await;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // Gelöschte Seiten: Text neu erkennen lassen; gedreht: Text bleibt, nur Vorschau neu
-    let res = sqlx::query(
+    let found = sqlx::query(
         "UPDATE documents SET sha256 = ?, size = ?, status = 'pending', error = '', attempts = 0, updated_at = ?,
-         has_archive = ?, content = CASE WHEN ? THEN content ELSE '' END WHERE id = ?",
+         has_archive = ?, content = CASE WHEN ? THEN content ELSE '' END WHERE id = ? AND space_id = ? AND status = 'processing'",
     )
     .bind(&sha)
     .bind(size)
     .bind(now())
     .bind(keep_archive)
     .bind(keep_archive || b.delete.is_empty())
-    .bind(&id)
-    .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        tracing::warn!("Seiten bearbeiten {id}: {e}");
-        return Err(bad("Die Seiten wurden geändert – jetzt ist das Dokument aber genau gleich wie ein anderes in diesem Bereich. Lösche eines der beiden."));
+    .bind(id)
+    .bind(space)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match ApiError::from(e) {
+        ApiError::Conflict(_) => bad("Mit dieser Änderung wäre das Dokument genau gleich wie ein anderes in diesem Bereich. Es wurde nichts geändert."),
+        other => other,
+    })?
+    .rows_affected();
+    if found == 0 {
+        return Err(bad("Das Dokument wurde inzwischen verschoben oder gelöscht. Es wurde nichts geändert."));
     }
+    // Zuerst das durchsuchbare PDF: Schlägt danach etwas fehl, ist das Original noch da
+    if let Some(a) = &archive {
+        storage::write(state, id, Variant::Archive, a).await?;
+    }
+    storage::write(state, id, Variant::Original, &edited).await?;
+    tx.commit().await?;
+    drop(_write);
     if !keep_archive && has_archive {
-        let _ = tokio::fs::remove_file(storage::path(&state, &id, Variant::Archive)?).await;
+        let _ = tokio::fs::remove_file(storage::path(state, id, Variant::Archive)?).await;
     }
-    crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.pages", &id, &detail).await;
-    state.worker.notify_one();
-    crate::mirror::touch(&state);
-    Ok(Json(json!({"ok": true})))
+    Ok(detail)
 }
 
 // ---------------------------------------------------------------- Sammel-Download
@@ -294,27 +381,57 @@ pub struct DownloadBody {
 
 const MAX_ZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Mehrere Dokumente als ZIP. Jede Datei wird einzeln auf Leserecht geprüft.
-/// ZIP-Pakete entstehen in einer Temp-Datei (bis 2 GB) – höchstens zwei gleichzeitig
-static ZIP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// ZIP-Pakete gleichzeitig (insgesamt, je Person). Der Platz bleibt belegt, bis alles abgeholt ist.
+static ZIPS: LazyLock<Gate> = LazyLock::new(|| Gate::new(6, 2));
 
+/// Puffer, aus dem fertige ZIP-Stücke abgeholt werden
+#[derive(Clone, Default)]
+struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Buffer {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl std::io::Write for Buffer {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ZipJob {
+    id: String,
+    variant: Variant,
+    file: String,
+    date: String,
+    size: u64,
+}
+
+/// Mehrere Dokumente als ZIP. Jede Datei wird einzeln auf Leserecht geprüft. Das Paket entsteht
+/// beim Herunterladen – ohne Zwischendatei, mit höchstens einem Dokument im Speicher.
 pub async fn download(State(state): State<AppState>, user: CurrentUser, Json(b): Json<DownloadBody>) -> ApiResult<Response> {
     if b.ids.is_empty() || b.ids.len() > 1000 {
         return Err(bad("1–1000 Dokumente auswählen"));
     }
-    let _slot = ZIP_SLOTS.acquire().await.map_err(anyhow::Error::from)?;
-    let tmp = tempfile::tempfile().map_err(anyhow::Error::from)?;
-    let mut zip = crate::export::ZipStream::new(std::io::BufWriter::new(tmp));
+    let slot = ZIPS.acquire(&user.id, 1, Duration::from_secs(60)).await.ok_or(ApiError::TooManyRequests)?;
     let mut used: HashMap<String, usize> = HashMap::new();
     let mut total: u64 = 0;
-    let mut spaces = HashSet::new();
-    for id in b.ids.iter().collect::<HashSet<_>>() {
+    let mut jobs = Vec::new();
+    let mut spaces = Vec::new();
+    let mut seen = HashSet::new();
+    for id in b.ids.iter().filter(|id| seen.insert(id.as_str())) {
         let (space, _) = access(&state, &user, id, Role::Viewer).await?;
         let (title, name, has_archive, date): (String, String, bool, String) =
             sqlx::query_as("SELECT title, original_name, has_archive, COALESCE(doc_date, substr(added_at, 1, 10)) FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
         let archive = b.variant == "archive" && has_archive;
-        let data = storage::read(&state, id, if archive { Variant::Archive } else { Variant::Original }).await?;
-        total += data.len() as u64;
+        let variant = if archive { Variant::Archive } else { Variant::Original };
+        let size = storage::stored_size(&state, id, variant).await;
+        total += size;
         if total > MAX_ZIP_BYTES {
             return Err(bad("Zusammen größer als 2 GB – bitte weniger auswählen"));
         }
@@ -324,22 +441,56 @@ pub async fn download(State(state): State<AppState>, user: CurrentUser, Json(b):
         let n = used.entry(base.to_lowercase()).or_insert(0);
         *n += 1;
         let file = if *n == 1 { format!("{base}.{ext}") } else { format!("{base} ({n}).{ext}") };
-        zip.add(&file, &data, &date).map_err(anyhow::Error::from)?;
-        spaces.insert(space.clone());
-        crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.download", id, "ZIP").await;
+        jobs.push(ZipJob { id: id.clone(), variant, file, date, size });
+        spaces.push(space);
     }
-    let mut file = zip.finish().map_err(anyhow::Error::from)?.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
-    use std::io::Seek;
-    let len = file.stream_position().map_err(anyhow::Error::from)?;
-    file.rewind().map_err(anyhow::Error::from)?;
-    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
-    let mut res = Response::new(Body::from_stream(stream));
+    for (job, space) in jobs.iter().zip(&spaces) {
+        crate::documents::log_read(&state, &user, space, "document.download", &job.id, "ZIP").await;
+    }
+    let (mut tx, body) = crate::gate::channel();
+    tokio::spawn(async move {
+        let _slot = slot;
+        match zip_to(&state, &user.id, jobs, &mut tx).await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::info!("ZIP-Download abgebrochen: {e:#}");
+                tx.fail().await;
+            }
+        }
+    });
+    let mut res = Response::new(body);
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"NexoraVault-Dokumente.zip\""));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     Ok(res)
+}
+
+async fn zip_to(state: &AppState, user: &str, jobs: Vec<ZipJob>, tx: &mut crate::gate::Sender) -> anyhow::Result<()> {
+    let buf = Buffer::default();
+    let mut zip = crate::export::ZipStream::new(buf.clone());
+    let mut failed = Vec::new();
+    for job in jobs {
+        // Datei und ZIP-Stück liegen kurz beide im Speicher
+        let _memory = crate::gate::memory(user, job.size * 2, Duration::from_secs(600)).await.ok_or_else(|| anyhow::anyhow!("zu viele Downloads gleichzeitig"))?;
+        match storage::read(state, &job.id, job.variant).await {
+            Ok(data) => {
+                zip = tokio::task::spawn_blocking(move || zip.add(&job.file, &data, &job.date).map(|()| zip)).await??;
+                anyhow::ensure!(tx.send(&buf.take()).await, "Empfänger liest nicht mehr");
+            }
+            // Wie beim Export: Der Rest kommt trotzdem an, und im Paket steht, was fehlt
+            Err(e) => {
+                tracing::warn!("ZIP: {} nicht lesbar: {e:#}", job.id);
+                failed.push(job.file);
+            }
+        }
+    }
+    if !failed.is_empty() {
+        zip.add("FEHLER.txt", format!("Diese Dateien konnten nicht gelesen werden und fehlen hier:\n\n{}\n", failed.join("\n")).as_bytes(), &now())?;
+    }
+    zip.finish()?;
+    anyhow::ensure!(tx.send(&buf.take()).await, "Empfänger liest nicht mehr");
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Ähnliche Dokumente
@@ -460,7 +611,12 @@ pub async fn field_delete(State(state): State<AppState>, user: CurrentUser, Path
 
 /// Werte eines Dokuments: `[{field_id, value}]`
 pub async fn values_of(db: &sqlx::SqlitePool, doc: &str) -> ApiResult<Vec<Value>> {
-    let rows: Vec<(String, String)> = sqlx::query_as("SELECT field_id, value FROM document_fields WHERE document_id = ?").bind(doc).fetch_all(db).await?;
+    // Nur Felder des Bereichs, in dem das Dokument jetzt liegt: Nach dem Verschieben gehen Werte aus
+    // dem alten Bereich niemanden im neuen etwas an (sie bleiben, falls es zurückverschoben wird).
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT x.field_id, x.value FROM document_fields x JOIN documents d ON d.id = x.document_id JOIN custom_fields f ON f.id = x.field_id AND f.space_id = d.space_id WHERE x.document_id = ?",
+    )
+    .bind(doc).fetch_all(db).await?;
     Ok(rows.into_iter().map(|(f, v)| json!({"field_id": f, "value": v})).collect())
 }
 
@@ -603,5 +759,11 @@ mod tests {
         assert_eq!(rot(2), 270);
         assert!(edit_pdf(&data, &BTreeMap::new(), &[1, 2, 3]).is_err());
         assert!(edit_pdf(&data, &BTreeMap::from([(9, 90)]), &[]).is_err());
+
+        // Seitenbaum im Kreis: Fehler statt Endlosschleife
+        doc.objects.get_mut(&pages_id).unwrap().as_dict_mut().unwrap().set("Parent", pages_id);
+        let mut data = Vec::new();
+        doc.save_to(&mut data).unwrap();
+        assert!(edit_pdf(&data, &BTreeMap::new(), &[1]).is_err());
     }
 }

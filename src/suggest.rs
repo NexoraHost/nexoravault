@@ -101,28 +101,81 @@ fn short(name: &str) -> String {
 
 /// Gleiche Nummer, nur anders geschrieben („MF-99812“ = „mf 99812“)
 fn same_number(a: &str, b: &str) -> bool {
-    let n = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    let (a, b) = (n(a), n(b));
-    a.len() >= 4 && a == b
+    let key = number_key(a);
+    key.is_some() && key == number_key(b)
 }
 
-/// Passender vorhandener Vertrag: gleiche Vertragsnummer, sonst gleicher Anbieter (genau einer)
-fn find_contract<'a>(contracts: &'a [ContractRow], d: &Doc, ex: &Extracted) -> Option<&'a ContractRow> {
-    let here: Vec<&ContractRow> = contracts.iter().filter(|c| c.space_id == d.space_id).collect();
-    if !ex.contract_number.is_empty() {
-        if let Some(c) = here.iter().find(|c| same_number(&c.contract_number, &ex.contract_number)) {
+/// Nummer ohne Trennzeichen – nichts, wenn sie zu kurz zum Vergleichen ist
+fn number_key(s: &str) -> Option<String> {
+    let n = s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    (n.len() >= 4).then_some(n)
+}
+
+/// Verträge nach Nummer und Anbieter nachschlagen – einmal aufbereitet, statt für jedes Dokument
+/// alle Verträge zu vergleichen. Schlüssel beginnen mit dem Bereich.
+struct ContractIndex<'a> {
+    by_number: HashMap<(&'a str, String), &'a ContractRow>,
+    /// Anbieter wie geschrieben (Großbuchstaben egal)
+    by_name: HashMap<(&'a str, String), Vec<&'a ContractRow>>,
+    /// Verglichener Firmenname, am Ende um 0, 1 oder 2 Buchstaben gekürzt
+    by_company: HashMap<(&'a str, usize, String), Vec<&'a ContractRow>>,
+}
+
+/// Ohne die letzten `n` Buchstaben – nichts, wenn der Rest zum Vergleichen zu kurz ist
+fn shorten(key: &str, n: usize) -> Option<String> {
+    let len = key.chars().count();
+    (len >= n + crate::detect::COMPANY_MIN).then(|| key.chars().take(len - n).collect())
+}
+
+impl<'a> ContractIndex<'a> {
+    fn new(contracts: &'a [ContractRow]) -> Self {
+        let mut x = Self { by_number: HashMap::new(), by_name: HashMap::new(), by_company: HashMap::new() };
+        // Mehr als zwei Treffer braucht niemand: Ab zwei wird nicht mehr geraten
+        let add = |v: &mut Vec<&'a ContractRow>, c| {
+            if v.len() < 2 {
+                v.push(c);
+            }
+        };
+        for c in contracts {
+            let space = c.space_id.as_str();
+            if let Some(n) = number_key(&c.contract_number) {
+                x.by_number.entry((space, n)).or_insert(c);
+            }
+            if c.provider.is_empty() {
+                continue;
+            }
+            add(x.by_name.entry((space, c.provider.to_ascii_lowercase())).or_default(), c);
+            let key = crate::detect::company_key(&c.provider);
+            for n in 0..=crate::detect::COMPANY_TAIL {
+                if let Some(k) = shorten(&key, n) {
+                    add(x.by_company.entry((space, n, k)).or_default(), c);
+                }
+            }
+        }
+        x
+    }
+
+    /// Passender vorhandener Vertrag: gleiche Vertragsnummer, sonst gleicher Anbieter (genau einer)
+    fn find(&self, d: &'a Doc, ex: &Extracted) -> Option<&'a ContractRow> {
+        let space = d.space_id.as_str();
+        if let Some(c) = number_key(&ex.contract_number).and_then(|n| self.by_number.get(&(space, n))) {
             return Some(c);
         }
-    }
-    let who = d.correspondent.as_deref().filter(|s| !s.is_empty())?;
-    let same: Vec<&&ContractRow> = here
-        .iter()
-        .filter(|c| !c.provider.is_empty() && (c.provider.eq_ignore_ascii_case(who) || crate::detect::same_company(&c.provider, who)))
-        .collect();
-    // Mehrere Verträge beim selben Anbieter (z. B. Haftpflicht und Hausrat): nicht raten
-    match same.as_slice() {
-        [one] => Some(one),
-        _ => None,
+        let who = d.correspondent.as_deref().filter(|s| !s.is_empty())?;
+        let mut same: Vec<&ContractRow> = self.by_name.get(&(space, who.to_ascii_lowercase())).cloned().unwrap_or_default();
+        // Wie detect::same_company: der eine Name ist der Anfang des anderen
+        let key = crate::detect::company_key(who);
+        for n in 0..=crate::detect::COMPANY_TAIL {
+            // Vertrag kürzer oder gleich lang
+            same.extend(shorten(&key, n).and_then(|k| self.by_company.get(&(space, 0, k))).into_iter().flatten());
+            // Vertrag länger
+            if n > 0 {
+                same.extend(shorten(&key, 0).and_then(|k| self.by_company.get(&(space, n, k))).into_iter().flatten());
+            }
+        }
+        // Mehrere Verträge beim selben Anbieter (z. B. Haftpflicht und Hausrat): nicht raten
+        let first = same.first().copied()?;
+        same.iter().all(|c| c.id == first.id).then_some(first)
     }
 }
 
@@ -137,7 +190,7 @@ fn contract_draft(d: &Doc, ex: &Extracted) -> Value {
     // „Allianz Versicherungs-AG“ → „Allianz“, damit es nicht „Allianz Versicherungs Versicherung“ heißt
     let name = if category == "versicherung" {
         let n = name.trim_end_matches(|c: char| c == '-' || c.is_whitespace());
-        let cut = n.to_lowercase().find(" versicherung").map(|i| n[..i].to_string()).unwrap_or_else(|| n.to_string());
+        let cut = n.char_indices().find(|(i, _)| crate::detect::prefix_len(&n[*i..], " versicherung").is_some()).map_or(n, |(i, _)| &n[..i]).to_string();
         if cut.chars().count() >= 2 { cut } else { name.clone() }
     } else {
         name
@@ -279,7 +332,7 @@ pub async fn auto_contract(state: &AppState, doc_id: &str) -> anyhow::Result<Opt
         return Ok(None);
     }
     // Gleicher Anbieter, aber ohne passende Nummer: unklar, ob derselbe Vertrag – nicht raten
-    if let Some(c) = find_contract(&contracts, &d, &ex) {
+    if let Some(c) = ContractIndex::new(&contracts).find(&d, &ex) {
         if ex.contract_number.is_empty() || c.contract_number.is_empty() {
             return Ok(None);
         }
@@ -538,6 +591,10 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
         return Ok(Vec::new());
     }
     let today = contracts::today();
+    // Rechnen im Hintergrund-Thread, höchstens zwei Abfragen gleichzeitig (auch wenn der
+    // Browser schon aufgelegt hat)
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = SLOTS.acquire().await?;
     let docs: Vec<Doc> = sqlx::query_as(&format!(
         "{DOC_SELECT}
          WHERE d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?) AND (? IS NULL OR d.space_id = ?)
@@ -560,12 +617,40 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
         .await?
         .into_iter()
         .collect();
+    let out = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compute(&docs, &contracts, &dismissed, today)
+    })
+    .await?;
+    Ok(out)
+}
 
+fn compute(docs: &[Doc], contracts: &[ContractRow], dismissed: &HashSet<String>, today: NaiveDate) -> Vec<Suggestion> {
+    let index = ContractIndex::new(contracts);
     let mut out = Vec::new();
     // Neuer Vertrag: pro Bereich und Anbieter nur ein Vorschlag (das neueste Dokument)
     let mut new_contract: HashMap<(String, String), usize> = HashMap::new();
-    for d in &docs {
-        let Ok(ex) = serde_json::from_str::<Extracted>(&d.extracted) else { continue };
+    for d in docs {
+        // Ein Dokument, an dem die Regeln scheitern, darf die übrige Liste nicht mitreißen
+        let one = std::panic::AssertUnwindSafe(|| suggest_one(d, &index, dismissed, today, &mut new_contract, &mut out));
+        if std::panic::catch_unwind(one).is_err() {
+            tracing::warn!("Vorschläge für Dokument {}: Absturz abgefangen", d.id);
+        }
+    }
+    // Aufgaben nach Datum, dann Verträge (Kündigung, Zuordnung, neu)
+    let rank = |k: &str| match k {
+        "task" => 0,
+        "contract_cancel" => 1,
+        "contract" => 2,
+        _ => 3,
+    };
+    out.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.date.clone().unwrap_or_default().cmp(&b.date.clone().unwrap_or_default())));
+    out
+}
+
+/// Vorschläge zu einem Dokument an `out` anhängen
+fn suggest_one(d: &Doc, contracts: &ContractIndex, dismissed: &HashSet<String>, today: NaiveDate, new_contract: &mut HashMap<(String, String), usize>, out: &mut Vec<Suggestion>) {
+        let Ok(ex) = serde_json::from_str::<Extracted>(&d.extracted) else { return };
         let base = |key: String, kind: &'static str, title: String, detail: String, date: Option<String>, contract_id: Option<String>, draft: Value| Suggestion {
             key,
             kind,
@@ -583,7 +668,7 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
         if !d.has_contract && !dismissed.contains(&format!("contract:{}", d.id)) {
             let key = format!("contract:{}", d.id);
             if is_cancellation(d, &ex) {
-                if let Some(c) = find_contract(&contracts, d, &ex).filter(|c| c.cancelled_on.is_none()) {
+                if let Some(c) = contracts.find(d, &ex).filter(|c| c.cancelled_on.is_none()) {
                     let end = ex.end_date.clone().or_else(|| c.status(today).earliest_end.map(|e| e.to_string()));
                     let detail = match &end {
                         Some(e) => format!("Vertrag „{}“ als gekündigt markieren – endet am {}.", c.title, de(e)),
@@ -593,7 +678,7 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
                     out.push(base(key, "contract_cancel", format!("{}: Kündigung bestätigt", short(&c.provider)), detail, end, Some(c.id.clone()), draft));
                 }
             } else if ex.kind == "contract" {
-                if let Some(c) = find_contract(&contracts, d, &ex) {
+                if let Some(c) = contracts.find(d, &ex) {
                     out.push(base(
                         key,
                         "contract_link",
@@ -639,16 +724,6 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
                 out.push(base(format!("task:{}", d.id), "task", title, detail, Some(date.to_string()), None, draft));
             }
         }
-    }
-    // Aufgaben nach Datum, dann Verträge (Kündigung, Zuordnung, neu)
-    let rank = |k: &str| match k {
-        "task" => 0,
-        "contract_cancel" => 1,
-        "contract" => 2,
-        _ => 3,
-    };
-    out.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.date.clone().unwrap_or_default().cmp(&b.date.clone().unwrap_or_default())));
-    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -735,6 +810,65 @@ mod tests {
             extracted: serde_json::to_string(ex).unwrap(),
             has_contract: false,
             has_deadline: false,
+        }
+    }
+
+    fn contract(id: &str, space: &str, provider: &str, number: &str) -> ContractRow {
+        ContractRow {
+            id: id.into(),
+            space_id: space.into(),
+            title: String::new(),
+            provider: provider.into(),
+            provider_address: String::new(),
+            category: "other".into(),
+            contract_number: number.into(),
+            customer_number: String::new(),
+            amount_cents: 0,
+            billing_interval: "monthly".into(),
+            start_date: None,
+            initial_term_months: 0,
+            renewal_mode: "renew".into(),
+            renewal_months: 0,
+            notice_value: 0,
+            notice_unit: "months".into(),
+            cancelled_on: None,
+            ends_on: None,
+            remind_days: 0,
+            notes: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    /// Nachschlagen liefert dasselbe wie der Vergleich mit jedem Vertrag
+    #[test]
+    fn vertrag_nachschlagen() {
+        let names = ["Telekom", "Telekom Deutschland GmbH", "telekom", "Telekoms", "Telekomab", "Telekomabc", "Vodafone", "Vodafone GmbH", "HUK", "huk", "Allianz", "Allian", "Allia", "Alli", "Müller", "Muller", ""];
+        for a in names {
+            for b in names {
+                let list = [contract("1", "s", a, ""), contract("2", "fremd", b, "")];
+                let ex = Extracted::default();
+                let d = doc(Some(b), &ex);
+                let want = !a.is_empty() && !b.is_empty() && (a.eq_ignore_ascii_case(b) || crate::detect::same_company(a, b));
+                assert_eq!(ContractIndex::new(&list).find(&d, &ex).is_some(), want, "{a} / {b}");
+            }
+        }
+        let list = [contract("1", "s", "Allianz", "MF-100"), contract("2", "s", "Allianz GmbH", "MF-200"), contract("3", "fremd", "Telekom", "MF-300")];
+        let index = ContractIndex::new(&list);
+        let find = |who: &str, number: &str| {
+            let ex = Extracted { contract_number: number.into(), ..Default::default() };
+            index.find(&doc(Some(who), &ex), &ex).map(|c| c.id.clone())
+        };
+        assert_eq!(find("Allianz", ""), None); // zwei Verträge: nicht raten
+        assert_eq!(find("Allianz", "mf 200").as_deref(), Some("2"));
+        assert_eq!(find("Telekom", "MF-300"), None); // anderer Bereich
+    }
+
+    #[test]
+    fn sonderzeichen_im_absender() {
+        for who in ["GROẞE Versicherung AG", "İİİ Versicherung", "Allianz Versicherung"] {
+            let ex = Extracted::default();
+            contract_draft(&doc(Some(who), &ex), &ex);
         }
     }
 

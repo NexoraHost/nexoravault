@@ -86,6 +86,14 @@ curl -fsSL https://github.com/nexorahost/nexoravault/releases/latest/download/in
 
 Der Installer richtet NexoraVault, die Texterkennung und HTTPS (Caddy + Let's Encrypt) ein. Danach die Adresse öffnen und das erste Konto anlegen – es wird Administrator.
 
+**Domain später hinzufügen oder ändern:** Die Frage nach der Domain bei der Installation einfach leer lassen und später nachholen (ab 0.4.1):
+
+```bash
+sudo nexoravault-domain vault.example.com
+```
+
+Das richtet HTTPS ein und trägt die neue Adresse für Links in E-Mails, Verträgen und der App ein. Dokumente und Konten bleiben unverändert; eine vorher eingerichtete Domain wird ersetzt. Mit eigenem Reverse-Proxy `--no-caddy` anhängen.
+
 **Update:** in der Weboberfläche unter *Einstellungen → Über → Update* per Knopfdruck (NexoraVault sieht zweimal am Tag auf GitHub nach einer neuen Version, abschaltbar unter *Funktionen*). Oder denselben Befehl erneut ausführen. Daten und Einstellungen bleiben erhalten.
 
 ### Mit Docker
@@ -125,6 +133,8 @@ systemctl stop nexoravault
 sudo -u nexoravault nexoravault encryption on     # oder: off
 systemctl start nexoravault
 ```
+
+Mit Docker: `docker compose stop`, dann `docker compose run --rm nexoravault encryption on` (oder `off`), dann `docker compose up -d`. **Nach `off` unbedingt auch `NV_ENCRYPTION: "false"` in der `docker-compose.yml` eintragen, am besten vor dem Update auf 0.4.1.** Sonst startet NexoraVault danach womöglich nicht mehr: Eine unverschlüsselte Datenbank könnte untergeschoben sein. Startet es schon nicht mehr, hilft derselbe Eintrag und `docker compose up -d`; die Daten sind unversehrt.
 
 Stand anzeigen: `sudo -u nexoravault nexoravault encryption status`. Wird die Umstellung unterbrochen, startet NexoraVault erst wieder, wenn man den Befehl erneut ausführt – es entsteht nie ein halber Zustand.
 
@@ -176,8 +186,9 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 | `NV_KEY_FILE` | `/etc/nexoravault/key` | Schlüsseldatei (legt der Installer bzw. der erste Start an) |
 | `NV_MAX_UPLOAD_MB` | `100` | Maximale Dateigröße |
 | `NV_OCR_LANGUAGES` | `deu+eng` | Sprachen der Texterkennung |
-| `NV_TRUST_PROXY` | automatisch | Client-IP aus `X-Real-IP`/`X-Forwarded-For` übernehmen (automatisch: nur von Proxys auf demselben Server) |
-| `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off` |
+| `NV_TRUST_PROXY` | automatisch | Von wem die Client-IP aus `X-Forwarded-For`/`X-Real-IP` übernommen wird: Adressen oder Netze mit Komma (`172.18.0.0/16`), `true` = jeder, `false` = nie. Läuft der Proxy auf einem anderen Server, dessen Adresse hier eintragen. Automatisch: Proxy auf demselben Server; in Docker mit `https://`-Adresse auch aus privaten Netzen |
+| `NV_PROXY_SECRET` | – | Nur wer dieses Geheimnis als Kopfzeile `X-NV-Proxy` mitschickt, gilt als Proxy (sinnvoll, wenn auf dem Server auch fremde Programme oder Nutzer laufen). `nexoravault-domain` richtet es mit Caddy selbst ein. Grenze: Caddys Verwaltungs-Schnittstelle (`localhost:2019`) ist ab Werk für jedes Programm auf dem Server offen – wer dort eigene Programme starten kann, kann das Geheimnis auslesen |
+| `NV_ENCRYPTION` | `true` | Speicherart bei der Einrichtung; danach gilt `nexoravault encryption on/off`. Eine unverschlüsselte Datenbank unbekannter Herkunft startet nur mit `false` |
 | `NV_ABLAGE_DIR` | `<Datenverzeichnis>/ablage` | Lesbarer Ablage-Ordner (nur bei unverschlüsselter Speicherung; pro Bereich einschalten) |
 | `NV_WATCHTOWER_URL` | – | Docker: Update-Knopf über den Dienst `updater` (siehe docker-compose.yml). Token automatisch in `data/update-token`, oder selbst per `NV_WATCHTOWER_TOKEN` |
 | `TZ` | Docker: `Europe/Berlin` | Zeitzone für Uhrzeiten, Fristen und den Nachtmodus (nativ gilt die des Systems) |
@@ -185,7 +196,7 @@ In `/etc/nexoravault/nexoravault.env` (Docker: Umgebungsvariablen):
 
 E-Mail-Versand für Erinnerungen richtest du in der Oberfläche ein: *Einstellungen → E-Mail-Versand*, Postfächer für den Import unter *Einstellungen → E-Mail-Import*. Bei Gmail, GMX, iCloud & Co. brauchst du dafür ein **App-Passwort**.
 
-**Ablage-Ordner:** Bereich öffnen (*Einstellungen → Bereiche*) und „Ablage-Ordner“ einschalten. Die Dateien liegen dann unter `ablage/<Bereich>/…` im Datenverzeichnis (Docker: `/data/ablage`) als Hardlinks – sie belegen keinen zusätzlichen Platz. NexoraVault hält den Ordner aktuell; dort nichts selbst ablegen, Änderungen gehören in die Oberfläche.
+**Ablage-Ordner:** Bereich öffnen (*Einstellungen → Bereiche*) und „Ablage-Ordner“ einschalten. Die Dateien liegen dann unter `ablage/<Bereich>/…` im Datenverzeichnis (Docker: `/data/ablage`) als Hardlinks – sie belegen keinen zusätzlichen Platz. NexoraVault hält den Ordner aktuell; dort nichts selbst ablegen, Änderungen gehören in die Oberfläche. Heißen Bereiche verschiedener Benutzer gleich, bekommt der Ordner des neueren eine kurze Kennung, z. B. `Privat (3f9a2c)`. Die Datei `.nexoravault-ablage` bitte liegen lassen: Daran erkennt NexoraVault, dass ein externes Laufwerk eingehängt ist.
 
 Passwort vergessen? Auf dem Server: `sudo -u nexoravault nexoravault reset-password <benutzername>` (Docker: `docker exec nexoravault nexoravault reset-password <benutzername>`)
 
@@ -193,14 +204,18 @@ Handy mit der Authenticator-App verloren und keine Notfallcodes? `sudo -u nexora
 
 ## Auf einem öffentlichen Server betreiben
 
-1. **Nur über HTTPS:** Der Installer mit `--domain` richtet das ein. Bei Docker einen Reverse-Proxy davorsetzen und `NV_PUBLIC_URL=https://…` eintragen. Port 8090 darf von außen nicht erreichbar sein.
+1. **Nur über HTTPS:** Der Installer mit `--domain` richtet das ein. Bei Docker einen Reverse-Proxy davorsetzen und `NV_PUBLIC_URL=https://…` eintragen. Port 8090 darf von außen nicht erreichbar sein. Ein eigener Proxy muss die Client-IP melden, sonst zählen alle Besucher als eine Adresse und bremsen sich bei falschen Passwörtern gegenseitig aus. Caddy und Traefik tun das von selbst, bei nginx beide Zeilen eintragen: `proxy_set_header X-Forwarded-For $remote_addr;` und `proxy_set_header X-Real-IP $remote_addr;`. Fehlt eine, reicht nginx dort durch, was der Besucher erfunden hat.
 2. **Zwei-Faktor-Anmeldung** für jedes Konto einschalten: *Einstellungen → Mein Konto*. Unter *Nutzer* sieht der Administrator, wer sie noch nicht hat.
 3. **Notfall-Schlüssel** außerhalb des Servers aufbewahren: *Einstellungen → Sicherheit*.
 4. **Sicherungen** täglich, verschlüsselt und auf einem anderen Server. Das Wiederherstellen einmal ausprobieren.
 5. **Updates zeitnah einspielen** – NexoraVault und das Betriebssystem.
 6. Docker: Der Dienst `updater` hat über den Docker-Socket volle Rechte auf dem Server. Wer das nicht möchte, löscht ihn und aktualisiert per Befehl.
 
-Fehlgeschlagene Anmeldungen stehen mit IP-Adresse im Protokoll (`Anmeldung fehlgeschlagen von …`), z. B. für fail2ban.
+Fehlgeschlagene Anmeldungen stehen mit IP-Adresse im Protokoll (`Anmeldung fehlgeschlagen von …`), z. B. für fail2ban. Das Muster muss am Zeilenanfang beginnen, sonst könnte jemand die Meldung über einen Dokumenttitel nachahmen und fremde Adressen sperren lassen:
+
+```ini
+failregex = ^\s*(?:\S+\s+nexoravault\[\d+\]:\s+)?(?:\S+Z)?\s*WARN nexoravault::auth: Anmeldung fehlgeschlagen von <HOST>:
+```
 
 ## Datenschutz (DSGVO)
 

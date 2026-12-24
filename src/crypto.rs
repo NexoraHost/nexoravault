@@ -37,14 +37,8 @@ pub fn is_legacy_file(head: &[u8]) -> bool {
 /// auf die Platte – damit beim Umstellen auf Verschlüsselung kein Klartext in freigegebenen
 /// Blöcken zurückbleibt. (Auf klassischen Dateisystemen wie ext4/xfs wirksam; bei SSDs und
 /// Copy-on-Write-Dateisystemen wie btrfs/ZFS siehe Hinweis in der README.)
-pub fn wipe_file(path: &Path) -> Result<()> {
-    let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) else { return Ok(()) };
-    let len = f.metadata()?.len();
-    wipe_handle(&mut f, len)
-}
-
-/// Wie [`wipe_file`], aber über eine schon offene Datei – funktioniert auch, wenn die Datei
-/// inzwischen gelöscht oder ersetzt wurde (die alten Blöcke werden trotzdem überschrieben).
+/// Geht über eine schon offene Datei – funktioniert auch, wenn die Datei inzwischen gelöscht
+/// oder ersetzt wurde (die alten Blöcke werden trotzdem überschrieben).
 pub fn wipe_handle(f: &mut std::fs::File, len: u64) -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     // Ursprüngliche Länge: SQLite kann das Protokoll vor dem Löschen gekürzt haben
@@ -178,6 +172,35 @@ impl Vault {
             .map_err(|_| anyhow!("Entschlüsselung fehlgeschlagen – falscher Schlüssel, beschädigte oder vertauschte Datei"))
     }
 
+    /// Wie [`Vault::open`], aber ohne zweite Kopie im Speicher (große Dateien). Ohne Verschlüsselung
+    /// ist eine Datei, die nur so aussieht wie unsere, einfach der Inhalt, den jemand hochgeladen hat.
+    pub fn open_owned(&self, mut data: Vec<u8>, context: &[u8]) -> Result<Vec<u8>> {
+        use chacha20poly1305::{aead::AeadInPlace, Tag};
+        const HEAD: usize = FILE_MAGIC.len() + 24;
+        if !data.starts_with(FILE_MAGIC) || data.len() < HEAD + 16 {
+            if self.mode == FileMode::Plain && !Self::is_sealed(&data) {
+                return Ok(data);
+            }
+            return match self.open(&data, context) {
+                Err(_) if self.mode == FileMode::Plain => Ok(data),
+                r => r,
+            };
+        }
+        let end = data.len() - 16;
+        let nonce = *XNonce::from_slice(&data[FILE_MAGIC.len()..HEAD]);
+        let tag = *Tag::from_slice(&data[end..]);
+        // Prüft erst die Prüfsumme und lässt die Daten bei einem Fehler unverändert
+        if self.files.decrypt_in_place_detached(&nonce, context, &mut data[HEAD..end], &tag).is_err() {
+            if self.mode == FileMode::Plain {
+                return Ok(data);
+            }
+            bail!("Entschlüsselung fehlgeschlagen – falscher Schlüssel, beschädigte oder vertauschte Datei");
+        }
+        data.truncate(end);
+        data.drain(..HEAD);
+        Ok(data)
+    }
+
     pub fn encrypt_str(&self, plain: &str) -> Result<String> {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -231,6 +254,15 @@ mod tests {
         assert_eq!(plain.seal(b"%PDF roh", b"x").unwrap(), b"%PDF roh");
         assert_eq!(plain.open(b"%PDF roh", b"x").unwrap(), b"%PDF roh");
         assert_eq!(plain.open(&sealed, b"doc1.orig").unwrap(), b"%PDF-1.7 Vertrag");
+        // ohne Zwischenkopie: dasselbe Ergebnis
+        assert_eq!(v.open_owned(sealed.clone(), b"doc1.orig").unwrap(), b"%PDF-1.7 Vertrag");
+        assert!(v.open_owned(sealed.clone(), b"doc2.orig").is_err());
+        assert!(v.open_owned(b"%PDF-1.7 roh".to_vec(), b"doc1.orig").is_err());
+        assert_eq!(plain.open_owned(sealed.clone(), b"doc1.orig").unwrap(), b"%PDF-1.7 Vertrag");
+        // offen gespeicherte Datei, die nur so tut, als wäre sie verschlüsselt
+        for fake in [&b"NVENC2 von Hand"[..], b"NVENC1 von Hand", &[&b"NVENC2"[..], &[7; 80]].concat(), &[&b"NVENC1"[..], &[7; 80]].concat()] {
+            assert_eq!(plain.open_owned(fake.to_vec(), b"x").unwrap(), fake);
+        }
     }
 
     #[test]

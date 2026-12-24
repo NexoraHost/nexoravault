@@ -26,6 +26,8 @@ type Signer = {
   locked: boolean
   token: string | null
   access_code: string | null
+  /** Der Server musste den Code erneuern – die Person kennt ihn noch nicht */
+  code_renewed: boolean
 }
 type Req = {
   id: string
@@ -287,6 +289,7 @@ function Person({ s, onResend, mail }: { s: Signer; onResend: () => void; mail: 
         ) : (
           <Badge tone={s.viewed_at ? 'accent' : 'neutral'}>{s.viewed_at ? `angesehen ${fmtDateTime(s.viewed_at)}` : 'noch nicht geöffnet'}</Badge>
         )}
+        {s.code_renewed && s.access_code && <Badge tone="warn">Neuer Zugangscode – bitte weitergeben</Badge>}
         {s.locked && <Badge tone="bad">gesperrt – zu oft falscher Code</Badge>}
       </div>
       {s.decline_reason && <p className="mt-1 text-muted">Begründung: {s.decline_reason}</p>}

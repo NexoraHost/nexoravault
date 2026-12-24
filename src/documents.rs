@@ -4,6 +4,7 @@ use crate::{
     auth::{require_space, CurrentUser, Role},
     crypto::sha256_hex,
     error::{bad, ApiError, ApiResult},
+    gate::Gate,
     spaces::{insert_meta, Meta},
     state::{new_id, now, AppState},
     storage::{self, Variant},
@@ -18,6 +19,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{QueryBuilder, Sqlite};
+use std::{sync::LazyLock, time::Duration};
 
 /// Was beim Anlegen eines Dokuments schon bekannt ist (Upload oder Import).
 #[derive(Default)]
@@ -53,7 +55,28 @@ pub fn guess_mime(name: &str, data: &[u8]) -> String {
     if data.starts_with(b"\x89PNG") {
         return "image/png".into();
     }
+    // Nach der Endung – die kann jeder wählen. Wer Bilder verarbeitet, prüft deshalb selbst mit [`is_image`].
     mime_guess::from_path(name).first_or_octet_stream().essence_str().to_string()
+}
+
+/// Bildformate, die tesseract selbst liest. Alles andere hält es für eine Liste von Bildpfaden und
+/// öffnet diese – deshalb bekommt es nie etwas anderes zu sehen.
+pub fn is_ocr_image(d: &[u8]) -> bool {
+    d.starts_with(&[0xFF, 0xD8, 0xFF])
+        || d.starts_with(b"\x89PNG\r\n\x1a\n")
+        || d.starts_with(b"GIF87a")
+        || d.starts_with(b"GIF89a")
+        || d.starts_with(b"II*\0")
+        || d.starts_with(b"MM\0*")
+        || d.starts_with(b"BM")
+        || d.starts_with(b"\0\0\0\x0cjP  \r\n")
+        || (d.len() > 12 && d.starts_with(b"RIFF") && d[8..].starts_with(b"WEBP"))
+        || (d.first() == Some(&b'P') && d.get(1).is_some_and(|c| (b'1'..=b'6').contains(c)) && d.get(2).is_some_and(u8::is_ascii_whitespace))
+}
+
+/// Wie [`is_ocr_image`], dazu Handyfotos im Format HEIC/AVIF
+pub fn is_image(d: &[u8]) -> bool {
+    is_ocr_image(d) || (d.len() > 8 && d[4..].starts_with(b"ftyp"))
 }
 
 pub(crate) fn title_from_name(name: &str) -> String {
@@ -74,24 +97,41 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
         return Err(bad(format!("{name}: Datei ist leer")));
     }
     let name = clean_filename(name);
-    let sha = {
-        let d = data.clone();
-        tokio::task::spawn_blocking(move || sha256_hex(&d)).await.map_err(anyhow::Error::from)?
-    };
+    // Eigene Aufgabe: Bricht der Aufrufer ab, bleiben keine Dateien ohne Eintrag (oder umgekehrt) zurück
+    let (state, space, user) = (state.clone(), space.to_string(), user.map(String::from));
+    tokio::spawn(async move { store(&state, &space, user.as_deref(), name, data, meta).await }).await.map_err(anyhow::Error::from)?
+}
+
+async fn store(state: &AppState, space: &str, user: Option<&str>, name: String, data: Vec<u8>, meta: NewDoc) -> ApiResult<Ingested> {
+    let (sha, data) = tokio::task::spawn_blocking(move || (sha256_hex(&data), data)).await.map_err(anyhow::Error::from)?;
     if let Some(existing) = sqlx::query_scalar::<_, String>("SELECT id FROM documents WHERE space_id = ? AND sha256 = ?").bind(space).bind(&sha).fetch_optional(&state.db).await? {
         return Ok(Ingested::Duplicate(existing));
     }
     let id = new_id();
-    let mime = guess_mime(&name, &data);
-    storage::write(state, &id, Variant::Original, &data).await?;
+    // Anmelden, bevor die erste Datei liegt – sonst hält das Aufräumen sie für verwaist
+    let _arriving = storage::arriving(&id);
+    let res = store_as(state, space, user, &id, &name, &sha, data, meta).await;
+    if res.is_err() && !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?)").bind(&id).fetch_one(&state.db).await.unwrap_or(true) {
+        storage::remove_all(state, &id).await;
+    }
+    res?;
+    // Auch bei vorhandenem Text (Import) ein Vorschaubild erzeugen lassen.
+    state.worker.notify_one();
+    Ok(Ingested::Created(id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_as(state: &AppState, space: &str, user: Option<&str>, id: &str, name: &str, sha: &str, data: Vec<u8>, meta: NewDoc) -> ApiResult<()> {
+    let mime = guess_mime(name, &data);
+    storage::write(state, id, Variant::Original, &data).await?;
     let has_archive = match &meta.archive {
         Some(a) if a.starts_with(b"%PDF") => {
-            storage::write(state, &id, Variant::Archive, a).await?;
+            storage::write(state, id, Variant::Archive, a).await?;
             true
         }
         _ => false,
     };
-    let title = meta.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_from_name(&name));
+    let title = meta.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| title_from_name(name));
     // Immer „pending“: Auch importierte Dokumente mit fertigem Text brauchen ein Vorschaubild.
     let status = "pending";
     let added = meta.added_at.unwrap_or_else(now);
@@ -100,11 +140,11 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
     // Alle Schreibvorgänge in einem Rutsch (eine Transaktion, kein Warten auf andere Schreiber)
     let _write = state.write_lock.lock().await;
     let mut tx = state.db.begin().await?;
-    let res = sqlx::query(
+    sqlx::query(
         "INSERT INTO documents (id, space_id, title, correspondent_id, doc_type_id, storage_path_id, doc_date, added_at, updated_at, original_name, mime, size, sha256, content, status, notes, source, paperless_id, created_by, has_archive, matched, seq)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM documents))",
     )
-    .bind(&id)
+    .bind(id)
     .bind(space)
     .bind(&title)
     .bind(&meta.correspondent_id)
@@ -113,10 +153,10 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
     .bind(&meta.doc_date)
     .bind(&added)
     .bind(now())
-    .bind(&name)
+    .bind(name)
     .bind(&mime)
     .bind(data.len() as i64)
-    .bind(&sha)
+    .bind(sha)
     .bind(meta.content.as_deref().unwrap_or(""))
     .bind(status)
     .bind(&meta.notes)
@@ -126,25 +166,17 @@ pub async fn ingest(state: &AppState, space: &str, user: Option<&str>, name: &st
     .bind(has_archive)
     .bind(imported)
     .execute(&mut *tx)
-    .await;
-    if let Err(e) = res {
-        drop(tx);
-        storage::remove_all(state, &id).await;
-        return Err(e.into());
-    }
+    .await?;
     for tag in &meta.tag_ids {
-        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(&id).bind(tag).execute(&mut *tx).await?;
+        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(id).bind(tag).execute(&mut *tx).await?;
     }
     if !imported {
         // Posteingang-Tags: neue Dokumente sind „noch zu prüfen“
-        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) SELECT ?, id FROM tags WHERE space_id = ? AND is_inbox = 1").bind(&id).bind(space).execute(&mut *tx).await?;
+        sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) SELECT ?, id FROM tags WHERE space_id = ? AND is_inbox = 1").bind(id).bind(space).execute(&mut *tx).await?;
     }
-    reindex_conn(&mut tx, &id).await?;
+    reindex_conn(&mut tx, id).await?;
     tx.commit().await?;
-    drop(_write);
-    // Auch bei vorhandenem Text (Import) ein Vorschaubild erzeugen lassen.
-    state.worker.notify_one();
-    Ok(Ingested::Created(id))
+    Ok(())
 }
 
 /// SQL-Ausdruck für die Stammdaten eines Dokuments (Tags, Absender, Art) als Suchtext.
@@ -173,25 +205,66 @@ pub async fn reindex(db: &sqlx::SqlitePool, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Ganzen Bereich neu indizieren (nach Umbenennen eines Tags o. Ä.); `None` = alles.
-pub async fn reindex_space(db: &sqlx::SqlitePool, space: Option<&str>) -> ApiResult<()> {
-    let mut tx = db.begin().await?;
-    for table in ["documents_fts", "documents_tri"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE ? IS NULL OR rowid IN (SELECT seq FROM documents WHERE space_id = ?)")).bind(space).bind(space).execute(&mut *tx).await?;
-        sqlx::query(&format!("INSERT INTO {table} (rowid, doc_id, title, content, notes, meta) SELECT d.seq, d.id, d.title, d.content, d.notes, {META_SQL} FROM documents d WHERE ? IS NULL OR d.space_id = ?"))
-            .bind(space)
-            .bind(space)
-            .execute(&mut *tx)
-            .await?;
+/// So viel Text höchstens in einem Schreibvorgang neu indizieren – danach kommen andere dran
+const BATCH_CHARS: i64 = 1_000_000;
+const BATCH_DOCS: usize = 25;
+
+/// Dokumente (Schlüssel, Zeichenzahl) in Häppchen für je eine kurze Transaktion teilen
+fn batches<T>(docs: Vec<(T, i64)>) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = Vec::new();
+    let mut chars = 0;
+    for (d, n) in docs {
+        match out.last_mut() {
+            Some(b) if b.len() < BATCH_DOCS && chars + n <= BATCH_CHARS => b.push(d),
+            _ => {
+                out.push(vec![d]);
+                chars = 0;
+            }
+        }
+        chars += n;
     }
-    tx.commit().await?;
+    out
+}
+
+/// Suchindex eines Bereichs auffrischen (nach Umbenennen eines Tags o. Ä.); `None` = alles.
+/// Neu geschrieben werden nur Dokumente, deren Stammdaten im Index fehlen oder veraltet sind –
+/// in kurzen Schritten, damit andere dazwischen schreiben können.
+pub async fn reindex_space(db: &sqlx::SqlitePool, space: Option<&str>) -> ApiResult<()> {
+    if space.is_none() {
+        unindex_orphans(db).await?;
+    }
+    let filter = if space.is_some() { "d.space_id = ? AND" } else { "" };
+    let sql = format!(
+        "SELECT d.id, d.chars FROM documents d LEFT JOIN documents_fts f ON f.rowid = d.seq
+         WHERE {filter} (f.rowid IS NULL OR f.meta IS NOT ({META_SQL}) OR NOT EXISTS (SELECT 1 FROM documents_tri t WHERE t.rowid = d.seq))"
+    );
+    let mut q = sqlx::query_as::<_, (String, i64)>(&sql);
+    if let Some(s) = space {
+        q = q.bind(s);
+    }
+    for batch in batches(q.fetch_all(db).await?) {
+        let mut tx = db.begin().await?;
+        for id in &batch {
+            reindex_conn(&mut tx, id).await?;
+        }
+        tx.commit().await?;
+    }
     Ok(())
 }
 
 /// Index-Einträge ohne Dokument entfernen (nach Löschen eines Bereichs oder Nutzers)
 pub async fn unindex_orphans(db: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     for table in ["documents_fts", "documents_tri"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE rowid NOT IN (SELECT seq FROM documents WHERE seq IS NOT NULL)")).execute(db).await?;
+        // Erst suchen (ohne Schreibsperre), dann in kurzen Schritten löschen
+        let gone: Vec<i64> = sqlx::query_scalar(&format!("SELECT rowid FROM {table} EXCEPT SELECT seq FROM documents")).fetch_all(db).await?;
+        for chunk in gone.chunks(BATCH_DOCS) {
+            let mut tx = db.begin().await?;
+            for n in chunk {
+                // Die Nummer kann inzwischen ein neues Dokument bekommen haben
+                sqlx::query(&format!("DELETE FROM {table} WHERE rowid = ?1 AND NOT EXISTS (SELECT 1 FROM documents WHERE seq = ?1)")).bind(n).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        }
     }
     Ok(())
 }
@@ -363,17 +436,25 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
     let per_page = q.per_page.unwrap_or(50).clamp(1, 200);
     let page = q.page.unwrap_or(1).max(1);
     let mut search = q.q.as_deref().map(parse_search).unwrap_or_default();
+    let mut ranked: Vec<Term> = search.terms.iter().filter_map(|t| Term::searched(t)).collect();
     // „Ähnliche Dokumente“: nur zu einem Dokument, das der Nutzer selbst sehen darf
     if let Some(src) = q.more_like.as_deref().filter(|s| !s.is_empty()) {
         access(&state, &user, src, Role::Viewer).await?;
         let (title, content): (String, String) = sqlx::query_as("SELECT title, content FROM documents WHERE id = ?").bind(src).fetch_one(&state.db).await?;
         let terms = crate::docextra::top_terms(&title, &content);
+        ranked = terms.iter().map(|t| Term { table: "documents_fts", expr: quote(t), text: t.clone(), weight: 1.0, in_text: true }).collect();
         search = Search { word: Some(if terms.is_empty() { "\"\u{1}\"".into() } else { terms.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" OR ") }), ..Default::default() };
     }
     // Haupttabelle für Treffer-Ausschnitt und Rangfolge
     let main = if search.tri.is_some() { Some("documents_tri") } else if search.word.is_some() { Some("documents_fts") } else { None };
 
-    let build = |count: bool| {
+    // Rangfolge nur aus Dokumenten, die der Nutzer sehen darf. bm25() von FTS5 zählt den ganzen
+    // Index mit – daran ließe sich ablesen, welche Wörter in fremden Dokumenten vorkommen.
+    let by_rank = main.is_some() && q.sort.as_deref().is_none_or(str::is_empty);
+    if by_rank {
+        weigh(&state.db, &user.id, &mut ranked).await?;
+    }
+    let build = |count: bool, few: bool| {
         let mut b: QueryBuilder<Sqlite> = QueryBuilder::new(if count {
             "SELECT COUNT(*) FROM documents d"
         } else {
@@ -471,7 +552,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
                 (Some("asc"), _) | (None | Some(""), false) => "ASC",
                 _ => "DESC",
             };
-            b.push(match (q.sort.as_deref(), main) {
+            let order = match (q.sort.as_deref(), main) {
                 (Some("title"), _) => format!(" ORDER BY d.title COLLATE NOCASE {}", dir(false)),
                 (Some("correspondent"), _) => format!(" ORDER BY c.name IS NULL, c.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
                 (Some("doc_type"), _) => format!(" ORDER BY t.name IS NULL, t.name COLLATE NOCASE {}, d.added_at DESC", dir(false)),
@@ -480,20 +561,88 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
                 (Some("chars"), _) => format!(" ORDER BY d.chars {}, d.added_at DESC", dir(true)),
                 (Some("mime"), _) => format!(" ORDER BY d.mime {}, d.added_at DESC", dir(false)),
                 (Some("date"), _) => format!(" ORDER BY COALESCE(d.doc_date, substr(d.added_at, 1, 10)) {0}, d.added_at {0}", dir(true)),
-                (None | Some(""), Some(t)) => format!(" ORDER BY bm25({t}, 0, 10.0, 1.0, 3.0, 5.0)"),
+                (None | Some(""), Some(_)) => {
+                    b.push(" ORDER BY ");
+                    push_score(&mut b, &ranked, few);
+                    " DESC, COALESCE(d.doc_date, substr(d.added_at, 1, 10)) DESC, d.added_at DESC, d.id".to_string()
+                }
                 _ => format!(" ORDER BY d.added_at {}", dir(true)),
-            });
+            };
+            b.push(order);
             b.push(" LIMIT ").push_bind(per_page).push(" OFFSET ").push_bind((page - 1) * per_page);
         }
         b
     };
 
-    let total: i64 = build(true).build_query_scalar().fetch_one(&state.db).await?;
-    let mut rows: Vec<DocRow> = build(false).build_query_as().fetch_all(&state.db).await?;
+    let total: i64 = build(true, false).build_query_scalar().fetch_one(&state.db).await?;
+    // Wie oft ein Begriff im Text steht, nur bei überschaubar vielen Treffern zählen
+    let mut rows: Vec<DocRow> = build(false, total <= 2000).build_query_as().fetch_all(&state.db).await?;
     for r in &mut rows {
         r.snippet = r.snippet.take().map(|s| snippet(&s, &search.terms)).filter(|s| !s.is_empty());
     }
     Ok(Json(json!({"total": total, "page": page, "per_page": per_page, "items": rows})))
+}
+
+/// Ein Suchbegriff für die Rangfolge
+struct Term {
+    table: &'static str,
+    /// Ausdruck für MATCH
+    expr: String,
+    text: String,
+    /// Seltene Wörter zählen mehr (gemessen an den eigenen Dokumenten)
+    weight: f64,
+    /// Auch das bloße Vorkommen im Text zählt (bei „ähnliche Dokumente“, wo nicht alle Wörter passen müssen)
+    in_text: bool,
+}
+
+impl Term {
+    /// Gleiche Aufteilung wie in [`parse_search`]
+    fn searched(t: &str) -> Option<Self> {
+        let (table, expr) = if t.chars().count() >= 3 {
+            ("documents_tri", quote(t))
+        } else {
+            let w: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+            if w.is_empty() {
+                return None;
+            }
+            ("documents_fts", format!("{}*", quote(&w)))
+        };
+        Some(Term { table, expr, text: t.to_string(), weight: 1.0, in_text: false })
+    }
+}
+
+/// Gewichte wie bei bm25, aber gezählt nur in den Bereichen des Nutzers. Bei einem einzigen Wort egal.
+async fn weigh(db: &sqlx::SqlitePool, user: &str, terms: &mut [Term]) -> ApiResult<()> {
+    if terms.len() < 2 {
+        return Ok(());
+    }
+    const MINE: &str = "d.space_id IN (SELECT space_id FROM space_members WHERE user_id = ?)";
+    let all: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM documents d WHERE {MINE}")).bind(user).fetch_one(db).await?;
+    for t in terms {
+        let table = t.table;
+        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM documents d JOIN {table} ON {table}.rowid = d.seq WHERE {MINE} AND {table} MATCH ?")).bind(user).bind(&t.expr).fetch_one(db).await?;
+        t.weight = (((all - n) as f64 + 0.5) / (n as f64 + 0.5) + 1.0).ln();
+    }
+    Ok(())
+}
+
+/// Punkte je Dokument: Treffer im Titel zählen am meisten, dann Tags/Absender/Art, Notizen und
+/// (`few`) wie oft der Begriff am Anfang des Textes steht.
+fn push_score(b: &mut QueryBuilder<Sqlite>, terms: &[Term], few: bool) {
+    b.push("(0.0");
+    for t in terms {
+        for (column, points) in [("title", 10.0), ("meta", 5.0), ("notes", 3.0), ("content", 1.0)] {
+            if column == "content" && !t.in_text {
+                continue;
+            }
+            b.push(format!(" + (d.seq IN (SELECT rowid FROM {0} WHERE {0} MATCH ", t.table)).push_bind(format!("{{{column}}} : {}", t.expr)).push(")) * ").push_bind(points * t.weight);
+        }
+        if few {
+            let len = t.text.chars().count() as i64;
+            b.push(" + min(5, (length(substr(d.content, 1, 50000)) - length(replace(lower(substr(d.content, 1, 50000)), lower(").push_bind(t.text.clone()).push("), ''))) / ").push_bind(len).push(") * ").push_bind(0.4 * t.weight);
+        }
+    }
+    b.push(")");
 }
 
 /// Ausschnitt aufbereiten: Zeilenumbrüche glätten, an Wortgrenzen kürzen, Suchbegriffe
@@ -551,8 +700,23 @@ pub async fn access(state: &AppState, user: &CurrentUser, id: &str, min: Role) -
     Ok((space, role))
 }
 
-/// Höchstens vier Dateien gleichzeitig im Speicher (alle Uploads zusammen)
-static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// Höchstens vier Dateien gleichzeitig im Speicher (acht, wenn genug da ist), je Person zwei
+static UPLOADS: LazyLock<Gate> = LazyLock::new(|| Gate::new(if crate::gate::ram_mb() < 3000 { 4 } else { 8 }, 2));
+
+/// Datei empfangen – wer hängen bleibt oder nur zum Schein sendet, gibt seinen Platz wieder frei.
+async fn receive(mut field: axum::extract::multipart::Field<'_>, stall: Duration) -> Option<Vec<u8>> {
+    let start = std::time::Instant::now();
+    let mut data = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(stall, field.chunk()).await.ok()?.ok()? {
+        data.extend_from_slice(&chunk);
+        // Nach fünf Minuten müssen es im Schnitt wenigstens 4 KB/s sein
+        let secs = start.elapsed().as_secs();
+        if secs > 300 && (data.len() as u64) < secs * 4096 {
+            return None;
+        }
+    }
+    Some(data)
+}
 
 pub async fn upload(State(state): State<AppState>, user: CurrentUser, mut mp: Multipart) -> ApiResult<Json<Value>> {
     let mut space: Option<String> = None;
@@ -567,10 +731,10 @@ pub async fn upload(State(state): State<AppState>, user: CurrentUser, mut mp: Mu
             Some("file") => {
                 let space = space.clone().ok_or_else(|| bad("Bitte wähle zuerst einen Bereich aus."))?;
                 let name = field.file_name().unwrap_or("dokument").to_string();
-                let _slot = UPLOAD_SLOTS.acquire().await.map_err(anyhow::Error::from)?;
-                let data = field.bytes().await.map_err(|_| bad(format!("{name}: Die Datei kam nicht vollständig an. Bitte noch einmal hochladen.")))?;
+                let _slot = UPLOADS.acquire(&user.id, 1, Duration::from_secs(600)).await.ok_or(ApiError::TooManyRequests)?;
+                let data = receive(field, Duration::from_secs(60)).await.ok_or_else(|| bad(format!("{name}: Die Datei kam nicht vollständig an. Bitte noch einmal hochladen.")))?;
                 let source = if name.starts_with("scan-") { "mobile" } else { "upload" };
-                match ingest(&state, &space, Some(&user.id), &name, Vec::from(data), NewDoc { source, ..Default::default() }).await? {
+                match ingest(&state, &space, Some(&user.id), &name, data, NewDoc { source, ..Default::default() }).await? {
                     Ingested::Created(id) => {
                         crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.upload", &id, &name).await;
                         results.push(json!({"name": name, "id": id, "duplicate": false}));
@@ -669,8 +833,9 @@ pub struct UpdateBody {
     storage_path_id: Option<String>,
 }
 
+/// Genau „JJJJ-MM-TT“. chrono selbst nähme auch Leerraum davor, Vorzeichen und Riesenjahre an.
 pub fn valid_date(d: &str) -> bool {
-    chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
+    d.len() == 10 && d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
 }
 
 async fn belongs(db: &sqlx::SqlitePool, table: &str, id: &str, space: &str) -> ApiResult<bool> {
@@ -705,6 +870,11 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
     let mut doc_type = b.doc_type_id.filter(|c| !c.is_empty());
     let mut storage_path = b.storage_path_id.filter(|c| !c.is_empty());
     let mut tags = b.tag_ids;
+    tags.sort();
+    tags.dedup();
+    if tags.len() > 500 {
+        return Err(bad("Höchstens 500 Tags je Dokument"));
+    }
     // Stammdaten müssen zum Bereich gehören. Beim Verschieben namensgleich im Ziel anlegen.
     if let Some(c) = correspondent.clone() {
         if !belongs(&state.db, "correspondents", &c, &space).await? {
@@ -744,15 +914,16 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
         }
         if target != space {
             let (name, color): (String, String) = sqlx::query_as("SELECT name, color FROM tags WHERE id = ?").bind(t).fetch_one(&state.db).await?;
-            mapped.push(insert_meta(&state.db, &target, Meta::Tags, &name, Some(&color)).await?);
+            mapped.push(crate::spaces::insert_tag_by(&state.db, &user.id, &target, &name, &color).await?);
         }
     }
     if target != space {
         tags = mapped;
     }
+    let _write = state.write_lock.lock().await;
     let mut tx = state.db.begin().await?;
     // Von Hand geänderter Titel: nie mehr automatisch ersetzen, kein „Zurücksetzen“ mehr
-    sqlx::query("UPDATE documents SET title_locked = title_locked OR title <> ?1, title_before = CASE WHEN title <> ?1 THEN NULL ELSE title_before END, title = ?1, doc_date = ?2, correspondent_id = ?3, doc_type_id = ?4, storage_path_id = ?5, notes = ?6, space_id = ?7, updated_at = ?8 WHERE id = ?9")
+    let found = sqlx::query("UPDATE documents SET title_locked = title_locked OR title <> ?1, title_before = CASE WHEN title <> ?1 THEN NULL ELSE title_before END, title = ?1, doc_date = ?2, correspondent_id = ?3, doc_type_id = ?4, storage_path_id = ?5, notes = ?6, space_id = ?7, updated_at = ?8 WHERE id = ?9 AND space_id = ?10")
         .bind(title)
         .bind(&doc_date)
         .bind(&correspondent)
@@ -762,12 +933,18 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
         .bind(&target)
         .bind(now())
         .bind(&id)
+        .bind(&space)
         .execute(&mut *tx)
         .await
         .map_err(|e| match ApiError::from(e) {
             ApiError::Conflict(_) => ApiError::Conflict("Diese Datei liegt im Zielbereich schon".into()),
             other => other,
-        })?;
+        })?
+        .rows_affected();
+    // Inzwischen von jemand anderem verschoben oder gelöscht: Rechte und Tags wurden für den alten Bereich geprüft
+    if found == 0 {
+        return Err(ApiError::NotFound);
+    }
     sqlx::query("DELETE FROM document_tags WHERE document_id = ?").bind(&id).execute(&mut *tx).await?;
     for t in &tags {
         sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(&id).bind(t).execute(&mut *tx).await?;
@@ -778,9 +955,13 @@ pub async fn update(State(state): State<AppState>, user: CurrentUser, Path(id): 
         sqlx::query("UPDATE deadlines SET document_id = NULL WHERE document_id = ? AND space_id <> ?").bind(&id).bind(&target).execute(&mut *tx).await?;
         // „Doppelt?“-Verweise über Bereichsgrenzen lösen (in beide Richtungen)
         sqlx::query("UPDATE documents SET similar_to = NULL WHERE id = ? OR similar_to = ?").bind(&id).bind(&id).execute(&mut *tx).await?;
+        // Unterschriften-Vorgänge ziehen mit um – sonst könnte der alte Bereich das PDF darüber weiter
+        // lesen. Bei fertigen Vorgängen entscheidet die unterschriebene Fassung (falls es sie noch gibt).
+        sqlx::query("UPDATE sign_requests SET space_id = ?1 WHERE result_document_id = ?2 OR (document_id = ?2 AND (status <> 'done' OR result_document_id IS NULL))").bind(&target).bind(&id).execute(&mut *tx).await?;
     }
+    reindex_conn(&mut tx, &id).await?;
     tx.commit().await?;
-    reindex(&state.db, &id).await?;
+    drop(_write);
     crate::audit::log(&state.db, Some(&user.id), Some(&target), "document.update", &id, "").await;
     crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
@@ -790,23 +971,38 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
     let title: String = sqlx::query_scalar("SELECT title FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
     // In den Papierkorb – endgültig gelöscht wird erst dort (oder nach 30 Tagen)
-    let gone = {
-        let _write = state.write_lock.lock().await;
-        let mut tx = state.db.begin().await?;
-        let gone = crate::trash::move_in(&mut tx, &id, &user.id).await?;
-        tx.commit().await?;
-        gone
-    };
-    crate::trash::remove_files(&state, &gone).await;
-    crate::sign::cancel_for_documents(&state, std::slice::from_ref(&id)).await;
-    crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.delete", &id, &title).await;
-    crate::mirror::touch(&state);
+    // Eigene Aufgabe: Auch wenn die Seite gerade geschlossen wird, enden offene Unterschriften-Vorgänge mit
+    tokio::spawn(async move {
+        let gone = {
+            let _write = state.write_lock.lock().await;
+            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+            // Inzwischen verschoben? Dann galten die geprüften Rechte für den alten Bereich
+            let here: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ? AND space_id = ?)").bind(&id).bind(&space).fetch_one(&mut *tx).await?;
+            if !here {
+                return Err(ApiError::NotFound);
+            }
+            let gone = crate::trash::move_in(&mut tx, &id, &user.id).await?;
+            tx.commit().await?;
+            gone
+        };
+        crate::trash::remove_files(&state, &gone).await;
+        crate::sign::cancel_for_documents(&state, std::slice::from_ref(&id)).await;
+        crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.delete", &id, &title).await;
+        crate::mirror::touch(&state);
+        Ok(())
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(Json(json!({"ok": true})))
 }
 
 pub async fn reprocess(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let (space, _) = access(&state, &user, &id, Role::Editor).await?;
-    sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1, matched = 0 WHERE id = ?").bind(&id).execute(&state.db).await?;
+    // „processing“ gehört dem, der gerade daran arbeitet (Texterkennung oder Seiten bearbeiten)
+    let n = sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1, matched = 0 WHERE id = ? AND space_id = ? AND status <> 'processing'").bind(&id).bind(&space).execute(&state.db).await?.rows_affected();
+    if n == 0 {
+        return Err(bad("Das Dokument wird gerade gelesen – bitte kurz warten"));
+    }
     crate::audit::log(&state.db, Some(&user.id), Some(&space), "document.reprocess", &id, "").await;
     state.worker.notify_one();
     Ok(Json(json!({"ok": true})))
@@ -833,20 +1029,45 @@ pub(crate) fn disposition(kind: &str, name: &str) -> String {
     format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
+/// Lesezugriff protokollieren. Dasselbe innerhalb einer Stunde steht nur einmal da – sonst ließe sich
+/// das Protokoll mit lauter gleichen Einträgen überschwemmen.
+pub(crate) async fn log_read(state: &AppState, user: &CurrentUser, space: &str, action: &str, id: &str, detail: &str) {
+    let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE target = ? AND at > ? AND user_id = ? AND space_id = ? AND action = ? AND detail = ?)")
+        .bind(id)
+        .bind(since)
+        .bind(&user.id)
+        .bind(space)
+        .bind(action)
+        .bind(detail)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(false);
+    if !known {
+        crate::audit::log(&state.db, Some(&user.id), Some(space), action, id, detail).await;
+    }
+}
+
 pub async fn file(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Query(q): Query<FileQuery>) -> ApiResult<Response> {
     let (space, _) = access(&state, &user, &id, Role::Viewer).await?;
     let (name, mime, has_archive): (String, String, bool) = sqlx::query_as("SELECT original_name, mime, has_archive FROM documents WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
     let archive = q.variant.as_deref() == Some("archive") && has_archive;
-    let (data, mime, name) = if archive {
+    let variant = if archive { Variant::Archive } else { Variant::Original };
+    // Der Platz im Speicher bleibt belegt, bis die Datei abgeholt ist
+    let memory = crate::gate::memory(&user.id, storage::stored_size(&state, &id, variant).await, Duration::from_secs(60)).await.ok_or(ApiError::TooManyRequests)?;
+    let data = storage::read(&state, &id, variant).await?;
+    let (mime, name) = if archive {
         let stem = std::path::Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("dokument").to_string();
-        (storage::read(&state, &id, Variant::Archive).await?, "application/pdf".to_string(), format!("{stem}.pdf"))
+        ("application/pdf".to_string(), format!("{stem}.pdf"))
     } else {
-        (storage::read(&state, &id, Variant::Original).await?, mime, name)
+        (mime, name)
     };
     let download = matches!(q.download.as_deref(), Some("1" | "true")) || !safe_inline(&mime);
-    crate::audit::log(&state.db, Some(&user.id), Some(&space), if download { "document.download" } else { "document.view" }, &id, "").await;
-    let mut res = Response::new(Body::from(data));
+    log_read(&state, &user, &space, if download { "document.download" } else { "document.view" }, &id, "").await;
+    let len = data.len();
+    let mut res = Response::new(crate::gate::body(data, memory));
     let h = res.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     // Was nicht angezeigt wird, kommt als neutrale Datei: sonst ließe sich eine hochgeladene
     // .js-Datei von dieser Adresse als Skript laden (z. B. über eine künftige Lücke).
     let sent_type = if safe_inline(&mime) { mime.as_str() } else { "application/octet-stream" };
@@ -926,14 +1147,16 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
     if b.ids.is_empty() || b.ids.len() > 1000 {
         return Err(bad("1 bis 1000 Dokumente auswählen"));
     }
-    let mut ids = b.ids.clone();
-    ids.sort();
-    ids.dedup();
+    let mut wanted = b.ids.clone();
+    wanted.sort();
+    wanted.dedup();
     // Zugriff: Bearbeitungsrecht auf jedes einzelne Dokument
     let mut spaces = std::collections::HashSet::new();
-    for id in &ids {
-        let (space, _) = access(&state, &user, id, Role::Editor).await?;
-        spaces.insert(space);
+    let mut ids = Vec::new();
+    for id in wanted {
+        let (space, _) = access(&state, &user, &id, Role::Editor).await?;
+        spaces.insert(space.clone());
+        ids.push((id, space));
     }
     let value = b.value.clone().filter(|v| !v.is_empty());
     // Zuordnungen gehören zu einem Bereich → nur für Dokumente aus genau diesem Bereich
@@ -958,54 +1181,81 @@ pub async fn bulk(State(state): State<AppState>, user: CurrentUser, Json(b): Jso
             }
         }
     }
-    let _write = state.write_lock.lock().await;
-    let mut tx = state.db.begin().await?;
-    let mut deleted = Vec::new();
-    let mut purged: Vec<String> = Vec::new();
-    for id in &ids {
-        match b.action.as_str() {
-            "add_tag" => {
-                sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(id).bind(&value).execute(&mut *tx).await?;
-            }
-            "remove_tag" => {
-                sqlx::query("DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?").bind(id).bind(&value).execute(&mut *tx).await?;
-            }
-            "set_correspondent" | "set_doc_type" | "set_storage_path" => {
-                let col = match b.action.as_str() {
-                    "set_correspondent" => "correspondent_id",
-                    "set_doc_type" => "doc_type_id",
-                    _ => "storage_path_id",
+    // Je Person eine Sammelaktion auf einmal
+    static BULK: LazyLock<Gate> = LazyLock::new(|| Gate::new(3, 1));
+    let slot = BULK.acquire(&user.id, 1, Duration::from_secs(120)).await.ok_or(ApiError::TooManyRequests)?;
+    let count = ids.len();
+    // Eigene Aufgabe: Wird die Seite geschlossen, läuft das Angefangene trotzdem ganz durch
+    tokio::spawn(async move {
+        let _slot = slot;
+        bulk_run(&state, &user, &b.action, value.as_deref(), ids).await
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"ok": true, "count": count})))
+}
+
+/// `docs`: Dokumente mit dem Bereich, für den die Rechte geprüft wurden
+async fn bulk_run(state: &AppState, user: &CurrentUser, action: &str, value: Option<&str>, docs: Vec<(String, String)>) -> ApiResult<()> {
+    let spaces: std::collections::HashSet<String> = docs.iter().map(|d| d.1.clone()).collect();
+    let mut sized = Vec::with_capacity(docs.len());
+    for d in docs {
+        let chars: i64 = sqlx::query_scalar("SELECT chars FROM documents WHERE id = ?").bind(&d.0).fetch_optional(&state.db).await?.unwrap_or(0);
+        sized.push((d, chars));
+    }
+    // In Häppchen, damit andere dazwischen schreiben können
+    for batch in batches(sized) {
+        let mut deleted = Vec::new();
+        let mut purged: Vec<String> = Vec::new();
+        {
+            let _write = state.write_lock.lock().await;
+            // Gleich als Schreiber anfangen: Nach einem Lesen wäre „Datenbank belegt“ sonst endgültig
+            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+            for (id, space) in &batch {
+                let now_in: Option<(String, String)> = sqlx::query_as("SELECT space_id, title FROM documents WHERE id = ?").bind(id).fetch_optional(&mut *tx).await?;
+                // Inzwischen verschoben oder gelöscht
+                let Some((_, title)) = now_in.filter(|(s, _)| s == space) else { continue };
+                let changed = match action {
+                    "add_tag" => sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(id).bind(value).execute(&mut *tx).await?.rows_affected() > 0,
+                    "remove_tag" => sqlx::query("DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?").bind(id).bind(value).execute(&mut *tx).await?.rows_affected() > 0,
+                    "set_correspondent" | "set_doc_type" | "set_storage_path" => {
+                        let col = match action {
+                            "set_correspondent" => "correspondent_id",
+                            "set_doc_type" => "doc_type_id",
+                            _ => "storage_path_id",
+                        };
+                        sqlx::query(&format!("UPDATE documents SET {col} = ?1, updated_at = ?2 WHERE id = ?3 AND {col} IS NOT ?1")).bind(value).bind(now()).bind(id).execute(&mut *tx).await?.rows_affected() > 0
+                    }
+                    "reprocess" => {
+                        sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1, matched = 0 WHERE id = ? AND status <> 'processing'").bind(id).execute(&mut *tx).await?;
+                        false
+                    }
+                    "delete" => {
+                        purged.extend(crate::trash::move_in(&mut tx, id, &user.id).await?);
+                        deleted.push((id.clone(), space.clone(), title));
+                        false
+                    }
+                    _ => false,
                 };
-                sqlx::query(&format!("UPDATE documents SET {col} = ?, updated_at = ? WHERE id = ?")).bind(&value).bind(now()).bind(id).execute(&mut *tx).await?;
+                // Unverändert: Der Suchindex stimmt schon
+                if changed {
+                    reindex_conn(&mut tx, id).await?;
+                }
             }
-            "reprocess" => {
-                sqlx::query("UPDATE documents SET status = 'pending', error = '', attempts = 0, needs_ocr = 0, ocr_force = 1, matched = 0 WHERE id = ?").bind(id).execute(&mut *tx).await?;
-            }
-            "delete" => {
-                let (space, title): (String, String) = sqlx::query_as("SELECT space_id, title FROM documents WHERE id = ?").bind(id).fetch_one(&mut *tx).await?;
-                purged.extend(crate::trash::move_in(&mut tx, id, &user.id).await?);
-                deleted.push((id.clone(), space, title));
-                continue;
-            }
-            _ => {}
+            tx.commit().await?;
         }
-        if b.action != "reprocess" {
-            reindex_conn(&mut tx, id).await?;
+        crate::trash::remove_files(state, &purged).await;
+        crate::sign::cancel_for_documents(state, &deleted.iter().map(|d| d.0.clone()).collect::<Vec<_>>()).await;
+        for (id, space, title) in &deleted {
+            crate::audit::log(&state.db, Some(&user.id), Some(space), "document.delete", id, title).await;
         }
     }
-    tx.commit().await?;
-    drop(_write);
-    crate::trash::remove_files(&state, &purged).await;
-    crate::sign::cancel_for_documents(&state, &deleted.iter().map(|d| d.0.clone()).collect::<Vec<_>>()).await;
-    for (id, space, title) in &deleted {
-        crate::audit::log(&state.db, Some(&user.id), Some(space), "document.delete", id, title).await;
-    }
-    if b.action == "reprocess" {
+    if action == "reprocess" {
         state.worker.notify_one();
     }
     for s in &spaces {
         crate::matching::forget(s);
     }
-    crate::mirror::touch(&state);
-    Ok(Json(json!({"ok": true, "count": ids.len()})))
+    crate::mirror::touch(state);
+    Ok(())
 }

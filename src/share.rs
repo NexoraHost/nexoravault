@@ -9,26 +9,44 @@
 //! Internet) und – falls vorhanden – die im Heimnetz, jeweils mit kurzer Prüfung.
 
 use crate::{
-    auth::{client_ip, hash_password, require_space, verify_password_async, CurrentUser, Role},
+    auth::{client_ip, hash_password_async, require_space, verify_password_async, CurrentUser, Role},
     crypto::{random_token, sha256_hex},
     error::{bad, ApiError, ApiResult},
     state::{new_id, now, AppState},
     storage::{self, Variant},
+    throttle::{self, Ticket},
 };
 use axum::{
     body::Body,
     extract::{ConnectInfo, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Form, Json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_DAYS: i64 = 90;
 const MAX_DOCS: usize = 200;
+/// Neue Links: so lang wie Konto-Passwörter. Ältere mit kürzerem Passwort gehen weiter auf.
+const MIN_PASSWORD: usize = 10;
+/// Falsche Passwörter je Link und Tag, alle Absender zusammen (steht in der Datenbank)
+const FAILS_PER_DAY: i64 = 500;
+/// Ab so vielen steht einmal am Tag ein Hinweis im Protokoll des Bereichs
+const FAILS_NOTICE: i64 = 20;
+/// Protokollzeilen für Abrufe je Tag: je Dokument und je Link. Gezählt wird trotzdem jeder Abruf.
+const LOGS_PER_DOC: i64 = 3;
+const LOGS_PER_LINK: i64 = 250;
+/// Entschlüsselte Dateien, die gleichzeitig für Empfänger im Speicher liegen (MB): insgesamt (auf
+/// kleinen Geräten weniger) und je Link
+const PUBLIC_MB: u32 = 384;
+const PUBLIC_MB_SMALL: u32 = 256;
+const LINK_MB: u32 = 128;
 
 // ---------- Adressen ----------
 
@@ -200,8 +218,8 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(b): J
         return Err(bad(format!("Gültigkeit: 1 bis {MAX_DAYS} Tage")));
     }
     let password = b.password.as_deref().map(str::trim).filter(|p| !p.is_empty());
-    if password.is_some_and(|p| p.chars().count() < 6) {
-        return Err(bad("Das Passwort für den Link muss mindestens 6 Zeichen haben"));
+    if password.is_some_and(|p| p.chars().count() < MIN_PASSWORD || p.len() > 200) {
+        return Err(bad(format!("Das Passwort für den Link muss mindestens {MIN_PASSWORD} Zeichen haben")));
     }
     // Alle Dokumente aus genau einem Bereich, in dem man bearbeiten darf
     let mut space: Option<String> = None;
@@ -224,17 +242,31 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(b): J
     let token = random_token(24);
     let token_enc = state.vault.encrypt_str(&token).map_err(ApiError::Internal)?;
     let password_hash = match password {
-        Some(p) => {
-            let p = p.to_string();
-            Some(tokio::task::spawn_blocking(move || hash_password(&p)).await.map_err(|e| ApiError::Internal(e.into()))?.map_err(ApiError::Internal)?)
-        }
+        Some(p) => Some(hash_password_async(p).await?),
         None => None,
     };
     let id = new_id();
     let expires = (chrono::Utc::now() + chrono::Duration::days(b.days)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     {
         let _write = state.write_lock.lock().await;
-        let mut tx = state.db.begin().await?;
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        // Noch einmal prüfen: Rechte und Dokumente können sich inzwischen geändert haben (Passwort-Hash dauert)
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM space_members m JOIN users u ON u.id = m.user_id WHERE m.space_id = ? AND m.user_id = ? AND m.role IN ('owner', 'editor') AND u.disabled = 0)",
+        )
+        .bind(&space)
+        .bind(&user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !allowed {
+            return Err(ApiError::Forbidden);
+        }
+        for doc in &ids {
+            let here: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ? AND space_id = ?)").bind(doc).bind(&space).fetch_one(&mut *tx).await?;
+            if !here {
+                return Err(ApiError::NotFound);
+            }
+        }
         sqlx::query("INSERT INTO share_links (id, space_id, token_hash, token_enc, title, created_by, created_at, expires_at, password_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(&id)
             .bind(&space)
@@ -425,23 +457,67 @@ pub struct UnlockForm {
     password: String,
 }
 
+/// Versuch belegen: je Absender, je Link (unter Beschuss langsam statt gesperrt, siehe throttle.rs)
+/// und je Tag. Wer den Link schon geöffnet hat, braucht das Passwort nicht mehr (Cookie) und ist
+/// davon nicht betroffen. Liefert auch die Zahl der Fehlversuche von heute.
+async fn reserve_unlock(state: &AppState, link: &Public, ip: &str) -> ApiResult<(Ticket, i64)> {
+    let mut nets = throttle::share_nets(ip);
+    // Je /48: Ein einzelner IPv6-Anschluss hat viele /64 und könnte sonst die Tagesgrenze allein aufbrauchen
+    nets.push(("sharelinkday", format!("{}|{}", link.id, throttle::wide(ip))));
+    let ticket = state.login_attempts.enter(nets, ("link", link.id.clone()), ip, Instant::now())?;
+    let today = now()[..10].to_string();
+    let n: Option<i64> = sqlx::query_scalar(
+        "UPDATE share_links SET fail_count = CASE WHEN fail_day = ?1 THEN fail_count + 1 ELSE 1 END, fail_day = ?1
+         WHERE id = ?2 AND (fail_day <> ?1 OR fail_count < ?3) RETURNING fail_count",
+    )
+    .bind(today)
+    .bind(&link.id)
+    .bind(FAILS_PER_DAY)
+    .fetch_optional(&state.db)
+    .await?;
+    match n {
+        Some(n) => Ok((ticket, n)),
+        None => {
+            state.login_attempts.all_ok(ticket);
+            Err(ApiError::TooManyRequests)
+        }
+    }
+}
+
+/// Belegten Versuch in der Tageszählung des Links zurückgeben.
+async fn forgive(state: &AppState, link: &str) {
+    let _ = sqlx::query("UPDATE share_links SET fail_count = MAX(fail_count - 1, 0) WHERE id = ?").bind(link).execute(&state.db).await;
+}
+
 pub async fn public_unlock(State(state): State<AppState>, Path(token): Path<String>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Form(f): Form<UnlockForm>) -> Response {
     let link = match find(&state, &token).await {
         Ok(l) => l,
         Err(r) => return r,
     };
     let Some(hash) = link.password_hash.clone() else { return redirect(&token) };
-    let key = format!("share:{}", client_ip(&state, &addr, &headers));
-    // Je Absender-IP und zusätzlich je Link (gegen Raten von vielen Adressen aus)
-    let link_key = format!("link:{}", link.id);
-    if crate::auth::reserve_attempt(&state, &key).await.is_err() || crate::auth::reserve_attempt(&state, &link_key).await.is_err() {
+    let ip = client_ip(&state, &addr, &headers);
+    let Ok((ticket, today)) = reserve_unlock(&state, &link, &ip).await else {
         return password_page("Zu viele Versuche. Bitte in ein paar Minuten nochmal probieren.");
+    };
+    let ok = if f.password.len() > 200 { Ok(false) } else { verify_password_async(&f.password, &hash, false).await };
+    match ok {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!("Falsches Passwort für Teilen-Link {} von {ip}", link.id);
+            if today == FAILS_NOTICE {
+                crate::audit::log(&state.db, None, Some(&link.space_id), "share.guessing", &link.id, &link.title).await;
+            }
+            return password_page("Das Passwort stimmt nicht.");
+        }
+        Err(_) => {
+            // Nichts geprüft – zählt nicht als Fehlversuch
+            state.login_attempts.all_ok(ticket);
+            forgive(&state, &link.id).await;
+            return password_page("Gerade ist viel los. Bitte gleich nochmal probieren.");
+        }
     }
-    if f.password.len() > 200 || !verify_password_async(&f.password, &hash).await {
-        return password_page("Das Passwort stimmt nicht.");
-    }
-    crate::auth::release_attempt(&state, &key).await;
-    crate::auth::release_attempt(&state, &link_key).await;
+    state.login_attempts.all_ok(ticket);
+    forgive(&state, &link.id).await;
     let max_age = chrono::DateTime::parse_from_rfc3339(&link.expires_at).map(|d| (d.timestamp() - chrono::Utc::now().timestamp()).max(0)).unwrap_or(0);
     let mut res = redirect(&token);
     let cookie = format!(
@@ -462,7 +538,48 @@ pub struct DownloadQuery {
     download: Option<String>,
 }
 
-pub async fn public_file(State(state): State<AppState>, Path((token, doc)): Path<(String, String)>, Query(q): Query<DownloadQuery>, headers: HeaderMap) -> Response {
+/// Platz im Speicher für eine Datei (je angefangenes MB). Er bleibt belegt, bis die Antwort ganz
+/// abgeholt ist; wer trödelt, dem trennt serve.rs die Verbindung. Je Link gibt es eine eigene Grenze,
+/// damit er die anderen nicht aussperrt; zwei Abrufe gleichzeitig gehen aber auch bei großen Dateien.
+async fn memory_slot(link: &str, size: i64) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    static ALL: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(if crate::features::machine().0 < 2000 { PUBLIC_MB_SMALL } else { PUBLIC_MB } as usize)));
+    static LINKS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Default::default);
+    let mb = u32::try_from(size >> 20).unwrap_or(u32::MAX).saturating_add(1);
+    let own = {
+        let mut m = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, s| Arc::strong_count(s) > 1);
+        m.entry(link.to_string()).or_insert_with(|| Arc::new(Semaphore::new(LINK_MB as usize))).clone()
+    };
+    let both = async { Some((own.acquire_many_owned(mb.min(LINK_MB / 2)).await.ok()?, ALL.clone().acquire_many_owned(mb.min(PUBLIC_MB_SMALL / 2)).await.ok()?)) };
+    tokio::time::timeout(Duration::from_secs(20), both).await.ok().flatten()
+}
+
+/// Antwort-Inhalt, der `hold` festhält, bis er ganz verschickt oder die Verbindung weg ist.
+fn body_holding<T: Send + 'static>(data: Vec<u8>, hold: T) -> Body {
+    // In Stücken: So wandert nicht die ganze Datei auf einmal in den Sendepuffer
+    let data = bytes::Bytes::from(data);
+    crate::gate::stream_body(futures_util::stream::unfold((data, hold), |(mut rest, hold)| async move {
+        if rest.is_empty() {
+            return None;
+        }
+        let part = rest.split_to(rest.len().min(256 * 1024));
+        Some((Ok::<_, std::io::Error>(part), (rest, hold)))
+    }))
+}
+
+/// Abruf ins Protokoll, aber nur die ersten je Tag: Sonst könnte ein Empfänger mit vielen Abrufen
+/// alles andere aus der Ansicht des Besitzers verdrängen.
+async fn log_download(state: &AppState, link: &Public, doc: &str) -> ApiResult<()> {
+    const COUNT: &str = "SET log_count = CASE WHEN log_day = ?1 THEN log_count + 1 ELSE 1 END, log_day = ?1 WHERE (log_day <> ?1 OR log_count < ?2)";
+    let today = now()[..10].to_string();
+    let n = sqlx::query(&format!("UPDATE share_link_documents {COUNT} AND link_id = ?3 AND document_id = ?4")).bind(&today).bind(LOGS_PER_DOC).bind(&link.id).bind(doc).execute(&state.db).await?.rows_affected();
+    if n == 1 && sqlx::query(&format!("UPDATE share_links {COUNT} AND id = ?3")).bind(&today).bind(LOGS_PER_LINK).bind(&link.id).execute(&state.db).await?.rows_affected() == 1 {
+        crate::audit::log(&state.db, None, Some(&link.space_id), "share.download", doc, &link.title).await;
+    }
+    Ok(())
+}
+
+pub async fn public_file(State(state): State<AppState>, method: Method, Path((token, doc)): Path<(String, String)>, Query(q): Query<DownloadQuery>, headers: HeaderMap) -> Response {
     let link = match find(&state, &token).await {
         Ok(l) => l,
         Err(r) => return r,
@@ -470,8 +587,8 @@ pub async fn public_file(State(state): State<AppState>, Path((token, doc)): Path
     if !unlocked(&headers, &link, &token) {
         return redirect(&token);
     }
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT d.original_name, d.mime FROM share_link_documents x JOIN documents d ON d.id = x.document_id AND d.space_id = ?
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT d.original_name, d.mime, d.size FROM share_link_documents x JOIN documents d ON d.id = x.document_id AND d.space_id = ?
          WHERE x.link_id = ? AND x.document_id = ?",
     )
     .bind(&link.space_id)
@@ -481,18 +598,31 @@ pub async fn public_file(State(state): State<AppState>, Path((token, doc)): Path
     .await
     .ok()
     .flatten();
-    let Some((name, mime)) = row else {
+    let Some((name, mime, size)) = row else {
         return page(StatusCode::NOT_FOUND, "Nicht gefunden", "<p>Dieses Dokument ist nicht mehr verfügbar.</p>");
     };
-    let Ok(data) = storage::read(&state, &doc, Variant::Original).await else {
-        return page(StatusCode::INTERNAL_SERVER_ERROR, "Fehler", "<p>Die Datei konnte nicht gelesen werden.</p>");
+    let (body, len) = if method == Method::HEAD {
+        // Nur die Kopfzeilen gefragt: nichts lesen, nicht als Abruf zählen
+        (Body::empty(), size as usize)
+    } else {
+        let Some(hold) = memory_slot(&link.id, size).await else {
+            return page(StatusCode::SERVICE_UNAVAILABLE, "Gerade viel los", "<p>Es werden gerade viele Dokumente abgerufen. Bitte versuche es gleich noch einmal.</p>");
+        };
+        let Ok(data) = storage::read(&state, &doc, Variant::Original).await else {
+            return page(StatusCode::INTERNAL_SERVER_ERROR, "Fehler", "<p>Die Datei konnte nicht gelesen werden.</p>");
+        };
+        let _ = sqlx::query("UPDATE share_links SET downloads = downloads + 1, last_access = ? WHERE id = ?").bind(now()).bind(&link.id).execute(&state.db).await;
+        if let Err(e) = log_download(&state, &link, &doc).await {
+            tracing::warn!("Abruf nicht protokolliert: {e}");
+        }
+        let len = data.len();
+        (body_holding(data, hold), len)
     };
     let download = matches!(q.download.as_deref(), Some("1")) || !crate::documents::safe_inline(&mime);
-    let _ = sqlx::query("UPDATE share_links SET downloads = downloads + 1, last_access = ? WHERE id = ?").bind(now()).bind(&link.id).execute(&state.db).await;
-    crate::audit::log(&state.db, None, Some(&link.space_id), "share.download", &doc, &link.title).await;
-    let mut res = Response::new(Body::from(data));
+    let mut res = Response::new(body);
     let h = res.headers_mut();
     let sent_type = if crate::documents::safe_inline(&mime) { mime.as_str() } else { "application/octet-stream" };
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(sent_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
     h.insert(
         header::CONTENT_DISPOSITION,
@@ -569,7 +699,18 @@ footer{{margin-top:20px;text-align:center;font-size:13px;color:var(--muted)}}foo
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_host as l;
+    use super::{is_local_host as l, memory_slot, Duration};
+
+    #[tokio::test]
+    async fn zwei_grosse_abrufe_je_link() {
+        let get = || tokio::time::timeout(Duration::from_millis(300), memory_slot("grosse-datei", 100 << 20));
+        let first = get().await.unwrap();
+        let second = get().await.expect("der zweite Empfänger muss nicht warten");
+        assert!(first.is_some() && second.is_some());
+        assert!(get().await.is_err());
+        drop(first);
+        assert!(get().await.unwrap().is_some());
+    }
 
     #[test]
     fn heimnetz_adressen() {

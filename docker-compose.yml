@@ -34,12 +34,20 @@ services:
       TZ: "Europe/Berlin"
       # Dokumente verschlüsselt speichern (Standard). "false" = unverschlüsselt wie Paperless.
       # Gilt nur beim ersten Start. Später umstellen: docker compose stop, dann
-      #   docker compose run --rm nexoravault nexoravault encryption on   (bzw. off), dann docker compose up -d
+      #   docker compose run --rm nexoravault encryption on   (bzw. off), dann docker compose up -d
+      # WICHTIG: Nach „encryption off“ hier "false" eintragen. Sonst startet NexoraVault ab 0.4.1 nach
+      # einem Update womöglich nicht mehr (Schutz vor untergeschobenen, unverschlüsselten Datenbanken).
       NV_ENCRYPTION: "true"
-      # Hinter einem Reverse-Proxy (Caddy, nginx, Traefik): echte Client-IP übernehmen.
-      # Nur aktivieren, wenn der Port wirklich nur für den Proxy erreichbar ist (wie oben).
-      # Der Proxy muss X-Forwarded-For anhängen (Caddy, nginx mit proxy_add_x_forwarded_for, Traefik tun das).
-      NV_TRUST_PROXY: "true"
+      # Hinter einem Reverse-Proxy (Caddy, nginx, Traefik) wird die echte Client-IP von selbst
+      # übernommen, sobald oben eine https://-Adresse steht: Dann gilt das private (Docker-)Netz als
+      # Proxy. Der Port darf deshalb nur für den Proxy erreichbar sein (wie oben: 127.0.0.1).
+      # Der Proxy muss X-Forwarded-For setzen – Caddy und Traefik tun das, bei nginx:
+      #   proxy_set_header X-Forwarded-For $remote_addr;
+      #   proxy_set_header X-Real-IP $remote_addr;
+      # Genauer festlegen: Adressen oder Netze des Proxys (true = jeder, false = nie)
+      # NV_TRUST_PROXY: "172.18.0.0/16"
+      # Laufen auf dem Server auch fremde Programme: Geheimnis, das der Proxy als X-NV-Proxy mitschickt
+      # NV_PROXY_SECRET: "langer-zufälliger-text"
       # Update per Knopfdruck (Einstellungen → Über & Update) über den Dienst „updater“ unten.
       # Den geheimen Token legt NexoraVault selbst an (data/update-token) – nichts einzutragen.
       NV_WATCHTOWER_URL: "http://updater:8080"

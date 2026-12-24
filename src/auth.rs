@@ -3,15 +3,17 @@
 //! - Passwörter: Argon2id.
 //! - Sitzungen liegen serverseitig (widerrufbar): Cookie mit 256 Bit Zufall, in der DB nur der SHA-256.
 //! - CSRF: SameSite=Strict + Pflicht-Header `X-NV-Request` bei allen ändernden Anfragen.
-//! - Brute-Force: höchstens 10 Fehlversuche pro IP in 5 Minuten. Gezählt wird VOR der Prüfung,
-//!   damit viele gleichzeitige Anfragen die Grenze nicht unterlaufen.
+//! - Brute-Force: Fehlversuche zählen je Anschluss und je Konto, bekannte Geräte getrennt
+//!   (siehe throttle.rs). Gezählt wird VOR der Prüfung, damit viele gleichzeitige Anfragen die
+//!   Grenze nicht unterlaufen.
 //! - Zwei-Faktor-Anmeldung (TOTP) je Konto, siehe twofa.rs.
 //! - Bereiche: Jeder Zugriff auf Daten prüft die Mitgliedschaft im Bereich (`space_role`).
 
 use crate::{
     crypto::{random_token, sha256_hex},
     error::{bad, ApiError, ApiResult},
-    state::{new_id, now, AppState},
+    state::{new_id, now, AppState, Peers},
+    throttle,
 };
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
@@ -21,16 +23,19 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
     http::{header, request::Parts, HeaderMap, Method, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{AppendHeaders, IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, LazyLock, Once},
+    time::{Duration, Instant},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const COOKIE: &str = "nv_session";
 const SESSION_DAYS: i64 = 30;
-const MAX_ATTEMPTS: u32 = 10;
-const ATTEMPT_WINDOW_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct CurrentUser {
@@ -98,13 +103,53 @@ pub fn hash_password(password: &str) -> anyhow::Result<String> {
 }
 
 /// Höchstens vier Passwortprüfungen gleichzeitig, und nicht auf den Webserver-Threads –
-/// eine Flut von Anmeldeversuchen soll den Rest nicht lahmlegen.
-static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// eine Flut von Anmeldeversuchen soll den Rest nicht lahmlegen. Ein Platz ist für bekannte
+/// Geräte und Angemeldete reserviert, damit Fremde sie nicht warten lassen können.
+static HASH_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(3)));
+static HASH_KNOWN: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+/// So viele Unbekannte dürfen anstehen, und so lange
+static HASH_QUEUE: Semaphore = Semaphore::const_new(64);
+const HASH_WAIT: Duration = Duration::from_secs(15);
 
-pub async fn verify_password_async(password: &str, hash: &str) -> bool {
-    let Ok(_slot) = HASH_SLOTS.acquire().await else { return false };
+async fn hash_slot(known: bool) -> ApiResult<OwnedSemaphorePermit> {
+    #[cfg(test)]
+    if tests::BUSY.try_with(|_| ()).is_ok() {
+        return Err(ApiError::TooManyRequests);
+    }
+    let busy = |_| ApiError::TooManyRequests;
+    if known {
+        return tokio::select! {
+            biased;
+            p = HASH_KNOWN.clone().acquire_owned() => p,
+            p = HASH_SLOTS.clone().acquire_owned() => p,
+        }
+        .map_err(busy);
+    }
+    let _queued = HASH_QUEUE.try_acquire().map_err(|_| ApiError::TooManyRequests)?;
+    tokio::time::timeout(HASH_WAIT, HASH_SLOTS.clone().acquire_owned()).await.map_err(|_| ApiError::TooManyRequests)?.map_err(busy)
+}
+
+/// Passwort prüfen. `known`: bekanntes Gerät oder schon angemeldet (wartet nicht hinter Fremden).
+/// Der Platz gehört der Rechnung selbst: Trennt der Client die Verbindung, wird er erst frei,
+/// wenn sie wirklich fertig ist.
+pub async fn verify_password_async(password: &str, hash: &str, known: bool) -> ApiResult<bool> {
+    let slot = hash_slot(known).await?;
     let (p, h) = (password.to_string(), hash.to_string());
-    tokio::task::spawn_blocking(move || verify_password(&p, &h)).await.unwrap_or(false)
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        verify_password(&p, &h)
+    });
+    Ok(job.await.unwrap_or(false))
+}
+
+pub async fn hash_password_async(password: &str) -> ApiResult<String> {
+    let slot = hash_slot(true).await?;
+    let p = password.to_string();
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        hash_password(&p)
+    });
+    Ok(job.await.map_err(anyhow::Error::from)??)
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
@@ -127,9 +172,13 @@ pub fn validate_username(name: &str) -> ApiResult<()> {
 }
 
 pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, COOKIE)
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| {
         let (k, v) = c.trim().split_once('=')?;
-        (k == COOKIE).then(|| v.to_string())
+        (k == name).then(|| v.to_string())
     })
 }
 
@@ -179,79 +228,128 @@ pub async fn csrf_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Kommt die Anfrage vom eigenen Proxy? Nur dann zählen seine Kopfzeilen.
+fn from_proxy(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> bool {
+    let peer = addr.ip().to_canonical();
+    let Some(p) = &state.cfg.trust_proxy else { return peer.is_loopback() };
+    let Some(s) = &p.secret else { return p.peers.contains(peer) };
+    // Das Geheimnis weist den Proxy aus. Ohne eigene Angabe in NV_TRUST_PROXY (dann steht hier
+    // Loopback oder Private) ist deshalb egal, über welche Adresse des Servers er kommt.
+    let auto = matches!(p.peers, Peers::Loopback | Peers::Private);
+    let secret_ok = headers.get("x-nv-proxy").is_some_and(|v| subtle::ConstantTimeEq::ct_eq(v.as_bytes(), s.as_bytes()).into());
+    secret_ok && (auto || p.peers.contains(peer))
+}
+
+/// Nur einmal je Start, sonst füllt jeder Besucher das Protokoll
+fn warn_proxy(done: &Once, text: &str) {
+    done.call_once(|| tracing::warn!("{text}"));
+}
+
 /// Echte Client-IP. Proxy-Header zählen nur, wenn die Verbindung vom eigenen Proxy kommt
-/// (lokal, oder ausdrücklich `NV_TRUST_PROXY=true`), sonst könnte jeder seine IP fälschen.
+/// (siehe [`from_proxy`]), sonst könnte jeder seine IP fälschen.
 pub fn client_ip(state: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> String {
-    let from_proxy = match state.cfg.trust_proxy {
-        Some(explicit) => explicit,
-        None => addr.ip().is_loopback(),
+    static IGNORED: Once = Once::new();
+    static MIXED: Once = Once::new();
+    static MISSING: Once = Once::new();
+    let peer = addr.ip().to_canonical().to_string();
+    let https = state.cfg.public_url.starts_with("https://");
+    // Der Header kann mehrfach vorkommen: Manche Proxys (HAProxy) hängen eine eigene Zeile an,
+    // statt die vorhandene zu verlängern. Nur die allerletzte stammt sicher vom Proxy – und darin
+    // der letzte Eintrag, alles davor kann der Client erfunden haben.
+    let get = |n: &str| headers.get_all(n).iter().next_back().map(|v| v.to_str().ok().and_then(|v| parse_ip(v.rsplit(',').next().unwrap_or(""))));
+    let (forwarded, real) = (get("x-forwarded-for"), get("x-real-ip"));
+    if !from_proxy(state, addr, headers) {
+        if https && forwarded.is_some() && crate::state::is_private(addr.ip()) {
+            warn_proxy(&IGNORED, &format!("Proxy-Kopfzeilen von {peer} werden nicht übernommen – alle Besucher zählen als eine Adresse. Ist das der eigene Reverse-Proxy, NV_TRUST_PROXY={peer} setzen (und NV_PROXY_SECRET prüfen, falls gesetzt)."));
+        }
+        return peer;
+    }
+    let ip = match (forwarded, real) {
+        (Some(f), None) => f,
+        (None, Some(r)) => r,
+        // Ein Proxy, der beide setzt, trägt dieselbe Adresse ein. Verschieden heißt: Eine davon hat
+        // der Client selbst mitgeschickt – dann glauben wir keiner.
+        (Some(f), Some(r)) => {
+            if f != r {
+                warn_proxy(&MIXED, "Der Reverse-Proxy meldet zwei verschiedene Client-Adressen (X-Forwarded-For und X-Real-IP) – beide werden ignoriert. Er muss beide Kopfzeilen selbst setzen, bei nginx: proxy_set_header X-Forwarded-For $remote_addr; proxy_set_header X-Real-IP $remote_addr;");
+            }
+            f.filter(|_| f == r)
+        }
+        (None, None) => {
+            if https {
+                warn_proxy(&MISSING, "Der Reverse-Proxy meldet keine Client-Adresse – alle Besucher zählen als eine. Bitte X-Forwarded-For und X-Real-IP setzen, bei nginx: proxy_set_header X-Forwarded-For $remote_addr; proxy_set_header X-Real-IP $remote_addr;");
+            }
+            None
+        }
     };
-    if from_proxy {
-        // Der Header kann mehrfach vorkommen: Manche Proxys (HAProxy) hängen eine eigene Zeile an,
-        // statt die vorhandene zu verlängern. Nur die allerletzte stammt sicher vom Proxy.
-        let get = |n: &str| headers.get_all(n).iter().next_back().and_then(|v| v.to_str().ok());
-        // Bei X-Forwarded-For zählt der letzte Eintrag (den hat unser Proxy angehängt – alles
-        // davor kann der Client erfunden haben). X-Real-IP nur, wenn es den nicht gibt: Manche
-        // Proxys reichen ein vom Client mitgeschicktes X-Real-IP unverändert durch.
-        let candidate = get("x-forwarded-for").and_then(|v| v.rsplit(',').next()).map(|v| v.trim().to_string()).or_else(|| get("x-real-ip").map(|v| v.trim().to_string()));
-        if let Some(ip) = candidate.and_then(|v| v.parse::<std::net::IpAddr>().ok()) {
-            return ip.to_string();
+    ip.map_or(peer, |i| i.to_string())
+}
+
+/// Adresse mit oder ohne Port („203.0.113.7“, „203.0.113.7:4711“, „[2001:db8::1]:4711“)
+fn parse_ip(v: &str) -> Option<IpAddr> {
+    let v = v.trim();
+    v.parse::<IpAddr>().ok().or_else(|| v.parse::<SocketAddr>().ok().map(|a| a.ip())).map(|i| i.to_canonical())
+}
+
+// ---------- Bekannte Geräte ----------
+
+/// Bleibt nach dem Abmelden bestehen. Gibt keinen Zugang – nur einen eigenen Zähler für Fehlversuche.
+const DEVICE_COOKIE: &str = "nv_device";
+pub const DEVICE_DAYS: i64 = 400;
+const MAX_DEVICES: i64 = 20;
+
+/// War dieses Gerät oder dieser Anschluss schon mit dem Konto angemeldet? Liefert den Namen seines Zählers.
+async fn known(state: &AppState, user_id: &str, ip: &str, headers: &HeaderMap) -> ApiResult<Option<String>> {
+    if let Some(d) = known_device(state, user_id, headers).await? {
+        return Ok(Some(format!("{user_id}|{d}")));
+    }
+    let ips: Vec<String> = sqlx::query_scalar("SELECT DISTINCT ip FROM sessions WHERE user_id = ? AND expires_at > ?").bind(user_id).bind(now()).fetch_all(&state.db).await?;
+    let net = throttle::net(ip);
+    Ok(ips.iter().any(|i| throttle::net(i) == net).then(|| format!("{user_id}|{net}")))
+}
+
+async fn known_device(state: &AppState, user_id: &str, headers: &HeaderMap) -> ApiResult<Option<String>> {
+    let Some(d) = cookie(headers, DEVICE_COOKIE).map(|t| sha256_hex(t.as_bytes())) else { return Ok(None) };
+    Ok(sqlx::query_scalar("SELECT device FROM login_devices WHERE device = ? AND user_id = ?").bind(d).bind(user_id).fetch_optional(&state.db).await?)
+}
+
+/// Gerät für dieses Konto merken; liefert den Set-Cookie-Header. Mehrere Konten auf einem Gerät
+/// teilen sich das Cookie.
+async fn remember_device(state: &AppState, user_id: &str, headers: &HeaderMap) -> ApiResult<String> {
+    let old = match cookie(headers, DEVICE_COOKIE) {
+        Some(t) => sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM login_devices WHERE device = ?)").bind(sha256_hex(t.as_bytes())).fetch_one(&state.db).await?,
+        None => false,
+    };
+    let token = cookie(headers, DEVICE_COOKIE).filter(|_| old).unwrap_or_else(|| random_token(32));
+    sqlx::query("INSERT INTO login_devices (device, user_id, created_at, last_used) VALUES (?1, ?2, ?3, ?3) ON CONFLICT(device, user_id) DO UPDATE SET last_used = ?3")
+        .bind(sha256_hex(token.as_bytes()))
+        .bind(user_id)
+        .bind(now())
+        .execute(&state.db)
+        .await?;
+    sqlx::query("DELETE FROM login_devices WHERE user_id = ?1 AND device NOT IN (SELECT device FROM login_devices WHERE user_id = ?1 ORDER BY last_used DESC, rowid DESC LIMIT ?2)")
+        .bind(user_id)
+        .bind(MAX_DEVICES)
+        .execute(&state.db)
+        .await?;
+    let secure = if state.cfg.secure_cookie { "; Secure" } else { "" };
+    Ok(format!("{DEVICE_COOKIE}={token}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={}{secure}", DEVICE_DAYS * 86400))
+}
+
+/// Set-Cookie-Header fürs Gerät. Klappt das nicht, geht die Anmeldung trotzdem weiter.
+/// `renew = false`: nur, wenn das Gerät noch nicht bekannt ist (Sitzungen von vor dem Update).
+pub async fn device_header(state: &AppState, user_id: &str, headers: &HeaderMap, renew: bool) -> AppendHeaders<Option<(header::HeaderName, String)>> {
+    let res = async {
+        if !renew && known_device(state, user_id, headers).await?.is_some() {
+            return Ok(None);
         }
-    }
-    addr.ip().to_string()
-}
-
-/// Fehlversuche je Konto (gegen verteiltes Durchprobieren von vielen IPs)
-const MAX_ACCOUNT_ATTEMPTS: u32 = 20;
-/// Obergrenze der gemerkten Einträge (Speicher)
-const MAX_TRACKED: usize = 100_000;
-
-/// IPv6-Adressen zählen je /64-Netz (so viele Adressen hat jeder Anschluss)
-fn attempt_key(key: &str) -> String {
-    match key.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
-            let s = v6.segments();
-            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
-        }
-        _ => key.to_string(),
-    }
-}
-
-/// (höchstens so viele Fehlversuche, in so vielen Sekunden)
-fn limits(key: &str) -> (u32, u64) {
-    if key.starts_with("2fa:") {
-        // Sechsstellige Codes: strenger, sonst ließen sie sich mit Geduld erraten
-        (5, 900)
-    } else if key.starts_with("user:") || key.starts_with("link:") {
-        (MAX_ACCOUNT_ATTEMPTS, ATTEMPT_WINDOW_SECS)
-    } else {
-        (MAX_ATTEMPTS, ATTEMPT_WINDOW_SECS)
-    }
-}
-
-/// Einen Versuch belegen, BEVOR geprüft wird. Prüfen und Zählen passieren in einem Schritt:
-/// Auch tausend gleichzeitige Anfragen kommen nicht über die Grenze. Bei Erfolg den Versuch mit
-/// [`release_attempt`] zurückgeben.
-pub async fn reserve_attempt(state: &AppState, key: &str) -> ApiResult<()> {
-    let key = &attempt_key(key);
-    let mut map = state.login_attempts.lock().await;
-    map.retain(|k, (_, t)| t.elapsed().as_secs() < limits(k).1);
-    // Liste voll (Flut von Versuchen): Neue Schlüssel werden nicht mehr einzeln gezählt –
-    // dann gilt der gemeinsame Zähler, sonst wäre die Sperre einfach ausgehebelt.
-    let key = if map.len() >= MAX_TRACKED && !map.contains_key(key) { "overflow" } else { key };
-    let e = map.entry(key.to_string()).or_insert((0, Instant::now()));
-    if e.0 >= limits(key).0 {
-        return Err(ApiError::TooManyRequests);
-    }
-    e.0 += 1;
-    Ok(())
-}
-
-/// Der Versuch war richtig: zählt nicht als Fehlversuch.
-pub async fn release_attempt(state: &AppState, key: &str) {
-    if let Some(e) = state.login_attempts.lock().await.get_mut(&attempt_key(key)) {
-        e.0 = e.0.saturating_sub(1);
-    }
+        remember_device(state, user_id, headers).await.map(Some)
+    };
+    let res: ApiResult<Option<String>> = res.await;
+    AppendHeaders(res.unwrap_or_else(|e| {
+        tracing::warn!("Gerät nicht gemerkt: {e}");
+        None
+    }).map(|c| (header::SET_COOKIE, c)))
 }
 
 fn session_cookie_header(state: &AppState, token: &str, max_age: i64) -> String {
@@ -261,19 +359,30 @@ fn session_cookie_header(state: &AppState, token: &str, max_age: i64) -> String 
 
 /// Legt eine Sitzung an und liefert den Set-Cookie-Header.
 pub async fn start_session(state: &AppState, user_id: &str, ip: &str, ua: &str) -> ApiResult<String> {
+    session_if(state, user_id, None, ip, ua).await?.ok_or(ApiError::Unauthorized)
+}
+
+/// Wie [`start_session`], aber nur, wenn der geprüfte Stand (Passwort-Hash, zweiter Faktor an/aus)
+/// noch gilt und das Konto nicht gesperrt ist. Während der Prüfung kann das Passwort geändert worden sein.
+async fn session_if(state: &AppState, user_id: &str, checked: Option<(&str, bool)>, ip: &str, ua: &str) -> ApiResult<Option<String>> {
     let token = random_token(32);
     let expires = (chrono::Utc::now() + chrono::Duration::days(SESSION_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    sqlx::query("INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .bind(sha256_hex(token.as_bytes()))
-        .bind(user_id)
-        .bind(now())
-        .bind(expires)
-        .bind(now())
-        .bind(ua.chars().take(200).collect::<String>())
-        .bind(ip)
-        .execute(&state.db)
-        .await?;
-    Ok(session_cookie_header(state, &token, SESSION_DAYS * 86400))
+    let n = sqlx::query(
+        "INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at, user_agent, ip)
+         SELECT ?1, id, ?3, ?4, ?3, ?5, ?6 FROM users WHERE id = ?2 AND disabled = 0 AND (?7 IS NULL OR (password_hash = ?7 AND totp_enabled = ?8))",
+    )
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(user_id)
+    .bind(now())
+    .bind(expires)
+    .bind(ua.chars().take(200).collect::<String>())
+    .bind(ip)
+    .bind(checked.map(|c| c.0))
+    .bind(checked.map(|c| c.1))
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    Ok((n == 1).then(|| session_cookie_header(state, &token, SESSION_DAYS * 86400)))
 }
 
 #[derive(Deserialize)]
@@ -292,55 +401,75 @@ pub async fn login(
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
     let ip = client_ip(&state, &addr, &headers);
-    let account = format!("user:{}", body.username.trim().to_lowercase().chars().take(200).collect::<String>());
-    // Von diesem Anschluss war das Konto schon angemeldet? Dann eigener Zähler – sonst könnte ein
-    // Fremder das Konto mit absichtlich falschen Passwörtern dauerhaft aussperren.
-    let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.ip = ?1 AND (u.username = ?2 OR (u.email <> '' AND lower(u.email) = lower(?2))))")
-        .bind(&ip)
-        .bind(body.username.trim())
-        .fetch_one(&state.db)
-        .await?;
-    let account = if known { format!("{account}|{ip}") } else { account };
-    reserve_attempt(&state, &ip).await?;
-    reserve_attempt(&state, &account).await?;
-    let row: Option<(String, String, bool)> = sqlx::query_as("SELECT id, password_hash, disabled FROM users WHERE username = ? OR (email <> '' AND lower(email) = lower(?)) ORDER BY username = ?1 DESC LIMIT 1")
-        .bind(body.username.trim())
-        .bind(body.username.trim())
+    let name: String = body.username.trim().chars().take(200).collect();
+    let row: Option<(String, String, bool, bool)> = sqlx::query_as("SELECT id, password_hash, disabled, totp_enabled FROM users WHERE username = ?1 OR (email <> '' AND lower(email) = lower(?1)) ORDER BY username = ?1 DESC LIMIT 1")
+        .bind(&name)
         .fetch_optional(&state.db)
         .await?;
-    // Auch bei unbekanntem Nutzer hashen, damit die Antwortzeit nichts verrät.
-    let ok = match &row {
-        Some((_, hash, false)) => verify_password_async(&body.password, hash).await,
-        _ => {
-            let _ = verify_password_async(&body.password, "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$0000000000000000000000000000000000000000000").await;
-            false
+    let known = match &row {
+        Some((id, ..)) => known(&state, id, &ip, &headers).await?,
+        None => None,
+    };
+    let limiter = &state.login_attempts;
+    let mut ticket = match &known {
+        Some(k) => limiter.enter_known(k, Instant::now())?,
+        None => {
+            // Gezählt wird je Konto, egal ob mit Benutzername oder E-Mail angesprochen. Namen ohne
+            // Konto zählen genauso – sonst verriete die Bremse, welche es gibt.
+            let account = match &row {
+                Some((id, ..)) => id.clone(),
+                None => format!("?{}", sha256_hex(name.to_lowercase().as_bytes())),
+            };
+            limiter.enter(throttle::login_nets(&ip), ("account", account), &ip, Instant::now())?
         }
     };
-    if !ok {
+    // Auch bei unbekanntem Nutzer hashen, damit die Antwortzeit nichts verrät.
+    let (hash, known_here) = match &row {
+        Some((_, hash, false, _)) => (hash.as_str(), known.is_some()),
+        _ => ("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$0000000000000000000000000000000000000000000", false),
+    };
+    let right = match verify_password_async(&body.password, hash, known_here).await {
+        Ok(r) => r,
+        Err(e) => {
+            // Gerade zu viel los, nichts geprüft – zählt nicht als Fehlversuch
+            limiter.all_ok(ticket);
+            return Err(e);
+        }
+    };
+    let user = row.filter(|r| right && !r.2).map(|(id, hash, _, totp)| (id, hash, totp));
+    let wrong = || {
         // Für den Administrator und Werkzeuge wie fail2ban ({:?} maskiert Zeilenumbrüche)
-        tracing::warn!("Anmeldung fehlgeschlagen von {ip}: {:?}", body.username.chars().take(64).collect::<String>());
-        return Err(bad("Benutzername oder Passwort falsch"));
-    }
-    release_attempt(&state, &ip).await;
-    release_attempt(&state, &account).await;
-    let (user_id, ..) = row.expect("geprüft");
-    if crate::twofa::enabled(&state, &user_id).await? {
+        tracing::warn!("Anmeldung fehlgeschlagen von {ip}: {:?}", name.chars().take(64).collect::<String>());
+        bad("Benutzername oder Passwort falsch")
+    };
+    let Some((user_id, hash, totp)) = user else { return Err(wrong()) };
+    limiter.account_ok(&mut ticket);
+    if totp {
         if body.code.trim().is_empty() {
+            limiter.all_ok(ticket);
             // Passwort stimmt, es fehlt noch der Code – es gibt noch keine Sitzung
             return Ok(Json(serde_json::json!({"ok": false, "second_factor": true})).into_response());
         }
-        let key = format!("2fa:{user_id}");
-        reserve_attempt(&state, &key).await?;
-        if !crate::twofa::check(&state, &user_id, &body.code).await? {
-            tracing::warn!("Anmeldung fehlgeschlagen von {ip}: falscher Zwei-Faktor-Code");
-            return Err(bad("Der Code stimmt nicht oder ist abgelaufen. Nimm den aktuellen Code aus der App."));
+        use crate::twofa::Second;
+        // Ein falscher Code zählt auch gegen den Anschluss (`ticket` bleibt belegt)
+        match crate::twofa::login_check(&state, &user_id, known.as_deref(), &ip, &body.code).await? {
+            Second::Right => {}
+            Second::Wrong => {
+                tracing::warn!("Anmeldung fehlgeschlagen von {ip}: falscher Zwei-Faktor-Code");
+                return Err(bad("Der Code stimmt nicht oder ist abgelaufen. Nimm den aktuellen Code aus der App."));
+            }
+            Second::Locked => {
+                let text = "Zu viele falsche Codes. Nimm einen deiner Notfallcodes oder ein Gerät, auf dem du schon angemeldet warst – oder warte eine Weile.";
+                return Ok((StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": text }))).into_response());
+            }
         }
-        release_attempt(&state, &key).await;
     }
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let cookie = start_session(&state, &user_id, &ip, ua).await?;
+    let session = session_if(&state, &user_id, Some((&hash, totp)), &ip, ua).await?.ok_or_else(wrong)?;
+    limiter.all_ok(ticket);
+    let device = device_header(&state, &user_id, &headers, true).await;
     crate::audit::log(&state.db, Some(&user_id), None, "login", "", &ip).await;
-    Ok(([(header::SET_COOKIE, cookie)], Json(serde_json::json!({"ok": true}))).into_response())
+    Ok(([(header::SET_COOKIE, session)], device, Json(serde_json::json!({"ok": true}))).into_response())
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
@@ -375,13 +504,14 @@ pub async fn create_user(state: &AppState, username: &str, email: &str, password
     validate_password(password)?;
     email_free(state, email.trim(), "").await?;
     let id = new_id();
+    let hash = hash_password_async(password).await?;
     let mut tx = state.db.begin().await?;
     sqlx::query("INSERT INTO users (id, username, email, display_name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(username)
         .bind(email.trim())
         .bind(username)
-        .bind(hash_password(password)?)
+        .bind(hash)
         .bind(is_admin)
         .bind(now())
         .execute(&mut *tx)
@@ -411,6 +541,19 @@ fn setup_code_path(state: &AppState) -> std::path::PathBuf {
     state.cfg.data_dir.join("setup-code")
 }
 
+/// Der Code folgt aus dem Hauptschlüssel. Die Datei ist nur zum Nachlesen da: Wer eine Sicherung
+/// des Datenverzeichnisses verändert, kann so keinen eigenen Code unterschieben.
+fn setup_code(state: &AppState) -> String {
+    // Gut abtippbar: 4×4 Zeichen ohne Verwechsler
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    use hmac::Mac;
+    let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(state.vault.key_hex().as_bytes()).expect("HMAC-Schlüssel");
+    m.update(b"nexoravault-setup-code-v1");
+    let raw = m.finalize().into_bytes();
+    let groups: Vec<String> = raw[..16].chunks(4).map(|c| c.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()).collect();
+    groups.join("-")
+}
+
 /// Solange es keinen Nutzer gibt, braucht die Einrichtung einen Code, der nur auf dem Server
 /// steht – sonst könnte ein Fremder, der die Seite zuerst findet, sich zum Admin machen.
 pub async fn prepare_setup_code(state: &AppState) -> anyhow::Result<()> {
@@ -420,18 +563,8 @@ pub async fn prepare_setup_code(state: &AppState) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    let code = match std::fs::read_to_string(&path) {
-        Ok(c) if c.trim().len() >= 8 => c.trim().to_string(),
-        _ => {
-            // Gut abtippbar: 4×4 Zeichen ohne Verwechsler
-            const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-            let raw = random_token(16);
-            let chars: String = raw.bytes().take(16).map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char).collect();
-            let code = format!("{}-{}-{}-{}", &chars[0..4], &chars[4..8], &chars[8..12], &chars[12..16]);
-            crate::crypto::write_private(&path, code.as_bytes())?;
-            code
-        }
-    };
+    let code = setup_code(state);
+    crate::crypto::write_private(&path, code.as_bytes())?;
     tracing::warn!("Einrichtungscode für das erste Konto: {code}  (steht auch in {})", path.display());
     Ok(())
 }
@@ -451,23 +584,36 @@ pub async fn setup(
         return Err(ApiError::Forbidden);
     }
     let ip = client_ip(&state, &addr, &headers);
-    reserve_attempt(&state, &ip).await?;
-    let expected = std::fs::read_to_string(setup_code_path(&state)).unwrap_or_default();
+    let nets = throttle::login_nets(&ip);
+    if !state.login_attempts.take_all(&nets, Instant::now()) {
+        return Err(ApiError::TooManyRequests);
+    }
     let given = body.setup_code.trim().to_uppercase();
-    let expected = expected.trim();
-    if expected.is_empty() || !bool::from(subtle::ConstantTimeEq::ct_eq(given.as_bytes(), expected.as_bytes())) {
+    let expected = setup_code(&state);
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(given.as_bytes(), expected.as_bytes())) {
         return Err(bad("Einrichtungscode stimmt nicht. Er steht im Server-Protokoll (journalctl -u nexoravault) und in der Datei setup-code im Datenverzeichnis."));
     }
-    release_attempt(&state, &ip).await;
+    state.login_attempts.release(&nets);
     let id = create_user(&state, body.username.trim(), &body.email, &body.password, true).await?;
     let _ = std::fs::remove_file(setup_code_path(&state));
     let cookie = start_session(&state, &id, &ip, "").await?;
-    Ok(([(header::SET_COOKIE, cookie)], Json(serde_json::json!({"ok": true}))).into_response())
+    let device = device_header(&state, &id, &headers, true).await;
+    Ok(([(header::SET_COOKIE, cookie)], device, Json(serde_json::json!({"ok": true}))).into_response())
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    tokio::task_local! {
+        /// Gesetzt: Die Passwortprüfung meldet „zu viel los“ (nur im eigenen Test, nicht nebenan)
+        pub static BUSY: ();
+    }
+
+    /// Belegt alle Plätze für Unbekannte (für Tests, die eine wartende Anmeldung brauchen)
+    pub async fn hold_hash_slots() -> OwnedSemaphorePermit {
+        HASH_SLOTS.clone().acquire_many_owned(3).await.unwrap()
+    }
 
     #[test]
     fn roles_are_ordered() {

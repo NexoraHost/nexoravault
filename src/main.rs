@@ -18,11 +18,13 @@ mod export;
 mod extract;
 mod features;
 mod folders;
+mod gate;
 mod ocrfix;
 mod paper;
 mod keybackup;
 mod mail;
 mod mailimport;
+mod mailio;
 mod matching;
 mod mirror;
 mod net;
@@ -36,10 +38,13 @@ mod stats;
 mod storage;
 mod suggest;
 mod users;
+mod serve;
 mod share;
 mod sign;
+mod slots;
 mod signpdf;
 mod signtpl;
+mod throttle;
 mod title;
 mod trash;
 mod twofa;
@@ -55,7 +60,11 @@ mod eval_blind3;
 #[cfg(test)]
 mod eval_blind4;
 #[cfg(test)]
+mod docs_sectest;
+#[cfg(test)]
 mod sectest;
+#[cfg(test)]
+mod authtest;
 
 use anyhow::Context;
 use axum::{
@@ -105,6 +114,7 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some(process::PDFJOB_ARG) => std::process::exit(process::pdfjob_main(&args[1..])),
+        Some(mailimport::MAILJOB_ARG) => std::process::exit(mailimport::mailjob_main(&args[1..])),
         _ => {}
     }
     // Vor dem Start der Laufzeit-Threads: Umgebungsvariablen aus der Konfigurationsdatei setzen.
@@ -128,7 +138,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
+    // Farben nur im Terminal: Im Systemprotokoll stören die Steuerzeichen Werkzeuge wie fail2ban
+    tracing_subscriber::fmt().with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())).with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
     let cfg = Config::from_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V")) {
@@ -168,11 +179,19 @@ async fn run() -> anyhow::Result<()> {
 
     // Verschlüsselung nachträglich umstellen (Dienst muss gestoppt sein)
     if args.first().map(String::as_str) == Some("encryption") {
-        return encmode::command(&cfg.data_dir, &vault, args.get(1).map(String::as_str)).await;
+        encmode::command(&cfg.data_dir, &vault, args.get(1).map(String::as_str)).await?;
+        // Ausdrücklich abgeschaltet: festhalten, dass die offene Datenbank gewollt ist
+        if args.get(1).map(String::as_str) == Some("off") && db::is_encrypted(&db_path) == Some(false) {
+            let db = db::open(&db_path, &vault, false).await?;
+            confirm_plain(&db, &vault).await?;
+            db.close().await;
+        }
+        return Ok(());
     }
     encmode::check_not_converting(&cfg.data_dir)?;
 
     // Speicherart: Bestehende Daten bestimmen sie selbst; NV_ENCRYPTION gilt nur für neue Installationen.
+    // Eine offene Datenbank trotz eingestellter Verschlüsselung muss sich unten aber ausweisen.
     let encrypted = match db::is_encrypted(&db_path) {
         Some(actual) => {
             if cfg.encryption.is_some_and(|wanted| wanted != actual) {
@@ -188,8 +207,15 @@ async fn run() -> anyhow::Result<()> {
         None => cfg.encryption.unwrap_or(true),
     };
     let vault = vault.with_mode(if encrypted { crypto::FileMode::Encrypted } else { crypto::FileMode::Plain });
+    let new = db::is_encrypted(&db_path).is_none();
     let db = db::open(&db_path, &vault, encrypted).await?;
+    if !encrypted && !new && cfg.encryption != Some(false) && !plain_is_genuine(&db, &vault).await {
+        anyhow::bail!("{PLAIN_REFUSED}");
+    }
     sqlx::migrate!("./migrations").run(&db).await?;
+    if !encrypted {
+        confirm_plain(&db, &vault).await?;
+    }
     if !encrypted {
         tracing::warn!("Verschlüsselung ist AUS – Dokumente liegen unverschlüsselt in {}", cfg.data_dir.display());
     }
@@ -217,7 +243,7 @@ async fn run() -> anyhow::Result<()> {
         let user = args.get(1).context("Aufruf: nexoravault reset-2fa <benutzername>")?;
         let id: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE username = ?").bind(user).fetch_optional(&state.db).await?;
         let id = id.with_context(|| format!("Benutzer {user} nicht gefunden"))?;
-        twofa::clear(&state, &id).await?;
+        twofa::clear(&state.db, &id).await?;
         sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
         crate::audit::log(&state.db, None, None, "user.reset_2fa_cli", &id, "").await;
         println!("Zwei-Faktor-Anmeldung für {user} abgeschaltet. Bitte nach der Anmeldung neu einrichten.");
@@ -261,8 +287,44 @@ async fn run() -> anyhow::Result<()> {
     }
     tracing::info!("NexoraVault {VERSION} hört auf {listen} ({})", state.cfg.public_url);
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await?;
+    serve::run(listener, app, state.cfg.trust_proxy.as_ref().map(|p| p.peers.clone()), shutdown()).await;
     Ok(())
+}
+
+const PLAIN_PROOF: &str = "plain_storage_proof";
+const PLAIN_REFUSED: &str = "Die Datenbank ist unverschlüsselt, eingestellt ist aber verschlüsselte Speicherung – und nichts belegt, dass sie zu diesem Schlüssel gehört. Sie könnte untergeschoben sein (z. B. in einer veränderten Sicherung). Deshalb startet NexoraVault nicht.
+Hast du die Verschlüsselung selbst abgeschaltet, bestätige das einmal:
+  sudo -u nexoravault nexoravault encryption off
+  (Docker: docker compose run --rm nexoravault encryption off)
+oder trage NV_ENCRYPTION=false ein. Andernfalls: Datenverzeichnis aus einer vertrauenswürdigen Sicherung wiederherstellen.";
+
+/// Vermerk in der offenen Datenbank, den nur jemand mit dem Hauptschlüssel schreiben kann.
+async fn confirm_plain(db: &sqlx::SqlitePool, vault: &crypto::Vault) -> anyhow::Result<()> {
+    let old: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?").bind(PLAIN_PROOF).fetch_optional(db).await?;
+    if old.is_none_or(|v| vault.decrypt_str(&v).is_err()) {
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(PLAIN_PROOF).bind(vault.encrypt_str("plain")?).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Stammt die offene Datenbank von jemandem mit dem Hauptschlüssel? Es zählt der Vermerk oder – bei
+/// Installationen von vor seiner Einführung – irgendein damit verschlüsseltes Geheimnis.
+async fn plain_is_genuine(db: &sqlx::SqlitePool, vault: &crypto::Vault) -> bool {
+    for sql in [
+        "SELECT value FROM settings WHERE value LIKE 'v1.%' LIMIT 50",
+        "SELECT json_extract(value, '$.password') FROM settings WHERE key = 'smtp'",
+        "SELECT token_enc FROM share_links LIMIT 50",
+        "SELECT totp_secret FROM users WHERE totp_secret <> '' LIMIT 50",
+        "SELECT password FROM mail_accounts LIMIT 50",
+        "SELECT token_enc FROM sign_signers LIMIT 50",
+    ] {
+        // Eine Tabelle kann es in älteren Datenbanken noch nicht geben
+        let values: Vec<String> = sqlx::query_scalar(sql).fetch_all(db).await.unwrap_or_default();
+        if values.iter().any(|v| vault.decrypt_str(v).is_ok()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Liest /etc/nexoravault/nexoravault.env, damit Befehle wie `reset-password` ohne
@@ -302,6 +364,8 @@ async fn housekeeping(state: AppState) {
     loop {
         let now = state::now();
         let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(&now).execute(&state.db).await;
+        let device_cutoff = (chrono::Utc::now() - chrono::Duration::days(auth::DEVICE_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let _ = sqlx::query("DELETE FROM login_devices WHERE last_used < ?").bind(device_cutoff).execute(&state.db).await;
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(730)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let _ = sqlx::query("DELETE FROM reminders_sent WHERE sent_at < ?").bind(&cutoff).execute(&state.db).await;
         let _ = sqlx::query("DELETE FROM audit_log WHERE at < ?").bind(&cutoff).execute(&state.db).await;
@@ -346,12 +410,14 @@ async fn status(State(state): State<AppState>, mut parts: axum::http::request::P
 
 fn router(state: AppState) -> Router {
     let max = state.cfg.max_upload_bytes;
+    // Vor der Anmeldung erreichbar: nur kleine Eingaben (jede wird erst ganz in den Speicher gelesen)
+    let small = || DefaultBodyLimit::max(16 * 1024);
     let api = Router::new()
         .route("/status", get(status))
         .route("/app/hello", get(appconnect::hello))
         .route("/app/qr", get(appconnect::qr))
-        .route("/setup", post(auth::setup))
-        .route("/auth/login", post(auth::login))
+        .route("/setup", post(auth::setup).layer(small()))
+        .route("/auth/login", post(auth::login).layer(small()))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/logout-others", post(auth::logout_others))
         .route("/me", get(users::me).put(users::update_me))
@@ -409,13 +475,13 @@ fn router(state: AppState) -> Router {
         .route("/sign-templates/{id}", put(signtpl::update).delete(signtpl::delete))
         .route("/sign-templates/{id}/file", get(signtpl::file))
         // … und Empfänger (ohne Konto, mit Link und Code)
-        .route("/sign/open", post(sign::open))
-        .route("/sign/code", post(sign::send_code))
-        .route("/sign/verify", post(sign::verify))
+        .route("/sign/open", post(sign::open).layer(small()))
+        .route("/sign/code", post(sign::send_code).layer(small()))
+        .route("/sign/verify", post(sign::verify).layer(small()))
         .route("/sign/details", get(sign::details))
         .route("/sign/file", get(sign::file))
-        .route("/sign/submit", post(sign::submit))
-        .route("/sign/decline", post(sign::decline))
+        .route("/sign/submit", post(sign::submit).layer(DefaultBodyLimit::max(512 * 1024)))
+        .route("/sign/decline", post(sign::decline).layer(small()))
         .route("/trash", get(trash::list))
         .route("/trash/empty", post(trash::empty))
         .route("/trash/{id}", delete(trash::delete))
@@ -455,15 +521,17 @@ fn router(state: AppState) -> Router {
         .route("/notices/dismiss", post(smart::dismiss))
         .route("/import/paperless", post(paperless::start))
         .route("/import/jobs", get(paperless::jobs))
+        .route("/import/jobs/{id}", delete(paperless::cancel))
         .route("/export", get(export::export))
         .route("/admin/key", post(keybackup::reveal))
         .route("/admin/key/confirm", post(keybackup::confirm));
     Router::new()
         .nest("/api", api)
-        .route("/s/{token}", get(share::public_page).post(share::public_unlock))
+        .route("/s/{token}", get(share::public_page).post(share::public_unlock).layer(small()))
         .route("/s/{token}/d/{doc}", get(share::public_file))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(web::static_handler)
+        .layer(middleware::from_fn_with_state(state.clone(), serve::body_guard))
         .layer(middleware::from_fn(auth::csrf_guard))
         .layer(middleware::from_fn_with_state(state.clone(), web::security_headers))
         // Komprimieren nur, was sich lohnt: PDFs, ZIPs und Bilder sind schon komprimiert –

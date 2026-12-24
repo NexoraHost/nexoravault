@@ -18,13 +18,38 @@ pub fn check_not_converting(data_dir: &Path) -> Result<()> {
     if marker(data_dir).exists() {
         bail!(
             "Eine Umstellung der Verschlüsselung wurde unterbrochen. Bitte erneut ausführen:\n  sudo -u nexoravault nexoravault encryption {}",
-            std::fs::read_to_string(marker(data_dir)).unwrap_or_default().trim()
+            std::fs::read_to_string(marker(data_dir)).unwrap_or_default().lines().next().unwrap_or_default().trim()
         );
     }
     Ok(())
 }
 
+/// Umstellung vormerken: Ziel und eine Schlüsselprobe. Wird ein unterbrochener Lauf mit einem
+/// anderen Schlüssel fortgesetzt, sähen schon verschlüsselte Dateien wie Klartext aus und würden
+/// ein zweites Mal verschlüsselt – deshalb vorher prüfen.
+fn begin(data_dir: &Path, vault: &Vault, word: &str) -> Result<()> {
+    let path = marker(data_dir);
+    if let Ok(old) = std::fs::read_to_string(&path) {
+        if let Some(probe) = old.lines().nth(1) {
+            if vault.decrypt_str(probe.trim()).is_err() {
+                bail!("Die Schlüsseldatei passt nicht zur unterbrochenen Umstellung. Bitte die bisherige Schlüsseldatei zurücklegen und den Befehl erneut ausführen.");
+            }
+        }
+    } else {
+        // Erst nachsehen, ob alles lesbar ist – ein Lauf, der mittendrin scheitert, sperrt den Dienst
+        let shards = std::fs::read_dir(data_dir.join("files")).into_iter().flatten().flatten();
+        for f in shards.filter_map(|s| std::fs::read_dir(s.path()).ok()).flatten().flatten() {
+            std::fs::File::open(f.path()).with_context(|| format!("{} nicht lesbar – es wurde noch nichts umgestellt", f.path().display()))?;
+        }
+    }
+    crate::crypto::write_private(&path, format!("{word}\n{}\n", vault.encrypt_str("umstellung")?).as_bytes())
+}
+
 /// Alle Dateien im Datenverzeichnis in die Zielform bringen. Wiederholbar.
+///
+/// Ob eine Datei verschlüsselt ist, entscheidet die Prüfsumme der Verschlüsselung, nicht der
+/// Dateianfang: Unverschlüsselt gespeicherte Dokumente dürfen mit beliebigen Bytes beginnen,
+/// auch mit unserer Kennung.
 fn convert_files(data_dir: &Path, vault: &Vault, to_encrypted: bool) -> Result<(usize, usize)> {
     let reader = vault.clone().with_mode(FileMode::Any);
     let writer = vault.clone().with_mode(if to_encrypted { FileMode::Encrypted } else { FileMode::Plain });
@@ -55,11 +80,20 @@ fn convert_files(data_dir: &Path, vault: &Vault, to_encrypted: bool) -> Result<(
             total += 1;
             let path = f.path();
             let data = std::fs::read(&path).with_context(|| format!("{} nicht lesbar", path.display()))?;
-            let sealed_v2 = data.starts_with(b"NVENC2");
-            if (to_encrypted && sealed_v2) || (!to_encrypted && !Vault::is_sealed(&data)) {
-                continue; // schon in Zielform
-            }
-            let plain = reader.open(&data, name.as_bytes()).with_context(|| format!("{} nicht lesbar", path.display()))?;
+            let opened = if Vault::is_sealed(&data) { reader.open(&data, name.as_bytes()).ok() } else { None };
+            let plain = match opened {
+                Some(_) if to_encrypted && data.starts_with(b"NVENC2") => continue, // schon in Zielform
+                Some(plain) if !to_encrypted && plain == data => continue, // schon Klartext
+                Some(plain) => plain,
+                None if to_encrypted => data,
+                None => {
+                    // Schon Klartext – oder beschädigt, dann hilft auch Abbrechen nicht
+                    if Vault::is_sealed(&data) {
+                        println!("  Hinweis: {} ließ sich nicht entschlüsseln und bleibt unverändert.", path.display());
+                    }
+                    continue;
+                }
+            };
             let out = writer.seal(&plain, name.as_bytes())?;
             let tmp = path.with_extension(format!("{}.tmp", name.split('.').nth(1).unwrap_or("x")));
             crate::crypto::write_private(&tmp, &out)?;
@@ -203,7 +237,11 @@ pub async fn command(data_dir: &Path, vault: &Vault, arg: Option<&str>) -> Resul
         return Ok(());
     }
     let word = if target { "on" } else { "off" };
-    crate::crypto::write_private(&marker(data_dir), word.as_bytes())?;
+    if current == Some(true) {
+        // Falscher Schlüssel? Dann gar nicht erst anfangen.
+        db::open(&db_path, vault, true).await?.close().await;
+    }
+    begin(data_dir, vault, word)?;
     println!("{} … (Dienst muss gestoppt sein)", if target { "Verschlüssele alle Daten" } else { "Entschlüssele alle Daten" });
     let dir = data_dir.to_path_buf();
     let v = vault.clone();
@@ -252,5 +290,43 @@ mod tests {
         assert_eq!(r.open(&std::fs::read(shard.join("efgh.orig")).unwrap(), b"efgh.orig").unwrap(), b"noch Klartext");
         assert!(!shard.join("abcd.orig.tmp").exists() && !shard.join("efgh.orig.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ein hochgeladenes Dokument, das mit unserer Kennung beginnt, darf die Umstellung nicht
+    /// aufhalten (früher startete der Dienst danach nicht mehr).
+    #[test]
+    fn dokument_mit_unserer_kennung() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("files").join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let v = Vault::new([7; 32]);
+        let files: [(&str, &[u8]); 3] = [("a.orig", b"NVENC1 irgendwas, lang genug fuer eine Nonce"), ("b.orig", b"NVENC2 irgendwas, lang genug fuer eine Nonce"), ("c.orig", b"%PDF normal")];
+        for (n, data) in files {
+            std::fs::write(shard.join(n), data).unwrap();
+        }
+        // zweimal: auch ein wiederholter Lauf verschlüsselt nichts doppelt
+        convert_files(dir.path(), &v, true).unwrap();
+        assert_eq!(convert_files(dir.path(), &v, true).unwrap(), (0, 3));
+        let strict = v.clone().with_mode(FileMode::Encrypted);
+        for (n, data) in files {
+            assert_eq!(strict.open(&std::fs::read(shard.join(n)).unwrap(), n.as_bytes()).unwrap(), data);
+        }
+        convert_files(dir.path(), &v, false).unwrap();
+        assert_eq!(convert_files(dir.path(), &v, false).unwrap(), (0, 3));
+        for (n, data) in files {
+            assert_eq!(std::fs::read(shard.join(n)).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn fortsetzen_nur_mit_demselben_schluessel() {
+        let dir = tempfile::tempdir().unwrap();
+        begin(dir.path(), &Vault::new([7; 32]), "on").unwrap();
+        assert!(check_not_converting(dir.path()).unwrap_err().to_string().ends_with("encryption on"));
+        assert!(begin(dir.path(), &Vault::new([8; 32]), "on").is_err());
+        begin(dir.path(), &Vault::new([7; 32]), "on").unwrap();
+        // Markierung älterer Versionen (ohne Schlüsselprobe)
+        std::fs::write(marker(dir.path()), "on").unwrap();
+        begin(dir.path(), &Vault::new([8; 32]), "on").unwrap();
     }
 }

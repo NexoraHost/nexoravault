@@ -4,10 +4,11 @@
 //! des Handys gibt es zehn Notfallcodes (nur als Hash gespeichert, jeder einmal nutzbar).
 
 use crate::{
-    auth::{release_attempt, reserve_attempt, session_cookie, verify_password_async, CurrentUser},
+    auth::{session_cookie, verify_password_async, CurrentUser},
     crypto::sha256_hex,
     error::{bad, ApiResult},
     state::AppState,
+    throttle::{self, release_attempt, reserve_attempt, Key},
 };
 use axum::{extract::State, http::HeaderMap, Json};
 use hmac::{Hmac, Mac};
@@ -98,19 +99,97 @@ pub async fn check(state: &AppState, user: &str, code: &str) -> ApiResult<bool> 
 }
 
 /// Ganz abschalten (Admin oder Kommandozeile, wenn das Handy weg ist)
-pub async fn clear(state: &AppState, user: &str) -> ApiResult<()> {
-    sqlx::query("UPDATE users SET totp_enabled = 0, totp_secret = '', totp_step = 0, totp_recovery = '[]' WHERE id = ?").bind(user).execute(&state.db).await?;
+pub async fn clear(db: impl sqlx::SqliteExecutor<'_>, user: &str) -> ApiResult<()> {
+    sqlx::query("UPDATE users SET totp_enabled = 0, totp_secret = '', totp_step = 0, totp_recovery = '[]' WHERE id = ?").bind(user).execute(db).await?;
     Ok(())
 }
 
+/// Ergebnis des zweiten Schritts der Anmeldung
+pub enum Second {
+    Right,
+    Wrong,
+    /// Zu viele falsche Codes – dieser wurde nicht geprüft
+    Locked,
+}
+
+/// Zweiter Schritt der Anmeldung. Das Passwort hat gestimmt, also kann hier auch jemand sein, der es
+/// gestohlen hat: Der soll weder Codes erraten noch den Besitzer aussperren können. Deshalb zählen
+/// bekannte Geräte getrennt, und Notfallcodes (60 Bit, nicht zu erraten) nur je Anschluss.
+pub async fn login_check(state: &AppState, user: &str, known: Option<&str>, ip: &str, code: &str) -> ApiResult<Second> {
+    let keys: Vec<Key> = if clean(code).len() != 6 {
+        vec![("recovery", format!("{user}|{}", throttle::net(ip)))]
+    } else if let Some(k) = known {
+        vec![("totpknown", k.to_string())]
+    } else {
+        vec![("totpday", user.to_string()), ("totp", user.to_string())]
+    };
+    if !state.login_attempts.take_all(&keys, std::time::Instant::now()) {
+        if known.is_none() {
+            notify_owner(state, user).await;
+        }
+        return Ok(Second::Locked);
+    }
+    if !check(state, user, code).await? {
+        return Ok(Second::Wrong);
+    }
+    state.login_attempts.release(&keys);
+    Ok(Second::Right)
+}
+
+/// Richtiges Passwort, aber laufend falsche Codes: dem Besitzer Bescheid geben (höchstens einmal am Tag).
+async fn notify_owner(state: &AppState, user: &str) {
+    if reserve_attempt(state, "notice", user).is_err() {
+        return;
+    }
+    crate::audit::log(&state.db, Some(user), None, "user.2fa_guessing", user, "").await;
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = ?").bind(user).fetch_one(&state.db).await.unwrap_or_default();
+    if email.is_empty() || !crate::mail::configured(state).await {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let text = "Jemand hat sich mit deinem richtigen Passwort angemeldet, aber mehrmals einen falschen Code eingegeben.\n\nWarst du das nicht, kennt jemand dein Passwort: Ändere es bitte unter Einstellungen → Mein Konto. Ohne den Code kommt niemand hinein.";
+        if let Err(e) = crate::mail::send(&state, &email, "Fremder Anmeldeversuch in NexoraVault", text.to_string()).await {
+            tracing::warn!("Hinweis auf falsche Zwei-Faktor-Codes nicht verschickt: {e}");
+        }
+    });
+}
+
 async fn require_password(state: &AppState, user: &CurrentUser, password: &str) -> ApiResult<()> {
-    let key = format!("pw:{}", user.id);
-    reserve_attempt(state, &key).await?;
+    reserve_attempt(state, "pw", &user.id)?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
-    if !verify_password_async(password, &hash).await {
+    if !verify_password_async(password, &hash, true).await? {
+        tracing::warn!("Falsches Passwort bei einer Bestätigung von {:?}", user.username);
         return Err(bad("Das Passwort stimmt nicht"));
     }
-    release_attempt(state, &key).await;
+    release_attempt(state, "pw", &user.id);
+    Ok(())
+}
+
+/// Code eines Angemeldeten prüfen (eigener Zähler, getrennt von der Anmeldung)
+async fn require_code(state: &AppState, user: &CurrentUser, code: &str, wrong: &str) -> ApiResult<()> {
+    reserve_attempt(state, "2fasession", &user.id)?;
+    if !check(state, &user.id, code).await? {
+        return Err(bad(wrong));
+    }
+    release_attempt(state, "2fasession", &user.id);
+    Ok(())
+}
+
+/// Vor heiklen Schritten noch einmal nachweisen, wer man ist: Passwort und – wenn eingeschaltet –
+/// Code. Eine offene oder gestohlene Sitzung allein reicht dann nicht.
+pub async fn confirm(state: &AppState, user: &CurrentUser, password: &str, code: &str) -> ApiResult<()> {
+    if password.is_empty() {
+        return Err(bad("Bitte bestätige das mit deinem eigenen Passwort"));
+    }
+    let on = enabled(state, &user.id).await?;
+    if on && clean(code).is_empty() {
+        return Err(bad("Bitte gib auch den aktuellen Code aus deiner Authenticator-App ein"));
+    }
+    require_password(state, user, password).await?;
+    if on {
+        require_code(state, user, code, "Der Code stimmt nicht oder wurde schon benutzt. Warte auf den nächsten Code.").await?;
+    }
     Ok(())
 }
 
@@ -144,15 +223,14 @@ pub struct EnableBody {
 
 /// Mit dem ersten Code aus der App einschalten. Liefert die Notfallcodes – nur dieses eine Mal.
 pub async fn enable(State(state): State<AppState>, user: CurrentUser, headers: HeaderMap, Json(b): Json<EnableBody>) -> ApiResult<Json<Value>> {
-    let key = format!("2fa:{}", user.id);
-    reserve_attempt(&state, &key).await?;
     if enabled(&state, &user.id).await? {
         return Err(bad("Die Zwei-Faktor-Anmeldung ist schon eingeschaltet"));
     }
-    if clean(&b.code).len() != 6 || !check(&state, &user.id, &b.code).await? {
-        return Err(bad("Der Code stimmt nicht. Prüfe, ob die Uhrzeit am Handy automatisch gestellt wird, und nimm den aktuellen Code."));
+    let wrong = "Der Code stimmt nicht. Prüfe, ob die Uhrzeit am Handy automatisch gestellt wird, und nimm den aktuellen Code.";
+    if clean(&b.code).len() != 6 {
+        return Err(bad(wrong));
     }
-    release_attempt(&state, &key).await;
+    require_code(&state, &user, &b.code, wrong).await?;
     const A: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let codes: Vec<String> = (0..RECOVERY_CODES)
         .map(|_| {
@@ -163,10 +241,12 @@ pub async fn enable(State(state): State<AppState>, user: CurrentUser, headers: H
         })
         .collect();
     let hashes: Vec<String> = codes.iter().map(|c| sha256_hex(clean(c).as_bytes())).collect();
-    sqlx::query("UPDATE users SET totp_enabled = 1, totp_recovery = ? WHERE id = ?").bind(serde_json::to_string(&hashes).map_err(anyhow::Error::from)?).bind(&user.id).execute(&state.db).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE users SET totp_enabled = 1, totp_recovery = ? WHERE id = ?").bind(serde_json::to_string(&hashes).map_err(anyhow::Error::from)?).bind(&user.id).execute(&mut *tx).await?;
     // Ältere Anmeldungen kamen noch ohne zweiten Faktor zustande
     let current = session_cookie(&headers).map(|t| sha256_hex(t.as_bytes())).unwrap_or_default();
-    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id <> ?").bind(&user.id).bind(current).execute(&state.db).await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id <> ?").bind(&user.id).bind(current).execute(&mut *tx).await?;
+    tx.commit().await?;
     crate::audit::log(&state.db, Some(&user.id), None, "user.2fa_on", &user.id, "").await;
     Ok(Json(json!({"recovery_codes": codes})))
 }
@@ -179,13 +259,8 @@ pub struct DisableBody {
 
 pub async fn disable(State(state): State<AppState>, user: CurrentUser, Json(b): Json<DisableBody>) -> ApiResult<Json<Value>> {
     require_password(&state, &user, &b.password).await?;
-    let key = format!("2fa:{}", user.id);
-    reserve_attempt(&state, &key).await?;
-    if !check(&state, &user.id, &b.code).await? {
-        return Err(bad("Der Code stimmt nicht oder wurde schon benutzt. Warte auf den nächsten Code."));
-    }
-    release_attempt(&state, &key).await;
-    clear(&state, &user.id).await?;
+    require_code(&state, &user, &b.code, "Der Code stimmt nicht oder wurde schon benutzt. Warte auf den nächsten Code.").await?;
+    clear(&state.db, &user.id).await?;
     crate::audit::log(&state.db, Some(&user.id), None, "user.2fa_off", &user.id, "").await;
     Ok(Json(json!({"ok": true})))
 }

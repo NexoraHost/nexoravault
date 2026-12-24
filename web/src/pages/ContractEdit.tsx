@@ -2,7 +2,7 @@ import { copyText } from '../clipboard'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { ArrowLeft, Ban, Copy, FileText, Mail, Plus, Printer, Search, Trash2, X } from 'lucide-react'
-import { api, downloadPost, type Contract, type DocRow } from '../api'
+import { api, downloadPost, spaceLabel, type Contract, type DocRow } from '../api'
 import { useFeatures } from '../features'
 import { useApp } from '../app'
 import { CATEGORIES, fmtDate, fmtMoney, INTERVALS } from '../format'
@@ -306,12 +306,17 @@ export default function ContractEdit() {
                 </Select>
               </Field>
             </div>
-            {editable.length > 1 && (
+            {(editable.length > 1 || !form.space_id || editable.some((s) => s.invited)) && (
               <Field label="Bereich">
-                <Select value={form.space_id} onChange={(e) => set('space_id', e.target.value)} disabled={!canEdit}>
+                <Select value={form.space_id} onChange={(e) => set('space_id', e.target.value)} disabled={!canEdit} required>
+                  {!form.space_id && (
+                    <option value="" disabled>
+                      Bitte wählen
+                    </option>
+                  )}
                   {editable.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name}
+                      {spaceLabel(s)}
                     </option>
                   ))}
                 </Select>

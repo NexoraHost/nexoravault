@@ -2,6 +2,7 @@ package com.nexorahost.nexoravault
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -22,20 +23,59 @@ object Discovery {
 
     private val PORTS = listOf(8090, 80, 8080, 8000, 443)
 
-    /** Antwortet unter `base` ein NexoraVault? */
-    fun hello(base: String, timeout: Int = 4000): Found? = try {
-        val conn = URL("$base/api/app/hello").openConnection() as HttpURLConnection
+    /** Kurze Antwort holen (ohne Cookies, ohne Weiterleitung, höchstens 64 KB) – die Gegenstelle ist noch unbekannt. */
+    fun get(url: String, timeout: Int): String? = try {
+        val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = timeout
         conn.readTimeout = timeout
         conn.instanceFollowRedirects = false
-        val body = if (conn.responseCode == 200) conn.inputStream.use { it.readBytes().decodeToString() } else null
+        val body = if (conn.responseCode == 200) conn.inputStream.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                if (out.size() > 65_536) throw java.io.IOException("Antwort zu groß")
+            }
+            out.toByteArray().decodeToString()
+        } else null
         conn.disconnect()
-        body?.let { JSONObject(it) }?.takeIf { it.optString("service") == "nexoravault" }?.let {
+        body
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Antwortet unter `base` ein NexoraVault? */
+    fun hello(base: String, timeout: Int = 4000): Found? = try {
+        get("$base/api/app/hello", timeout)?.let { JSONObject(it) }?.takeIf { it.optString("service") == "nexoravault" }?.let {
             Found(base, it.optString("id"), it.optString("public_url").takeIf { u -> u.startsWith("https://") })
         }
     } catch (_: Exception) {
         null
     }
+
+    /**
+     * Woran die App ein Netz wiedererkennt (WLAN-Namen gibt es nur mit Standort-Erlaubnis): Netzbereich,
+     * Router und Namensraum. Nicht fälschungssicher, trennt aber „zu Hause“ von „irgendwo anders“.
+     */
+    fun networkKey(ctx: Context): String {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return "ohne"
+        val net = cm.activeNetwork ?: return "ohne"
+        val caps = cm.getNetworkCapabilities(net)
+        val lp = cm.getLinkProperties(net) ?: return "ohne"
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return "vpn|${lp.domains.orEmpty()}"
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) return "mobil"
+        val nets = lp.linkAddresses.filter { it.address is Inet4Address }.map { networkOf(it.address.address, it.prefixLength) }.sorted()
+        val routers = lp.routes.filter { it.isDefaultRoute }.mapNotNull { (it.gateway as? Inet4Address)?.hostAddress }.distinct().sorted()
+        return "$nets|$routers|${lp.domains.orEmpty()}"
+    }
+
+    /** 192.168.1.23/24 → 192.168.1.0/24 */
+    fun networkOf(addr: ByteArray, prefix: Int): String = addr.mapIndexed { i, b ->
+        val bits = (prefix - i * 8).coerceIn(0, 8)
+        b.toInt() and (0xff shl (8 - bits)) and 0xff
+    }.joinToString(".") + "/$prefix"
 
     /** IPv4-Adresse des Handys im aktuellen Netz (WLAN/Ethernet), z. B. 192.168.1.23. */
     fun ownAddress(ctx: Context): Inet4Address? {
@@ -71,8 +111,9 @@ object Discovery {
                         else -> "$scheme://$host:$port"
                     }
                     val f = hello(base, 2500) ?: return@execute
-                    // Gleicher Server auf mehreren Ports: nur einmal melden
-                    if (seen.add(f.id.ifEmpty { base })) {
+                    // Gleicher Server auf mehreren Ports: nur einmal melden. Gleiche Kennung auf einem anderen
+                    // Gerät aber schon – sonst könnte ein fremdes Gerät den echten Server verdrängen.
+                    if (seen.add("$host ${f.id.ifEmpty { base }}")) {
                         found.add(f)
                         onFound(f)
                     }
@@ -85,11 +126,12 @@ object Discovery {
         return found.toList()
     }
 
+    /** `proven`: Internet-Adresse, per HTTPS geprüft. `claims`: Geräte im WLAN, die dieselbe Kennung nennen – das kann jeder, also nachfragen. */
+    class Relocation(val proven: Found?, val claims: List<Found>)
+
     /** Server mit dieser Kennung wiederfinden (neue IP im Heimnetz oder unterwegs über HTTPS). */
-    fun relocate(ctx: Context, id: String, publicUrl: String?): Found? {
-        publicUrl?.let { hello(it, 5000) }?.takeIf { it.id == id }?.let { return it }
-        var hit: Found? = null
-        scan(ctx) { if (it.id == id && hit == null) hit = it }
-        return hit
+    fun relocate(ctx: Context, id: String, publicUrl: String?): Relocation {
+        publicUrl?.takeIf { it.startsWith("https://") }?.let { hello(it, 5000) }?.takeIf { it.id == id }?.let { return Relocation(it, emptyList()) }
+        return Relocation(null, scan(ctx) {}.filter { it.id == id })
     }
 }

@@ -199,9 +199,10 @@ fn analyse(group: &[Row], today: NaiveDate, f: &features::Features, out: &mut Ve
             let m = median(gaps.clone());
             if let Some((label, tol)) = cadence(m) {
                 let regular = gaps.iter().filter(|g| (**g - m).abs() * 4 <= m).count();
-                let expected = last_date + chrono::Duration::days(m);
+                let plus = |days: i64| last_date.checked_add_signed(chrono::Duration::days(days)).unwrap_or(NaiveDate::MAX);
+                let expected = plus(m);
                 // Regelmäßig genug, überfällig – aber nicht ewig (dann ist der Vertrag wohl beendet)
-                if regular * 3 >= gaps.len() * 2 && today > expected + chrono::Duration::days(tol) && today <= last_date + chrono::Duration::days(m * 3 + tol) {
+                if regular * 3 >= gaps.len() * 2 && today > plus(m + tol) && today <= plus(m * 3 + tol) {
                     out.push(Notice {
                         key: format!("missing:{}:{}:{}", last.correspondent_id, last.doc_type_id.as_deref().unwrap_or("-"), last.doc_date),
                         kind: "missing",
@@ -318,13 +319,14 @@ pub async fn for_user(state: &AppState, user_id: &str, space: Option<&str>) -> a
         });
     }
     if !out.is_empty() {
-        let dismissed: HashSet<String> = sqlx::query_scalar("SELECT key FROM notices_dismissed WHERE space_id IN (SELECT space_id FROM space_members WHERE user_id = ?)")
+        let dismissed: HashSet<(String, String)> = sqlx::query_as("SELECT key, space_id FROM notices_dismissed WHERE space_id IN (SELECT space_id FROM space_members WHERE user_id = ?)")
             .bind(user_id)
             .fetch_all(&state.db)
             .await?
             .into_iter()
             .collect();
-        out.retain(|n| !dismissed.contains(&n.key));
+        // Zählt nur, wenn im Bereich des Hinweises weggeklickt
+        out.retain(|n| !dismissed.contains(&(n.key.clone(), n.space_id.clone())));
     }
     out.sort_by(|a, b| b.date.cmp(&a.date));
     Ok(out)
@@ -355,12 +357,20 @@ pub async fn dismiss(State(state): State<AppState>, user: CurrentUser, Json(b): 
     }
     // Hinweise zu einem Dokument: nur, wenn das Dokument in diesem Bereich liegt (sonst könnte
     // man Hinweise und automatische Verträge in fremden Bereichen abschalten)
-    for p in ["similar:", "contract:", "task:"] {
+    for p in ["similar:", "contract:", "task:", "price:"] {
         if let Some(doc) = b.key.strip_prefix(p) {
             let here: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ? AND space_id = ?)").bind(doc).bind(&b.space_id).fetch_one(&state.db).await?;
             if !here {
                 return Err(crate::error::ApiError::NotFound);
             }
+        }
+    }
+    // „Fehlt etwas?“ gehört zu einem Absender dieses Bereichs
+    if let Some(rest) = b.key.strip_prefix("missing:") {
+        let sender = rest.split(':').next().unwrap_or("");
+        let here: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM correspondents WHERE id = ? AND space_id = ?)").bind(sender).bind(&b.space_id).fetch_one(&state.db).await?;
+        if !here {
+            return Err(crate::error::ApiError::NotFound);
         }
     }
     if let Some(aid) = b.key.strip_prefix("cprice:") {

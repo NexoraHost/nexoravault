@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use openssl::{
     asn1::Asn1Time,
@@ -83,6 +83,10 @@ struct Copier<'a> {
     new: Document,
     ids: HashMap<ObjectId, ObjectId>,
     queue: VecDeque<ObjectId>,
+    /// Neue Nummern der Ressourcen-Verzeichnisse
+    resources: HashSet<ObjectId>,
+    /// Leere Einträge für alles, was sich im Inhalt auf eine Ebene beruft (`None` = nichts dergleichen)
+    marks: Option<ObjectId>,
 }
 
 impl Copier<'_> {
@@ -109,7 +113,9 @@ impl Copier<'_> {
             Object::Dictionary(d) => Object::Dictionary(self.dict(d, depth, &[])?),
             Object::Stream(s) => {
                 // Inhalt aus einer fremden Datei oder PostScript: sähe je nach Programm anders aus
-                if s.dict.has(b"F") || s.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"PS") {
+                // (PostScript auch über einen Verweis oder in der zweiten Schreibweise mit Subtype2/PS)
+                let ps = s.dict.get(b"Subtype").ok().and_then(|o| deref(self.old, o)).and_then(|o| o.as_name().ok()).is_some_and(|n| n == b"PS");
+                if ps || [&b"F"[..], b"Subtype2", b"PS"].iter().any(|k| s.dict.has(k)) {
                     return Err("Das PDF verweist auf fremde Dateien oder enthält PostScript. Drucke es als neues PDF („Als PDF speichern“) und lade das hoch.");
                 }
                 // Ebenen, Druck-Ersatzbilder, Verweise auf andere PDFs, Metadaten: nicht übernehmen
@@ -124,11 +130,65 @@ impl Copier<'_> {
         let mut out = Dictionary::new();
         for (k, v) in d.iter() {
             if !skip.contains(&k.as_slice()) {
-                out.set(k.clone(), self.copy(v, depth + 1)?);
+                let v = if k == b"Resources" { self.resources(v, depth + 1)? } else { self.copy(v, depth + 1)? };
+                out.set(k.clone(), v);
             }
         }
         Ok(out)
     }
+
+    /// Ressourcen ohne „Properties“: Darüber hängen Inhalte an Ebenen, und manche Programme blenden sie
+    /// auch ohne Ebenenliste im Katalog aus. Stattdessen gibt es leere Einträge ([`marks`]) – so ist
+    /// alles überall sichtbar, und die Anzeige stolpert nicht über einen fehlenden Eintrag.
+    fn resources(&mut self, o: &Object, depth: usize) -> Result<Object, &'static str> {
+        Ok(match o {
+            Object::Dictionary(d) => {
+                let mut d = self.dict(d, depth, &[b"Properties"])?;
+                if let Some(id) = self.marks {
+                    d.set("Properties", id);
+                }
+                Object::Dictionary(d)
+            }
+            _ => {
+                let new = self.copy(o, depth)?;
+                if let Object::Reference(id) = new {
+                    self.resources.insert(id);
+                }
+                new
+            }
+        })
+    }
+}
+
+/// Namen, unter denen der Inhalt Ebenen anspricht (`/OC /MC0 BDC`), aus allen Strömen. Zu viele
+/// Treffer schaden nicht: Es entstehen nur leere Einträge.
+fn marks(doc: &Document) -> BTreeSet<Vec<u8>> {
+    let gap = |b: &u8| matches!(b, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ');
+    let mut out = BTreeSet::new();
+    for s in doc.objects.values().filter_map(|o| o.as_stream().ok()) {
+        if s.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Image") {
+            continue;
+        }
+        let plain = s.decompressed_content();
+        let mut rest = plain.as_deref().unwrap_or(&s.content);
+        while let Some(i) = find(rest, b"/OC") {
+            rest = &rest[i + 3..];
+            let next = &rest[rest.iter().take_while(|b| gap(b)).count()..];
+            let Some(name) = next.strip_prefix(b"/") else { continue };
+            let raw = &name[..name.iter().take_while(|b| !gap(b) && !b"/<>[](){}%".contains(b)).count()];
+            // „#20“ steht für ein Zeichen
+            let (mut n, mut i) = (Vec::new(), 0);
+            while i < raw.len() {
+                let hex = raw.get(i + 1..i + 3).filter(|_| raw[i] == b'#').and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+                n.push(hex.unwrap_or(raw[i]));
+                i += if hex.is_some() { 3 } else { 1 };
+            }
+            if n.len() <= 127 && out.len() < 10_000 {
+                out.insert(n);
+            }
+        }
+    }
+    out
 }
 
 fn deref<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Object> {
@@ -170,8 +230,13 @@ pub fn normalize(data: &[u8]) -> Result<(usize, Vec<u8>), &'static str> {
     if pages.is_empty() || pages.len() > MAX_PAGES {
         return Err("Das PDF muss 1 bis 200 Seiten haben");
     }
-    let mut c = Copier { old: &doc, new: Document::with_version("1.7"), ids: HashMap::new(), queue: VecDeque::new() };
+    let mut c = Copier { old: &doc, new: Document::with_version("1.7"), ids: HashMap::new(), queue: VecDeque::new(), resources: HashSet::new(), marks: None };
     let root = c.new.new_object_id();
+    let mut empty = Dictionary::new();
+    marks(&doc).into_iter().for_each(|n| empty.set(n, Dictionary::new()));
+    if !empty.is_empty() {
+        c.marks = Some(c.new.add_object(empty));
+    }
     let mut kids = Vec::new();
     for id in &pages {
         let page = doc.get_dictionary(*id).map_err(|_| UNREADABLE)?;
@@ -186,7 +251,7 @@ pub fn normalize(data: &[u8]) -> Result<(usize, Vec<u8>), &'static str> {
         let mut new = dictionary! { "Type" => "Page", "Parent" => root };
         for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
             if let Some(v) = inherited(&doc, page, key.as_bytes()) {
-                new.set(key, c.copy(v, 0)?);
+                new.set(key, if key == "Resources" { c.resources(v, 0)? } else { c.copy(v, 0)? });
             }
         }
         for key in ["Group", "UserUnit"] {
@@ -214,9 +279,19 @@ pub fn normalize(data: &[u8]) -> Result<(usize, Vec<u8>), &'static str> {
         kids.push(Object::Reference(c.new.add_object(new)));
     }
     while let Some(old) = c.queue.pop_front() {
-        let copy = c.copy(&doc.objects[&old], 0)?;
         let id = c.ids[&old];
+        let o = &doc.objects[&old];
+        let copy = if c.resources.contains(&id) { c.resources(o, 0)? } else { c.copy(o, 0)? };
         c.new.objects.insert(id, copy);
+    }
+    // Erst nach dem Übertragen als Ressourcen erkannt (z. B. mehrfach verwendet): nachholen
+    for id in &c.resources {
+        if let Some(Object::Dictionary(d)) = c.new.objects.get_mut(id) {
+            d.remove(b"Properties");
+            if let Some(m) = c.marks {
+                d.set("Properties", m);
+            }
+        }
     }
     let count = kids.len();
     c.new.objects.insert(root, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => count as i64 }));
@@ -435,7 +510,9 @@ fn unsealed(original: &[u8], proof: &Proof, marker: &[u8]) -> Result<Vec<u8>> {
     tree.set("Count", count as i64);
 
     // Maschinenlesbarer Nachweis, mitversiegelt
-    let json = doc.add_object(Stream::new(dictionary! { "Type" => "NexoraVaultProof" }, proof.json.clone().into_bytes()));
+    // „/“ als „\u002f“ (gleichwertiges JSON): So sieht nichts aus Eingaben wie ein PDF-Schlüsselwort aus,
+    // auch nicht für Prüfprogramme, die nur nach „/ByteRange“ suchen
+    let json = doc.add_object(Stream::new(dictionary! { "Type" => "NexoraVaultProof" }, proof.json.replace('/', "\\u002f").into_bytes()));
     let catalog = doc.get_dictionary(catalog_id)?.clone();
     let mut form = match catalog.get(b"AcroForm") {
         Ok(Object::Dictionary(d)) => d.clone(),
@@ -478,7 +555,7 @@ pub fn seal_bytes(mut pdf: Vec<u8>, marker: &[u8], seal: &Seal) -> Result<Vec<u8
     ensure!(der.len() <= SIG_BYTES * 2, "Siegel zu groß");
     pdf[start + 1..end - 1].fill(b'0');
     pdf[start + 1..start + 1 + der.len()].copy_from_slice(der.as_bytes());
-    ensure!(verify(&pdf, seal), "Siegel ungültig");
+    ensure!(check(&pdf, start, end, seal).unwrap_or(false), "Siegel ungültig");
     Ok(pdf)
 }
 
@@ -521,12 +598,13 @@ pub async fn seal(state: &AppState) -> Result<Seal> {
 }
 
 /// Siegel einer Datei prüfen: unverändert, vollständig abgedeckt und von diesem Zertifikat?
+#[cfg(test)]
 pub fn verify(pdf: &[u8], seal: &Seal) -> bool {
     verify_inner(pdf, seal).unwrap_or(false)
 }
 
+#[cfg(test)]
 fn verify_inner(pdf: &[u8], seal: &Seal) -> Option<bool> {
-    use openssl::x509::store::X509StoreBuilder;
     let at = pdf.windows(10).rposition(|w| w == b"/ByteRange")?;
     let open = at + find(&pdf[at..], b"[")?;
     let close = open + find(&pdf[open..], b"]")?;
@@ -535,6 +613,12 @@ fn verify_inner(pdf: &[u8], seal: &Seal) -> Option<bool> {
     if rest.checked_add(len)? != pdf.len() || rest < gap + 2 {
         return None;
     }
+    check(pdf, gap, rest, seal)
+}
+
+/// Passt das Siegel in der Lücke `gap..rest` zu allem anderen in der Datei?
+fn check(pdf: &[u8], gap: usize, rest: usize, seal: &Seal) -> Option<bool> {
+    use openssl::x509::store::X509StoreBuilder;
     let p7 = Pkcs7::from_der(&hex::decode(pdf.get(gap + 1..rest - 1)?).ok()?).ok()?;
     let mut st = X509StoreBuilder::new().ok()?;
     st.add_cert(seal.cert.clone()).ok()?;
@@ -633,6 +717,71 @@ mod tests {
         let fake = format!("% /ByteRange[0 {PLACEHOLDER}]/Contents<{}>", "0".repeat(SIG_BYTES * 2));
         let (_, clean) = normalize(&raw(&[CAT, ONE, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R>>", &stream("", &fake)])).unwrap();
         assert!(verify(&build(&clean, &proof(), &seal), &seal));
+    }
+
+    #[test]
+    fn signer_input_does_not_block_the_seal() {
+        let seal = create_seal("t").unwrap();
+        let (_, clean) = normalize(&crate::pdf::text_pdf("Vertrag", "Inhalt")).unwrap();
+        let mut p = proof();
+        p.signers[0].signed_name = "/ByteRange Max".into();
+        p.json = serde_json::json!({"signed_name": "/ByteRange [0 1 2 3] Max", "ua": "a\\/ByteRange"}).to_string();
+        p.events.push("Gerät: /ByteRange [".into());
+        let out = build(&clean, &p, &seal);
+        assert!(verify(&out, &seal));
+        // Der Nachweis bleibt gültiges JSON mit denselben Angaben
+        let doc = Document::load_mem(&out).unwrap();
+        let id = doc.catalog().unwrap().get(b"NexoraVaultProof").and_then(Object::as_reference).unwrap();
+        let read: serde_json::Value = serde_json::from_slice(&doc.get_object(id).unwrap().as_stream().unwrap().content).unwrap();
+        assert_eq!(read, serde_json::from_str::<serde_json::Value>(&p.json).unwrap());
+    }
+
+    #[test]
+    fn layers_and_postscript_do_not_get_through() {
+        // Ebene nur in den Ressourcen, ohne Liste im Katalog – auch in einem Formular-Objekt
+        let ocg = "<</Type/OCG/Name(a)/Usage<</View<</ViewState/OFF>>>>>>";
+        let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Properties<</MC0 5 0 R>>/XObject<</X 6 0 R>>>>>>";
+        let form = stream("/Type/XObject/Subtype/Form/BBox[0 0 9 9]/OC 5 0 R/Resources<</Properties<</MC0 5 0 R>>>>", "x");
+        let (_, clean) = normalize(&raw(&[CAT, ONE, page, &stream("", "/OC /MC0 BDC (100 EUR) Tj EMC /X Do"), ocg, &form])).unwrap();
+        assert!([&b"OCG"[..], b"ViewState", b"/OC 5"].iter().all(|n| find(&clean, n).is_none()));
+        assert!(find(&clean, b"100 EUR").is_some() && find(&clean, b"/Form").is_some());
+        // Jede Ressource bekommt leere Einträge – auch wenn sie im Original fehlen, per Verweis kommen
+        // oder erst eine andere Stelle auf sie zeigt. Eine Schrift namens „Properties“ bleibt.
+        let entry = |pdf: &[u8]| {
+            let d = Document::load_mem(pdf).unwrap();
+            let page = d.get_dictionary(d.get_pages()[&1]).unwrap().clone();
+            let res = deref(&d, page.get(b"Resources").unwrap()).unwrap().as_dict().unwrap().clone();
+            let list = res.get(b"Properties").ok().map(|p| deref(&d, p).unwrap().as_dict().unwrap().clone());
+            (res, list)
+        };
+        let use_oc = stream("", "/OC /MC#30 BDC (100 EUR) Tj EMC /OC/B BDC EMC");
+        for (res, extra) in [("<<>>", "null"), ("5 0 R", "<</Properties<</MC0<</Type/OCMD/P/AllOff>>/x 1>>>>"), ("<</Font 5 0 R>>", "<</Properties<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>")] {
+            let page = format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources {res}/Group 5 0 R>>");
+            let (_, clean) = normalize(&raw(&[CAT, ONE, &page, &use_oc, extra])).unwrap();
+            let list = entry(&clean).1.unwrap();
+            assert!(list.len() == 2 && [&b"MC0"[..], b"B"].iter().all(|n| list.get(n).unwrap().as_dict().unwrap().is_empty()), "{res}: {list:?}");
+            assert!(find(&clean, b"AllOff").is_none());
+            assert_eq!(find(&clean, b"Helvetica").is_some(), res.contains("Font"));
+        }
+        // Ohne Ebenen im Inhalt kommt nichts dazu
+        assert!(entry(&normalize(&crate::pdf::text_pdf("Vertrag", "Inhalt")).unwrap().1).1.is_none());
+        if let Some(p) = std::env::var_os("NV_TEST_LAYERS") {
+            // Für die Probe mit dem echten pdf.js: einmal wie im Original, einmal ohne „Properties“
+            let font = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>";
+            let text = stream("", "BT /F 24 Tf 60 700 Td /OC /MC0 BDC (Preis 100 EUR) Tj EMC ET");
+            for (name, prop) in [("mit", "/Properties<</MC0 5 0 R>>"), ("ohne", "")] {
+                let page = format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Font<</F 6 0 R>>{prop}>>>>");
+                let pdf = raw(&[CAT, ONE, &page, &text, ocg, font]);
+                std::fs::write(std::path::Path::new(&p).join(format!("{name}-original.pdf")), &pdf).unwrap();
+                std::fs::write(std::path::Path::new(&p).join(format!("{name}.pdf")), normalize(&pdf).unwrap().1).unwrap();
+            }
+        }
+        // PostScript: direkt, über einen Verweis, mit maskiertem Namen, zweite Schreibweise
+        let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</XObject<</X 5 0 R>>>>>>";
+        for kind in ["/Subtype/PS", "/Subtype 6 0 R", "/Subtype/P#53", "/Subtype/Form/Subtype2/PS", "/Subtype/Form/PS 4 0 R"] {
+            assert!(normalize(&raw(&[CAT, ONE, page, &stream("", "/X Do"), &stream(kind, "x"), "/PS"])).is_err(), "{kind}");
+        }
+        assert!(normalize(&raw(&[CAT, ONE, page, &stream("", "/X Do"), &stream("/Subtype 6 0 R", "x"), "/Form"])).is_ok());
     }
 
     #[test]

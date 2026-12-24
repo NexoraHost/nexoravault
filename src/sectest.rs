@@ -360,7 +360,7 @@ async fn pdfa_einstellung_und_umwandeln_nur_fuer_admins() {
 #[tokio::test]
 async fn automatische_titel_nur_fuer_nichtssagende_und_zuruecknehmbar() {
     let t = T::new().await;
-    let (admin, a_cookie, _) = t.user("admin").await;
+    let (admin, a_cookie, a_priv) = t.user("admin").await;
     let (u_id, u_cookie, u_priv) = t.user("ute").await;
     let (_m_id, m_cookie, _) = t.user("mallory").await;
     sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?").bind(&admin).execute(&t.state.db).await.unwrap();
@@ -376,11 +376,21 @@ async fn automatische_titel_nur_fuer_nichtssagende_und_zuruecknehmbar() {
     assert_eq!(t.call(&u_cookie, "POST", "/settings/titles/apply", Some(json!({})), &[]).await.0, StatusCode::FORBIDDEN);
     let (s, _, p) = t.call(&a_cookie, "GET", "/settings/titles/preview", None, &[]).await;
     assert_eq!(s, StatusCode::OK, "{p}");
-    assert_eq!(p["total"], json!(1), "{p}");
-    assert_eq!(p["items"][0]["id"], json!(scan));
+    // Fremde Bereiche: nur die Anzahl, keine Titel
+    assert_eq!((&p["total"], &p["others"], &p["items"]), (&json!(1), &json!(1), &json!([])), "{p}");
+    // In den eigenen Bereichen sieht er jeden Vorschlag
+    let own = t.doc(&a_priv, &admin, "scan_0001.pdf", b"%PDF-1.4 admin").await;
+    sqlx::query("UPDATE documents SET status = 'done', content = ?, doc_date = '2026-12-03' WHERE id = ?").bind(letter).bind(&own).execute(&t.state.db).await.unwrap();
+    let (_, _, p) = t.call(&a_cookie, "GET", "/settings/titles/preview", None, &[]).await;
+    assert_eq!((&p["total"], &p["others"]), (&json!(2), &json!(1)), "{p}");
+    assert_eq!(p["items"].as_array().unwrap().len(), 1, "{p}");
+    assert_eq!(p["items"][0]["id"], json!(own));
     let new = p["items"][0]["new"].as_str().unwrap().to_string();
+    // Ausgewählte übernehmen lässt fremde Bereiche in Ruhe
+    let (_, _, r) = t.call(&a_cookie, "POST", "/settings/titles/apply", Some(json!({"ids": [own]})), &[]).await;
+    assert_eq!(r["changed"], json!(1));
     assert!(new.contains("Vodafone") && new.contains("Rechnung") && new.contains("Dezember 2026") && !new.contains("112233445"), "{new}");
-    let (s, _, r) = t.call(&a_cookie, "POST", "/settings/titles/apply", Some(json!({})), &[]).await;
+    let (s, _, r) = t.call(&a_cookie, "POST", "/settings/titles/apply", Some(json!({"ids": [], "others": true})), &[]).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     assert_eq!(r["changed"], json!(1));
     let (_, _, d) = t.call(&u_cookie, "GET", &format!("/documents/{scan}"), None, &[]).await;
@@ -406,6 +416,49 @@ async fn automatische_titel_nur_fuer_nichtssagende_und_zuruecknehmbar() {
     assert_eq!(p["total"], json!(0), "{p}");
 }
 
+/// Wer nicht mehr bearbeiten darf, dessen Teilen-Links enden: herabgestuft, Konto gelöscht, und
+/// auch dann, wenn der Link gerade erst entsteht.
+#[tokio::test]
+async fn teilen_links_enden_mit_den_rechten() {
+    let t = Arc::new(T::new().await);
+    let (alice, a_cookie, a_priv) = t.user("alice").await;
+    let (bob, b_cookie, _) = t.user("bob").await;
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?").bind(&alice).execute(&t.state.db).await.unwrap();
+    let doc = t.doc(&a_priv, &alice, "brief.txt", b"Gemeinsamer Brief").await;
+    let member = format!("/spaces/{a_priv}/members/{bob}");
+    let links = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM share_links").fetch_one(&t.state.db).await.unwrap() };
+    let share = json!({"document_ids": [doc], "days": 7});
+
+    // Links von Alice bleiben immer, Bobs enden
+    assert_eq!(t.call(&a_cookie, "POST", "/shares", Some(share.clone()), &[]).await.0, StatusCode::OK);
+    assert_eq!(t.call(&a_cookie, "PUT", &member, Some(json!({"role": "editor"})), &[]).await.0, StatusCode::OK);
+    assert_eq!(t.call(&b_cookie, "POST", "/shares", Some(share.clone()), &[]).await.0, StatusCode::OK);
+    assert_eq!(t.call(&a_cookie, "PUT", &member, Some(json!({"role": "owner"})), &[]).await.0, StatusCode::OK);
+    assert_eq!(links().await, 2);
+    assert_eq!(t.call(&a_cookie, "PUT", &member, Some(json!({"role": "viewer"})), &[]).await.0, StatusCode::OK);
+    assert_eq!(links().await, 1);
+
+    // Entfernt, während der Link entsteht: Die Anfrage wartet an der Schreibsperre
+    assert_eq!(t.call(&a_cookie, "PUT", &member, Some(json!({"role": "editor"})), &[]).await.0, StatusCode::OK);
+    let lock = t.state.write_lock.lock().await;
+    let (t2, c2, s2) = (t.clone(), b_cookie.clone(), share.clone());
+    let late = tokio::spawn(async move { t2.call(&c2, "POST", "/shares", Some(s2), &[]).await.0 });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!late.is_finished());
+    sqlx::query("DELETE FROM space_members WHERE user_id = ? AND space_id = ?").bind(&bob).bind(&a_priv).execute(&t.state.db).await.unwrap();
+    drop(lock);
+    assert_eq!(late.await.unwrap(), StatusCode::FORBIDDEN);
+    assert_eq!(links().await, 1);
+
+    // Konto gelöscht
+    assert_eq!(t.call(&a_cookie, "PUT", &member, Some(json!({"role": "editor"})), &[]).await.0, StatusCode::OK);
+    assert_eq!(t.call(&b_cookie, "POST", "/shares", Some(share), &[]).await.0, StatusCode::OK);
+    assert_eq!(links().await, 2);
+    let (s, _, r) = t.call(&a_cookie, "DELETE", &format!("/users/{bob}"), None, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(links().await, 1);
+}
+
 #[tokio::test]
 async fn automatische_titel_lernen_eigenes_muster() {
     let t = T::new().await;
@@ -425,6 +478,8 @@ async fn automatische_titel_lernen_eigenes_muster() {
     sqlx::query("UPDATE documents SET status = 'done', content = ?, doc_date = '2026-12-03', correspondent_id = ? WHERE id = ?")
         .bind(letter("Dezember", "03.12.2026")).bind(&cid).bind(&scan).execute(&t.state.db).await.unwrap();
 
+    // Titel sieht der Administrator nur in Bereichen, in denen er Mitglied ist
+    sqlx::query("INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'viewer')").bind(&u_priv).bind(&admin).execute(&t.state.db).await.unwrap();
     let (s, _, p) = t.call(&a_cookie, "GET", "/settings/titles/preview", None, &[]).await;
     assert_eq!(s, StatusCode::OK, "{p}");
     assert_eq!(p["total"], json!(1), "{p}");

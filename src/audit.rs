@@ -29,7 +29,8 @@ pub struct Entry {
     title: Option<String>,
 }
 
-/// Letzte 500 Einträge eines Bereichs – nur für Besitzer.
+/// Letzte Einträge eines Bereichs – nur für Besitzer. Die Grenze gilt je Person und getrennt für bloßes
+/// Ansehen: So kann niemand durch viele Zugriffe andere Einträge aus der Ansicht drängen.
 pub async fn list(State(state): State<AppState>, user: CurrentUser, Path(space): Path<String>) -> ApiResult<Json<Vec<Entry>>> {
     require_space(&state, &user, &space, Role::Owner).await?;
     let rows = sqlx::query_as(
@@ -38,7 +39,8 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser, Path(space):
          LEFT JOIN users u ON u.id = a.user_id
          LEFT JOIN documents d ON d.id = a.target AND d.space_id = a.space_id
          LEFT JOIN contracts c ON c.id = a.target AND c.space_id = a.space_id
-         WHERE a.space_id = ? ORDER BY a.id DESC LIMIT 500",
+         WHERE a.id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id, action = 'document.view' ORDER BY id DESC) AS n FROM audit_log WHERE space_id = ?) WHERE n <= 500)
+         ORDER BY a.id DESC",
     )
     .bind(&space)
     .fetch_all(&state.db)

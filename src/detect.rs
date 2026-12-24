@@ -3,6 +3,7 @@
 //! für deutsche Briefe, Rechnungen und Verträge passen. Läuft in Millisekunden.
 
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -23,6 +24,50 @@ const MAIL_PROVIDERS: &[&str] = &[
     "gmail", "googlemail", "gmx", "web", "t-online", "outlook", "hotmail", "live", "yahoo", "icloud", "me", "posteo", "mail", "freenet", "aol", "arcor", "online",
     "mailbox", "protonmail", "proton", "ionos", "google", "microsoft", "apple", "paypal", "bit", "linkedin", "facebook", "instagram", "youtube", "twitter", "x",
 ];
+
+/// Längste Zeile (Zeichen), die beim Erkennen angesehen wird – der Rest der Zeile zählt nicht
+const MAX_LINE: usize = 2000;
+/// Längster Text (Byte): darüber genügen Anfang und Ende, dort stehen Briefkopf und Fußzeile
+const MAX_TEXT: usize = 400_000;
+
+/// Text für die Erkennung begrenzen: Präparierte Dokumente mit einer einzigen Riesenzeile
+/// sollen die Regeln nicht minutenlang beschäftigen. Normale Briefe bleiben unverändert.
+pub fn bounded(text: &str) -> Cow<'_, str> {
+    let mut out = Cow::Borrowed(text);
+    if text.len() > MAX_TEXT {
+        let mut a = MAX_TEXT / 4 * 3;
+        while !text.is_char_boundary(a) {
+            a -= 1;
+        }
+        let mut b = text.len() - MAX_TEXT / 4;
+        while !text.is_char_boundary(b) {
+            b += 1;
+        }
+        out = Cow::Owned(format!("{}\n{}", &text[..a], &text[b..]));
+    }
+    if out.lines().any(|l| l.len() > MAX_LINE) {
+        let cut: Vec<&str> = out.lines().map(|l| l.char_indices().nth(MAX_LINE).map_or(l, |(i, _)| &l[..i])).collect();
+        out = Cow::Owned(cut.join("\n"));
+    }
+    out
+}
+
+/// Steht `prefix` (Groß-/Kleinschreibung egal) am Anfang von `s`? Dann die Länge in `s` in Byte.
+/// Nicht einfach `prefix.len()`: Manche Zeichen ändern beim Umwandeln ihre Länge („ẞ“, „İ“).
+pub fn prefix_len(s: &str, prefix: &str) -> Option<usize> {
+    let mut want = prefix.chars().flat_map(char::to_lowercase).peekable();
+    for (i, c) in s.char_indices() {
+        if want.peek().is_none() {
+            return Some(i);
+        }
+        for l in c.to_lowercase() {
+            if want.next() != Some(l) {
+                return None;
+            }
+        }
+    }
+    want.peek().is_none().then_some(s.len())
+}
 
 /// Zeile mit Kontodaten (nicht bloß ein Bankname): „Bankverbindung: Sparkasse … IBAN …“
 fn is_account_line(line: &str) -> bool {
@@ -139,7 +184,8 @@ fn name_suffix(line: &str) -> bool {
 /// Absender eines Dokuments, oder nichts, wenn er nicht sicher genug zu erkennen ist.
 /// `own` sind eigene Namen (Bereich, Nutzer), die nie als Absender gelten – das ist der Empfänger.
 pub fn sender(text: &str, own: &[String]) -> Option<String> {
-    let text = crate::ocrfix::clean(text);
+    let text = bounded(text);
+    let text = crate::ocrfix::clean(&text);
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if lines.is_empty() {
         return None;
@@ -213,7 +259,10 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
         let weight = if i < 25 || i + 15 >= lines.len() { 2 } else { 1 };
         for c in company_regex().captures_iter(line) {
             // Abgeschnittener Langname („… kraftfahrender Beamter Deutschlands a. G.“) ist kein Name
-            let before = line[..c.get(1).map_or(0, |g| g.start())].split_whitespace().last().unwrap_or("");
+            // (nur die letzten Zeichen ansehen – ohne Leerzeichen wäre „das Wort davor“ die ganze Zeile)
+            let before = line[..c.get(1).map_or(0, |g| g.start())].trim_end();
+            let from = before.char_indices().rev().nth(63).map_or(0, |(i, _)| i);
+            let before = before[from..].split_whitespace().last().unwrap_or("");
             if before.chars().count() >= 6 && before.chars().all(|c| c.is_lowercase() || c == '-') {
                 continue;
             }
@@ -283,28 +332,35 @@ pub fn sender(text: &str, own: &[String]) -> Option<String> {
 /// Musterstadt GmbH“, „Allianz Versicherung“ = „Allianz Versicherungs-AG“. Bewusst streng:
 /// Rechtsform und Satzzeichen zählen nicht, sonst höchstens zwei Buchstaben Unterschied am Ende.
 pub fn same_company(a: &str, b: &str) -> bool {
-    const FORMS: &[&str] = &["gmbh", "mbh", "ggmbh", "ag", "kg", "kgaa", "se", "ohg", "gbr", "ug", "ev", "eg", "co", "ltd", "limited", "inc", "llc", "haftungsbeschränkt"];
-    let squash = |s: &str| -> String {
-        // Akzente/Umlaute zählen nicht: die Texterkennung liest „Musterstädt“, „Telefönica“
-        s.to_lowercase()
-            .chars()
-            .map(|c| match c {
-                'ä' | 'á' | 'à' | 'â' => 'a',
-                'ö' | 'ó' | 'ò' | 'ô' => 'o',
-                'ü' | 'ú' | 'ù' | 'û' => 'u',
-                'é' | 'è' | 'ê' => 'e',
-                c => c,
-            })
-            .collect::<String>()
-            .replace("e. v.", "ev")
-            .replace("e.v.", "ev")
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty() && !FORMS.contains(w))
-            .collect::<String>()
-    };
-    let (a, b) = (squash(a), squash(b));
+    let (a, b) = (company_key(a), company_key(b));
     let (short, long) = if a.chars().count() <= b.chars().count() { (a, b) } else { (b, a) };
-    short.chars().count() >= 5 && long.starts_with(&short) && long.chars().count() - short.chars().count() <= 2
+    short.chars().count() >= COMPANY_MIN && long.starts_with(&short) && long.chars().count() - short.chars().count() <= COMPANY_TAIL
+}
+
+/// Kürzere Namen werden nie als „dieselbe Firma“ erkannt
+pub const COMPANY_MIN: usize = 5;
+/// So viele Buchstaben darf ein Name am Ende länger sein
+pub const COMPANY_TAIL: usize = 2;
+
+/// Firmenname auf das Vergleichbare reduziert (siehe [`same_company`])
+pub fn company_key(name: &str) -> String {
+    const FORMS: &[&str] = &["gmbh", "mbh", "ggmbh", "ag", "kg", "kgaa", "se", "ohg", "gbr", "ug", "ev", "eg", "co", "ltd", "limited", "inc", "llc", "haftungsbeschränkt"];
+    // Akzente/Umlaute zählen nicht: die Texterkennung liest „Musterstädt“, „Telefönica“
+    name.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ä' | 'á' | 'à' | 'â' => 'a',
+            'ö' | 'ó' | 'ò' | 'ô' => 'o',
+            'ü' | 'ú' | 'ù' | 'û' => 'u',
+            'é' | 'è' | 'ê' => 'e',
+            c => c,
+        })
+        .collect::<String>()
+        .replace("e. v.", "ev")
+        .replace("e.v.", "ev")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !FORMS.contains(w))
+        .collect::<String>()
 }
 
 #[test]
@@ -331,7 +387,8 @@ pub fn sender_address(text: &str, provider: &str) -> Option<String> {
         .split(|c: char| !c.is_alphanumeric() && c != '&')
         .find(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3)?
         .to_lowercase();
-    let text = crate::ocrfix::clean(text);
+    let text = bounded(text);
+    let text = crate::ocrfix::clean(&text);
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let pick = |parts: &[&str]| -> Option<String> {
         let s = parts.iter().position(|p| street.is_match(p))?;
@@ -408,6 +465,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn riesenzeilen_bremsen_nicht() {
+        let start = std::time::Instant::now();
+        assert_eq!(sender(&"1AG,".repeat(500_000), &[]), None);
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        // Normale Texte bleiben, wie sie sind; lange behalten Anfang und Ende
+        assert!(matches!(bounded("Rechnung\nText"), Cow::Borrowed(_)));
+        let long = format!("Kopf\n{}Fuß", "Zeile äöü\n".repeat(100_000));
+        let b = bounded(&long);
+        assert!(b.len() <= MAX_TEXT + 10 && b.starts_with("Kopf") && b.ends_with("Fuß"));
+    }
+
+    #[test]
+    fn laenge_im_original() {
+        assert_eq!(prefix_len("Akk GmbH", "A\u{212A}\u{212A}"), Some(3));
+        assert_eq!(prefix_len("GROẞ Versicherung", "groß"), Some("GROẞ".len()));
+        assert_eq!(prefix_len("Tel", "Telekom"), None);
+        assert_eq!(prefix_len("Telekom", "Telekom"), Some(7));
+    }
 
     #[test]
     fn senders() {

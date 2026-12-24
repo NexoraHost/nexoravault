@@ -12,6 +12,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::OnceLock,
+};
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct SpaceRow {
@@ -26,6 +30,8 @@ pub struct SpaceRow {
     auto_correspondents: bool,
     auto_types: bool,
     auto_paths: bool,
+    /// Von jemand anderem hinzugefügt – nie von selbst als Ziel vorschlagen
+    invited: bool,
 }
 
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Vec<SpaceRow>>> {
@@ -33,9 +39,9 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> ApiResult
         "SELECT s.id, s.name, m.role,
             (SELECT COUNT(*) FROM space_members x WHERE x.space_id = s.id) AS members,
             (SELECT COUNT(*) FROM documents d WHERE d.space_id = s.id) AS documents, s.mirror, s.mirror_template,
-            s.auto_tags, s.auto_correspondents, s.auto_types, s.auto_paths
+            s.auto_tags, s.auto_correspondents, s.auto_types, s.auto_paths, m.invited
          FROM spaces s JOIN space_members m ON m.space_id = s.id AND m.user_id = ?
-         ORDER BY s.created_at",
+         ORDER BY m.invited, s.created_at",
     )
     .bind(&user.id)
     .fetch_all(&state.db)
@@ -147,7 +153,13 @@ pub async fn delete(State(state): State<AppState>, user: CurrentUser, Path(id): 
     if count <= 1 {
         return Err(bad("Dein letzter Bereich kann nicht gelöscht werden"));
     }
-    sqlx::query("DELETE FROM spaces WHERE id = ?").bind(&id).execute(&state.db).await?;
+    {
+        let _write = state.write_lock.lock().await;
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        crate::sign::check_space_delete(&mut tx, &id).await?;
+        sqlx::query("DELETE FROM spaces WHERE id = ?").bind(&id).execute(&mut *tx).await?;
+        tx.commit().await?;
+    }
     crate::documents::unindex_orphans(&state.db).await?;
     crate::storage::collect_garbage(&state).await;
     crate::audit::log(&state.db, Some(&user.id), None, "space.delete", &id, "").await;
@@ -181,46 +193,102 @@ pub struct MemberBody {
 
 /// Mitglied hinzufügen oder Rolle ändern (nur Besitzer).
 pub async fn set_member(State(state): State<AppState>, user: CurrentUser, Path((id, member)): Path<(String, String)>, Json(b): Json<MemberBody>) -> ApiResult<Json<Value>> {
-    require_space(&state, &user, &id, Role::Owner).await?;
     let role = Role::parse(&b.role).ok_or_else(|| bad("Unbekannte Rolle"))?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND disabled = 0)").bind(&member).fetch_one(&state.db).await?;
+    // Rechte prüfen und schreiben in einem Schritt: Wer gerade entfernt wird, kann sich nicht
+    // mit einer gleichzeitigen Anfrage wieder eintragen
+    let _write = state.write_lock.lock().await;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    match member_role(&mut tx, &id, &user.id).await? {
+        None => return Err(ApiError::NotFound),
+        Some(r) if r != Role::Owner => return Err(ApiError::Forbidden),
+        _ => {}
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND disabled = 0)").bind(&member).fetch_one(&mut *tx).await?;
     if !exists {
         return Err(ApiError::NotFound);
     }
     if member == user.id && role != Role::Owner {
-        ensure_other_owner(&state, &id, &user.id).await?;
+        ensure_other_owner(&mut tx, &id, &user.id).await?;
     }
-    sqlx::query("INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT (space_id, user_id) DO UPDATE SET role = excluded.role")
+    if member_role(&mut tx, &id, &member).await?.is_none() {
+        drop_private_copies(&mut tx, &id).await?;
+    }
+    sqlx::query("INSERT INTO space_members (space_id, user_id, role, invited) VALUES (?, ?, ?, 1) ON CONFLICT (space_id, user_id) DO UPDATE SET role = excluded.role")
         .bind(&id)
         .bind(&member)
         .bind(role.as_str())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-    crate::audit::log(&state.db, Some(&user.id), Some(&id), "member.set", &member, role.as_str()).await;
+    // Wer nur noch ansehen darf, darf auch nichts mehr teilen: angelegte Links enden (wie beim Entfernen)
+    let links = if role == Role::Viewer {
+        sqlx::query("DELETE FROM share_links WHERE space_id = ? AND created_by = ?").bind(&id).bind(&member).execute(&mut *tx).await?.rows_affected()
+    } else {
+        0
+    };
+    tx.commit().await?;
+    drop(_write);
+    crate::matching::forget(&id);
+    let detail = if links > 0 { format!("{}, {links} Teilen-Link(s) beendet", role.as_str()) } else { role.as_str().to_string() };
+    crate::audit::log(&state.db, Some(&user.id), Some(&id), "member.set", &member, &detail).await;
     Ok(Json(json!({"ok": true})))
 }
 
-async fn ensure_other_owner(state: &AppState, space: &str, user: &str) -> ApiResult<()> {
-    let others: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner' AND user_id <> ?").bind(space).bind(user).fetch_one(&state.db).await?;
+async fn member_role(c: &mut sqlx::SqliteConnection, space: &str, user: &str) -> ApiResult<Option<Role>> {
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM space_members WHERE space_id = ? AND user_id = ?").bind(space).bind(user).fetch_optional(c).await?;
+    Ok(role.as_deref().and_then(Role::parse))
+}
+
+async fn ensure_other_owner(c: &mut sqlx::SqliteConnection, space: &str, user: &str) -> ApiResult<()> {
+    let others: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner' AND user_id <> ?").bind(space).bind(user).fetch_one(c).await?;
     if others == 0 {
         return Err(bad("Ein Bereich braucht mindestens einen Besitzer"));
     }
     Ok(())
 }
 
-/// Mitglied entfernen (Besitzer) oder selbst austreten (jeder).
+/// Bevor die zweite Person dazukommt: Tags entfernen, die nur aus anderen eigenen Bereichen
+/// hierher kopiert wurden und die hier nichts benutzt. Sonst sähe sie private Namen samt
+/// Suchwörtern. Gleiche Regel wie in Migration 0017: Das Original dort ist älter.
+async fn drop_private_copies(c: &mut sqlx::SqliteConnection, space: &str) -> ApiResult<()> {
+    sqlx::query(
+        "DELETE FROM tags WHERE id IN (
+            SELECT t.id FROM tags t
+            WHERE t.space_id = ?1 AND t.is_inbox = 0
+              AND (SELECT COUNT(*) FROM space_members x WHERE x.space_id = ?1) = 1
+              AND NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.tag_id = t.id)
+              AND NOT EXISTS (SELECT 1 FROM mail_rules r WHERE (',' || r.tag_ids || ',') LIKE ('%,' || t.id || ',%'))
+              AND EXISTS (
+                  SELECT 1 FROM space_members m1
+                  JOIN space_members m2 ON m2.user_id = m1.user_id AND m2.role = 'owner' AND m2.space_id <> ?1
+                  JOIN tags o ON o.space_id = m2.space_id
+                  WHERE m1.space_id = ?1 AND o.name = t.name COLLATE NOCASE AND o.rowid < t.rowid
+              ))",
+    )
+    .bind(space)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// Mitglied entfernen (Besitzer) oder selbst austreten (jeder). Teilen-Links, die das Mitglied
+/// in diesem Bereich angelegt hat, gelten danach nicht mehr – es kennt die Adressen ja noch.
 pub async fn remove_member(State(state): State<AppState>, user: CurrentUser, Path((id, member)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-    let my_role = require_space(&state, &user, &id, Role::Viewer).await?;
+    let _write = state.write_lock.lock().await;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let my_role = member_role(&mut tx, &id, &user.id).await?.ok_or(ApiError::NotFound)?;
     if member != user.id && my_role != Role::Owner {
         return Err(ApiError::Forbidden);
     }
-    let role: Option<String> = sqlx::query_scalar("SELECT role FROM space_members WHERE space_id = ? AND user_id = ?").bind(&id).bind(&member).fetch_optional(&state.db).await?;
-    if role.as_deref() == Some("owner") {
-        ensure_other_owner(&state, &id, &member).await?;
+    if member_role(&mut tx, &id, &member).await? == Some(Role::Owner) {
+        ensure_other_owner(&mut tx, &id, &member).await?;
     }
-    sqlx::query("DELETE FROM space_members WHERE space_id = ? AND user_id = ?").bind(&id).bind(&member).execute(&state.db).await?;
-    crate::audit::log(&state.db, Some(&user.id), Some(&id), "member.remove", &member, "").await;
-    Ok(Json(json!({"ok": true})))
+    sqlx::query("DELETE FROM space_members WHERE space_id = ? AND user_id = ?").bind(&id).bind(&member).execute(&mut *tx).await?;
+    let links = sqlx::query("DELETE FROM share_links WHERE space_id = ? AND created_by = ?").bind(&id).bind(&member).execute(&mut *tx).await?.rows_affected();
+    tx.commit().await?;
+    drop(_write);
+    let detail = if links > 0 { format!("{links} Teilen-Link(s) beendet") } else { String::new() };
+    crate::audit::log(&state.db, Some(&user.id), Some(&id), "member.remove", &member, &detail).await;
+    Ok(Json(json!({"ok": true, "links_removed": links})))
 }
 
 // ---------- Tags gelten in allen eigenen Bereichen ----------
@@ -276,16 +344,19 @@ async fn tag_def(db: &sqlx::SqlitePool, meta: Meta, id: &str) -> ApiResult<Optio
 /// Tag (nach dem Anlegen oder Ändern) in die anderen eigenen Bereiche übertragen.
 /// `old_name`: bisheriger Name, falls umbenannt wurde.
 pub async fn sync_tag(db: &sqlx::SqlitePool, user: &str, space: &str, tag_id: &str, old_name: Option<&str>) -> ApiResult<()> {
-    sync_meta(db, user, space, Meta::Tags, tag_id, old_name).await
+    sync_meta(db, user, space, Meta::Tags, tag_id, old_name).await?;
+    Ok(())
 }
 
-/// Tag oder Absender in die anderen eigenen Bereiche übertragen.
-pub async fn sync_meta(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Meta, item: &str, old_name: Option<&str>) -> ApiResult<()> {
+/// Tag oder Absender in die anderen eigenen Bereiche übertragen. Liefert die Dokumente, die
+/// dadurch einen neuen Namen im Suchindex brauchen (siehe [`reindex_later`]).
+async fn sync_meta(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Meta, item: &str, old_name: Option<&str>) -> ApiResult<Vec<String>> {
+    let mut renamed = Vec::new();
     if !shared(meta) {
-        return Ok(());
+        return Ok(renamed);
     }
     let table = meta.table();
-    let Some(def) = tag_def(db, meta, item).await? else { return Ok(()) };
+    let Some(def) = tag_def(db, meta, item).await? else { return Ok(renamed) };
     for other in tag_siblings(db, user, space).await? {
         let find = |name: String| {
             let other = other.clone();
@@ -305,10 +376,14 @@ pub async fn sync_meta(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Met
                     .fetch_one(db)
                     .await?;
                 if !clash {
-                    sqlx::query(&format!("UPDATE {table} SET name = ? WHERE id = ?")).bind(&def.name).bind(&id).execute(db).await?;
+                    let changed = sqlx::query(&format!("UPDATE {table} SET name = ?1 WHERE id = ?2 AND name <> ?1")).bind(&def.name).bind(&id).execute(db).await?.rows_affected();
+                    if changed > 0 {
+                        renamed.extend(docs_with(db, meta, &id).await?);
+                    }
                 }
                 id
             }
+            None if is_full(db, &other, meta).await? => continue,
             None => insert_row(db, &other, meta, &def.name, Some(&def.color)).await?.0,
         };
         if let Meta::Tags = meta {
@@ -322,19 +397,88 @@ pub async fn sync_meta(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Met
             .execute(db)
             .await?;
         crate::matching::forget(&other);
-        if old_name.is_some() {
-            crate::documents::reindex_space(db, Some(&other)).await?;
-        }
     }
-    Ok(())
+    Ok(renamed)
 }
 
-/// Gleichnamige Tags bzw. Absender in den anderen eigenen Bereichen löschen.
-async fn sync_tag_delete(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Meta, name: &str) -> ApiResult<()> {
+/// Gleichnamige Tags bzw. Absender in den anderen eigenen Bereichen löschen. Liefert die
+/// Dokumente, die sie hatten.
+async fn sync_tag_delete(db: &sqlx::SqlitePool, user: &str, space: &str, meta: Meta, name: &str) -> ApiResult<Vec<String>> {
+    let mut docs = Vec::new();
     for other in tag_siblings(db, user, space).await? {
+        let ids: Vec<String> = sqlx::query_scalar(&format!("SELECT id FROM {} WHERE space_id = ? AND name = ? COLLATE NOCASE", meta.table())).bind(&other).bind(name).fetch_all(db).await?;
+        for id in &ids {
+            docs.extend(docs_with(db, meta, id).await?);
+        }
         sqlx::query(&format!("DELETE FROM {} WHERE space_id = ? AND name = ? COLLATE NOCASE", meta.table())).bind(&other).bind(name).execute(db).await?;
         crate::matching::forget(&other);
-        crate::documents::reindex_space(db, Some(&other)).await?;
+    }
+    Ok(docs)
+}
+
+/// Dokumente, in deren Suchindex der Name dieses Eintrags steht (Speicherpfade stehen dort nicht)
+async fn docs_with(db: &sqlx::SqlitePool, meta: Meta, item: &str) -> ApiResult<Vec<String>> {
+    let sql = match meta {
+        Meta::Tags => "SELECT document_id FROM document_tags WHERE tag_id = ?",
+        Meta::Correspondents => "SELECT id FROM documents WHERE correspondent_id = ?",
+        Meta::Types => "SELECT id FROM documents WHERE doc_type_id = ?",
+        Meta::Paths => return Ok(Vec::new()),
+    };
+    Ok(sqlx::query_scalar(sql).bind(item).fetch_all(db).await?)
+}
+
+/// Dokumente, deren Suchindex noch aufzufrischen ist, je Installation (Datenverzeichnis)
+fn stale() -> &'static std::sync::Mutex<HashMap<std::path::PathBuf, BTreeSet<String>>> {
+    static S: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, BTreeSet<String>>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Suchindex dieser Dokumente im Hintergrund auffrischen: ein Durchlauf für alle, in kleinen
+/// Häppchen, damit andere dazwischen schreiben können. Mehrfach gemeldete Dokumente zählen
+/// einmal. Wartet kurz mit, damit die Suche bei wenigen Dokumenten sofort stimmt.
+async fn reindex_later(state: &AppState, docs: Vec<String>) {
+    if docs.is_empty() {
+        return;
+    }
+    let dir = state.cfg.data_dir.clone();
+    stale().lock().unwrap_or_else(|e| e.into_inner()).entry(dir.clone()).or_default().extend(docs);
+    let state = state.clone();
+    let run = tokio::spawn(async move {
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one = ONE.lock().await;
+        loop {
+            let batch: Vec<String> = {
+                let mut all = stale().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(set) = all.get_mut(&dir) else { return };
+                let batch: Vec<String> = std::iter::from_fn(|| set.pop_first()).take(20).collect();
+                if set.is_empty() {
+                    all.remove(&dir);
+                }
+                batch
+            };
+            if let Err(e) = reindex_batch(&state, &batch).await {
+                tracing::warn!("Suchindex auffrischen: {e:?}");
+            }
+        }
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
+}
+
+async fn reindex_batch(state: &AppState, docs: &[String]) -> ApiResult<()> {
+    let mut rest = docs;
+    while !rest.is_empty() {
+        let _write = state.write_lock.lock().await;
+        let start = std::time::Instant::now();
+        let mut tx = state.db.begin().await?;
+        // Lange Texte: nach einer halben Sekunde die anderen vorlassen
+        while let Some((id, more)) = rest.split_first() {
+            crate::documents::reindex_conn(&mut tx, id).await?;
+            rest = more;
+            if start.elapsed().as_millis() > 500 {
+                break;
+            }
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -351,6 +495,9 @@ async fn copy_tags_into(db: &sqlx::SqlitePool, user: &str, space: &str) -> ApiRe
     .fetch_all(db)
     .await?;
     for d in defs {
+        if is_full(db, space, Meta::Tags).await? {
+            break;
+        }
         let (id, created) = insert_row(db, space, Meta::Tags, &d.name, Some(&d.color)).await?;
         if created {
             sqlx::query("UPDATE tags SET match_algo = ?, match_text = ?, match_insensitive = ?, is_inbox = ? WHERE id = ?")
@@ -508,20 +655,30 @@ pub async fn insert_meta(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &
     Ok(insert_meta_new(db, space, meta, name, color).await?.0)
 }
 
-/// Wie [`insert_meta`], sagt zusätzlich, ob der Eintrag neu ist. Neue Tags und Absender
-/// (auch automatisch erkannte) kommen in alle anderen Bereiche derselben Besitzerin.
+/// Wie [`insert_meta`], sagt zusätzlich, ob der Eintrag neu ist. Legt nur in diesem Bereich an:
+/// In die anderen eigenen Bereiche überträgt [`sync_tag`] – mit der Person, die gerade handelt.
 pub async fn insert_meta_new(db: &sqlx::SqlitePool, space: &str, meta: Meta, name: &str, color: Option<&str>) -> ApiResult<(String, bool)> {
-    let (id, created) = insert_row(db, space, meta, name, color).await?;
-    if created && shared(meta) {
-        let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM space_members WHERE space_id = ? AND role = 'owner' LIMIT 1").bind(space).fetch_optional(db).await?;
-        if let Some(owner) = owner {
-            for other in tag_siblings(db, &owner, space).await? {
-                insert_row(db, &other, meta, name, color).await?;
-                crate::matching::forget(&other);
-            }
-        }
+    if is_full(db, space, meta).await? {
+        // Vorhandenes weiter finden, nur nichts Neues mehr
+        let existing: Option<String> = sqlx::query_scalar(&format!("SELECT id FROM {} WHERE space_id = ? AND name = ? COLLATE NOCASE ORDER BY name = ? DESC LIMIT 1", meta.table())).bind(space).bind(name).bind(name).fetch_optional(db).await?;
+        return existing.map(|id| (id, false)).ok_or_else(|| bad(format!("In diesem Bereich gibt es schon {} Einträge dieser Art – mehr gehen nicht. Lösche zuerst welche, die du nicht mehr brauchst.", crate::matching::MAX_ENTRIES)));
     }
-    Ok((id, created))
+    insert_row(db, space, meta, name, color).await
+}
+
+/// Obergrenze erreicht? Jeder Eintrag wird mit jedem neuen Dokument verglichen.
+async fn is_full(db: &sqlx::SqlitePool, space: &str, meta: Meta) -> ApiResult<bool> {
+    let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {} WHERE space_id = ?", meta.table())).bind(space).fetch_one(db).await?;
+    Ok(n >= crate::matching::MAX_ENTRIES)
+}
+
+/// Tag beim Verschieben eines Dokuments im Zielbereich anlegen (und in den eigenen anderen)
+pub async fn insert_tag_by(db: &sqlx::SqlitePool, user: &str, space: &str, name: &str, color: &str) -> ApiResult<String> {
+    let (id, created) = insert_meta_new(db, space, Meta::Tags, name, Some(color)).await?;
+    if created {
+        sync_tag(db, user, space, &id, None).await?;
+    }
+    Ok(id)
 }
 
 /// Nur in diesem einen Bereich anlegen (ohne Abgleich).
@@ -593,9 +750,13 @@ pub async fn meta_update(
     if let Some(p) = path {
         sqlx::query("UPDATE storage_paths SET path = ? WHERE id = ?").bind(p).bind(&item).execute(&state.db).await?;
     }
-    sync_meta(&state.db, &user.id, &id, meta, &item, old_name.as_deref()).await?;
+    let mut docs = sync_meta(&state.db, &user.id, &id, meta, &item, old_name.as_deref()).await?;
     crate::matching::forget(&id);
-    crate::documents::reindex_space(&state.db, Some(&id)).await?;
+    // Der Suchindex enthält nur den Namen – Farbe und Regel ändern daran nichts
+    if old_name.as_deref() != Some(name.as_str()) {
+        docs.extend(docs_with(&state.db, meta, &item).await?);
+    }
+    reindex_later(&state, docs).await;
     crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
 }
@@ -604,12 +765,14 @@ pub async fn meta_delete(State(state): State<AppState>, user: CurrentUser, Path(
     require_space(&state, &user, &id, Role::Editor).await?;
     let meta = Meta::from_path(&kind)?;
     let name: Option<String> = sqlx::query_scalar(&format!("SELECT name FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).fetch_optional(&state.db).await?;
+    let Some(name) = name else { return Ok(Json(json!({"ok": true}))) };
+    let mut docs = docs_with(&state.db, meta, &item).await?;
     sqlx::query(&format!("DELETE FROM {} WHERE id = ? AND space_id = ?", meta.table())).bind(&item).bind(&id).execute(&state.db).await?;
-    if let (true, Some(name)) = (shared(meta), name) {
-        sync_tag_delete(&state.db, &user.id, &id, meta, &name).await?;
+    if shared(meta) {
+        docs.extend(sync_tag_delete(&state.db, &user.id, &id, meta, &name).await?);
     }
     crate::matching::forget(&id);
-    crate::documents::reindex_space(&state.db, Some(&id)).await?;
+    reindex_later(&state, docs).await;
     crate::mirror::touch(&state);
     Ok(Json(json!({"ok": true})))
 }
@@ -625,8 +788,294 @@ pub struct RuleTest {
 pub async fn meta_test(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>, Json(b): Json<RuleTest>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &id, Role::Viewer).await?;
     crate::matching::validate(&b.rule.match_algo, &b.rule.match_text).map_err(bad)?;
+    // Ein Hintergrund-Thread lässt sich nicht abbrechen: höchstens zwei Tests gleichzeitig und
+    // einer je Person. Beides gilt, bis er wirklich fertig ist.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let mine = TestSlot::take(&user.id).ok_or_else(|| ApiError::Conflict("Der letzte Test läuft noch – bitte warte einen Moment.".into()))?;
+    let permit = SLOTS.acquire().await.map_err(anyhow::Error::from)?;
+    let max = if b.rule.match_algo == "regex" { 20_000 } else { 200_000 };
     let rule = crate::matching::Rule { id: String::new(), name: String::new(), algo: b.rule.match_algo, text: b.rule.match_text, insensitive: b.rule.match_insensitive };
-    let text: String = b.text.chars().take(200_000).collect();
-    let hit = tokio::task::spawn_blocking(move || crate::matching::matches(&rule, &text, &crate::matching::normalize(&text))).await.map_err(anyhow::Error::from)?;
+    let text: String = b.text.chars().take(max).collect();
+    let hit = tokio::task::spawn_blocking(move || {
+        let _held = (permit, mine);
+        crate::matching::matches(&rule, &text, &crate::matching::normalize(&text))
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
     Ok(Json(json!({"match": hit})))
+}
+
+/// Laufender Regel-Test einer Person; gibt den Platz beim Verwerfen frei
+struct TestSlot(String);
+
+impl TestSlot {
+    fn busy() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+        static BUSY: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+        BUSY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn take(user: &str) -> Option<Self> {
+        Self::busy().insert(user.to_string()).then(|| Self(user.to_string()))
+    }
+}
+
+impl Drop for TestSlot {
+    fn drop(&mut self) {
+        Self::busy().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Config;
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{header, Request, StatusCode},
+    };
+    use std::{net::SocketAddr, sync::Arc};
+    use tower::ServiceExt;
+
+    struct T {
+        state: AppState,
+        _dir: tempfile::TempDir,
+    }
+
+    struct U {
+        id: String,
+        cookie: String,
+        space: String,
+    }
+
+    impl T {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = Config {
+                listen: "127.0.0.1:0".into(),
+                data_dir: dir.path().join("data"),
+                key_file: dir.path().join("key"),
+                public_url: "http://127.0.0.1".into(),
+                secure_cookie: false,
+                max_upload_bytes: 10 * 1024 * 1024,
+                trust_proxy: None,
+                ocr_languages: "deu".into(),
+                encryption: Some(false),
+                mirror_dir: dir.path().join("ablage"),
+            };
+            std::fs::create_dir_all(&cfg.data_dir).unwrap();
+            let vault = crate::crypto::Vault::load_or_create(&cfg.key_file).unwrap().with_mode(crate::crypto::FileMode::Plain);
+            let db = crate::db::open(&cfg.data_dir.join("nexoravault.db"), &vault, false).await.unwrap();
+            sqlx::migrate!("./migrations").run(&db).await.unwrap();
+            let state = AppState {
+                db,
+                cfg: Arc::new(cfg),
+                vault,
+                worker: Default::default(),
+                login_attempts: Default::default(),
+                write_lock: Default::default(),
+                mirror: Default::default(),
+                mail_wake: Default::default(),
+            };
+            T { state, _dir: dir }
+        }
+
+        async fn user(&self, name: &str, admin: bool) -> U {
+            let id = crate::auth::create_user(&self.state, name, "", "Testpasswort123!", admin).await.unwrap();
+            let set = crate::auth::start_session(&self.state, &id, "127.0.0.1", "test").await.unwrap();
+            let space = sqlx::query_scalar("SELECT space_id FROM space_members WHERE user_id = ?").bind(&id).fetch_one(&self.state.db).await.unwrap();
+            U { id, cookie: set.split(';').next().unwrap().to_string(), space }
+        }
+
+        async fn call(&self, u: &U, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(format!("/api{path}"))
+                .header("x-nv-request", "1")
+                .header(header::COOKIE, &u.cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) })
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+            let res = crate::router(self.state.clone()).oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 10 * 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        }
+
+        async fn ok(&self, u: &U, method: &str, path: &str, body: Value) -> Value {
+            let (s, v) = self.call(u, method, path, body).await;
+            assert_eq!(s, StatusCode::OK, "{method} {path}: {v}");
+            v
+        }
+
+        async fn space(&self, u: &U, name: &str) -> String {
+            self.ok(u, "POST", "/spaces", json!({"name": name})).await["id"].as_str().unwrap().to_string()
+        }
+
+        async fn doc(&self, u: &U, space: &str, name: &str, text: &str) -> String {
+            crate::documents::ingest(&self.state, space, Some(&u.id), name, text.as_bytes().to_vec(), crate::documents::NewDoc { source: "upload", ..Default::default() }).await.unwrap();
+            sqlx::query_scalar("SELECT id FROM documents WHERE space_id = ? ORDER BY rowid DESC LIMIT 1").bind(space).fetch_one(&self.state.db).await.unwrap()
+        }
+
+        async fn count(&self, sql: &str, bind: &str) -> i64 {
+            sqlx::query_scalar(sql).bind(bind).fetch_one(&self.state.db).await.unwrap()
+        }
+    }
+
+    /// Ungefragt eingetragene Bereiche sind gekennzeichnet und stehen hinter den eigenen
+    #[tokio::test]
+    async fn fremder_bereich_ist_nie_der_erste() {
+        let t = T::new().await;
+        let mallory = t.user("mallory", false).await;
+        let trap = t.space(&mallory, "Privat").await;
+        let alice = t.user("alice", false).await;
+        t.ok(&mallory, "PUT", &format!("/spaces/{trap}/members/{}", alice.id), json!({"role": "owner"})).await;
+        let list = t.ok(&alice, "GET", "/spaces", Value::Null).await;
+        assert_eq!(list[0]["id"], json!(alice.space));
+        assert_eq!(list[0]["invited"], json!(false));
+        assert_eq!(list[1]["id"], json!(trap));
+        assert_eq!(list[1]["invited"], json!(true));
+        // Rolle ändern ändert daran nichts – weder beim Eingeladenen noch bei sich selbst
+        t.ok(&mallory, "PUT", &format!("/spaces/{trap}/members/{}", alice.id), json!({"role": "editor"})).await;
+        t.ok(&mallory, "PUT", &format!("/spaces/{trap}/members/{}", mallory.id), json!({"role": "owner"})).await;
+        assert_eq!(t.ok(&alice, "GET", "/spaces", Value::Null).await[1]["invited"], json!(true));
+        assert!(t.ok(&mallory, "GET", "/spaces", Value::Null).await.as_array().unwrap().iter().all(|s| s["invited"] == json!(false)));
+        // Der letzte Besitzer bleibt
+        assert_eq!(t.call(&mallory, "DELETE", &format!("/spaces/{trap}/members/{}", mallory.id), Value::Null).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(t.call(&alice, "DELETE", &format!("/spaces/{trap}/members/{}", mallory.id), Value::Null).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn entfernen_beendet_nur_die_eigenen_links() {
+        let t = T::new().await;
+        let (alice, bob) = (t.user("alice", false).await, t.user("bob", false).await);
+        let shared = t.space(&alice, "Familie").await;
+        t.ok(&alice, "PUT", &format!("/spaces/{shared}/members/{}", bob.id), json!({"role": "editor"})).await;
+        let doc = t.doc(&alice, &shared, "a.txt", "Gemeinsames Dokument").await;
+        let own = t.doc(&bob, &bob.space, "b.txt", "Bobs Dokument").await;
+        t.ok(&alice, "POST", "/shares", json!({"document_ids": [doc], "days": 7})).await;
+        t.ok(&bob, "POST", "/shares", json!({"document_ids": [doc], "days": 7})).await;
+        t.ok(&bob, "POST", "/shares", json!({"document_ids": [own], "days": 7})).await;
+        let r = t.ok(&alice, "DELETE", &format!("/spaces/{shared}/members/{}", bob.id), Value::Null).await;
+        assert_eq!(r["links_removed"], json!(1));
+        assert_eq!(t.count("SELECT COUNT(*) FROM share_links WHERE created_by = ?", &bob.id).await, 1);
+        assert_eq!(t.count("SELECT COUNT(*) FROM share_links WHERE created_by = ?", &alice.id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn kopierte_private_tags_gehen_vor_dem_teilen() {
+        let t = T::new().await;
+        let (alice, bob) = (t.user("alice", false).await, t.user("bob", false).await);
+        t.ok(&alice, "POST", &format!("/spaces/{}/tags", alice.space), json!({"name": "Schulden", "match_algo": "any", "match_text": "Inkasso"})).await;
+        t.ok(&alice, "POST", &format!("/spaces/{}/tags", alice.space), json!({"name": "Benutzt"})).await;
+        let club = t.space(&alice, "Verein").await;
+        t.ok(&alice, "POST", &format!("/spaces/{club}/tags"), json!({"name": "Protokoll"})).await;
+        let doc = t.doc(&alice, &club, "a.txt", "Protokoll der Sitzung").await;
+        sqlx::query("INSERT INTO document_tags (document_id, tag_id) SELECT ?, id FROM tags WHERE space_id = ? AND name = 'Benutzt'").bind(&doc).bind(&club).execute(&t.state.db).await.unwrap();
+        assert_eq!(t.count("SELECT COUNT(*) FROM tags WHERE space_id = ? AND name = 'Schulden'", &club).await, 1);
+        t.ok(&alice, "PUT", &format!("/spaces/{club}/members/{}", bob.id), json!({"role": "viewer"})).await;
+        assert_eq!(t.count("SELECT COUNT(*) FROM tags WHERE space_id = ? AND name = 'Schulden'", &club).await, 0);
+        assert_eq!(t.count("SELECT COUNT(*) FROM tags WHERE space_id = ? AND name IN ('Benutzt', 'Protokoll')", &club).await, 2);
+        // Das Original bleibt
+        assert_eq!(t.count("SELECT COUNT(*) FROM tags WHERE space_id = ? AND name = 'Schulden'", &alice.space).await, 1);
+    }
+
+    /// Anlegen ohne handelnde Person (Import, Erkennung) bleibt im Bereich
+    #[tokio::test]
+    async fn anlegen_wirkt_nur_im_bereich() {
+        let t = T::new().await;
+        let alice = t.user("alice", false).await;
+        let second = t.space(&alice, "Zweiter").await;
+        let (id, new) = insert_meta_new(&t.state.db, &alice.space, Meta::Tags, "Fremd", None).await.unwrap();
+        assert!(new);
+        assert_eq!(t.count("SELECT COUNT(*) FROM tags WHERE space_id = ? AND name = 'Fremd'", &second).await, 0);
+        sync_tag(&t.state.db, &alice.id, &alice.space, &id, None).await.unwrap();
+        assert_eq!(t.count("SELECT COUNT(*) FROM tags WHERE space_id = ? AND name = 'Fremd'", &second).await, 1);
+    }
+
+    #[tokio::test]
+    async fn umbenennen_und_loeschen_frischen_die_suche_auf() {
+        let t = T::new().await;
+        let alice = t.user("alice", false).await;
+        let tag = t.ok(&alice, "POST", &format!("/spaces/{}/tags", alice.space), json!({"name": "Altname"})).await["id"].as_str().unwrap().to_string();
+        let doc = t.doc(&alice, &alice.space, "a.txt", "Irgendein Text").await;
+        sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES (?, ?)").bind(&doc).bind(&tag).execute(&t.state.db).await.unwrap();
+        let found = |q: &'static str| {
+            let (t, alice) = (&t, &alice);
+            async move { t.ok(alice, "GET", &format!("/documents?q={q}"), Value::Null).await["total"].as_i64().unwrap() }
+        };
+        t.ok(&alice, "PUT", &format!("/spaces/{}/tags/{tag}", alice.space), json!({"name": "Neuname"})).await;
+        assert_eq!((found("Neuname").await, found("Altname").await), (1, 0));
+        t.ok(&alice, "DELETE", &format!("/spaces/{}/tags/{tag}", alice.space), Value::Null).await;
+        assert_eq!(found("Neuname").await, 0);
+    }
+
+    #[tokio::test]
+    async fn hinweise_nur_im_eigenen_bereich_wegklicken() {
+        let t = T::new().await;
+        let (alice, mallory) = (t.user("alice", false).await, t.user("mallory", false).await);
+        let doc = t.doc(&alice, &alice.space, "a.txt", "Rechnung").await;
+        let (corr, _) = insert_meta_new(&t.state.db, &alice.space, Meta::Correspondents, "Telekom", None).await.unwrap();
+        for key in [format!("price:{doc}"), format!("missing:{corr}:x:2026-01-01")] {
+            assert_eq!(t.call(&mallory, "POST", "/notices/dismiss", json!({"key": key, "space_id": mallory.space})).await.0, StatusCode::NOT_FOUND, "{key}");
+            t.ok(&alice, "POST", "/notices/dismiss", json!({"key": key, "space_id": alice.space})).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn auslastung_nur_fuer_administratoren() {
+        let t = T::new().await;
+        let (admin, bob) = (t.user("admin", true).await, t.user("bob", false).await);
+        let f = t.ok(&bob, "GET", "/settings/features", Value::Null).await;
+        assert!(f["features"].is_object() && f["machine"].is_null() && f["ocr"].is_null(), "{f}");
+        // Zahlen: nur aus den eigenen Bereichen
+        let doc = t.doc(&admin, &admin.space, "a.txt", "Text").await;
+        sqlx::query("UPDATE documents SET status = 'done', mime = 'application/pdf' WHERE id = ?").bind(&doc).execute(&t.state.db).await.unwrap();
+        assert_eq!(t.ok(&bob, "GET", "/settings/features", Value::Null).await["reread"]["total"], json!(0));
+        let f = t.ok(&admin, "GET", "/settings/features", Value::Null).await;
+        assert!(f["machine"].is_object() && f["reread"]["total"] == json!(1), "{f}");
+    }
+
+    #[test]
+    fn ein_test_je_person() {
+        let a = TestSlot::take("a").unwrap();
+        assert!(TestSlot::take("a").is_none());
+        assert!(TestSlot::take("b").is_some());
+        drop(a);
+        assert!(TestSlot::take("a").is_some());
+    }
+
+    #[test]
+    fn datum_ist_genau_zehn_zeichen() {
+        assert!(crate::documents::valid_date("2026-02-28"));
+        for d in ["", "2026-02-30", "2026-2-3", " 2026-02-28", "+12026-02-28", "2026-02-2 ", "0000000002026-02-28"] {
+            assert!(!crate::documents::valid_date(d), "{d}");
+        }
+    }
+
+    /// Migration 0031 auf Daten einer älteren Version
+    #[tokio::test]
+    async fn migration_kennzeichnet_eingeladene() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let all = sqlx::migrate!("./migrations");
+        for m in all.iter().filter(|m| m.version < 31) {
+            sqlx::raw_sql(&m.sql).execute(&db).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES ('a', 'a', '', ''), ('m', 'm', '', '');
+             INSERT INTO spaces (id, name, created_at) VALUES ('pa', 'x', ''), ('s', 's', ''), ('trap', 't', '');
+             INSERT INTO space_members (space_id, user_id, role) VALUES ('pa', 'a', 'owner'), ('s', 'm', 'owner'), ('s', 'a', 'editor'), ('trap', 'a', 'owner');
+             INSERT INTO audit_log (at, user_id, space_id, action, target) VALUES ('', 'm', 'trap', 'member.set', 'a');
+             INSERT INTO deadlines (id, space_id, title, kind, due_date, created_at) VALUES ('d', 'pa', 't', 'other', '   2026-01-02', '');
+             INSERT INTO notices_dismissed (key, space_id, at) VALUES ('price:x', 'pa', '');",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(&all.iter().find(|m| m.version == 31).unwrap().sql).execute(&db).await.unwrap();
+        let invited: Vec<(String, String)> = sqlx::query_as("SELECT space_id, user_id FROM space_members WHERE invited = 1 ORDER BY space_id").fetch_all(&db).await.unwrap();
+        assert_eq!(invited, [("s".to_string(), "a".to_string()), ("trap".to_string(), "a".to_string())]);
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT due_date FROM deadlines").fetch_one(&db).await.unwrap(), "2026-01-02");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM notices_dismissed").fetch_one(&db).await.unwrap(), 1);
+    }
 }

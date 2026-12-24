@@ -22,7 +22,7 @@ export function statusText(c: Contract): { text: string; tone: 'ok' | 'warn' | '
 }
 
 export default function Contracts() {
-  const { space, revision, targetSpace } = useApp()
+  const { space, spaces, revision } = useApp()
   const [list, setList] = useState<Contract[] | null>(null)
   const [showEnded, setShowEnded] = useState(false)
   const [params, setParams] = useSearchParams()
@@ -63,7 +63,7 @@ export default function Contracts() {
         title="Verträge"
         subtitle={active.length ? `${active.length} laufend · ${fmtMoney(monthly)} im Monat · ${fmtMoney(monthly * 12)} im Jahr` : undefined}
         actions={
-          targetSpace && (
+          spaces.some((s) => s.role !== 'viewer') && (
             <Link to="/contracts/new">
               <Button icon={<Plus className="size-4" />}>Vertrag anlegen</Button>
             </Link>

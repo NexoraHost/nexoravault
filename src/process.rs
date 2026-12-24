@@ -16,7 +16,13 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::{path::Path, sync::OnceLock, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    process::Stdio,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,7 +71,7 @@ pub async fn run(state: AppState) {
 async fn worker(state: AppState, slot: usize) {
     loop {
         let f = crate::features::load(&state).await;
-        if slot >= crate::features::workers(&f) {
+        if slot >= active_workers(&f) {
             // Gerade nicht gebraucht: nicht auf das Signal „neues Dokument“ warten – sonst
             // fängt dieser ruhende Arbeiter es ab und das Dokument liegt bis zu einer Minute,
             // bis ein aktiver Arbeiter von selbst nachsieht.
@@ -81,16 +87,7 @@ async fn worker(state: AppState, slot: usize) {
         } else {
             String::new()
         };
-        let next: Option<(String, String, bool, bool)> = sqlx::query_as(
-            "UPDATE documents SET status = 'processing', attempts = attempts + 1, needs_ocr = 0
-             WHERE id = (SELECT id FROM documents WHERE space_id <> 'trash' AND (status = 'pending' OR (needs_ocr = 1 AND status = 'done' AND (? OR added_at < ? OR ocr_force = 1))) ORDER BY status = 'pending' DESC, added_at LIMIT 1)
-             RETURNING id, added_at, ocr_force, reread",
-        )
-        .bind(allowed)
-        .bind(&cutoff)
-        .fetch_optional(&state.db)
-        .await
-        .unwrap_or(None);
+        let next = next_job(&state, allowed, &cutoff).await.unwrap_or(None);
         let Some((id, added_at, forced, reread)) = next else {
             // Warten Scans auf Zeitraum oder wenig Last, öfter nachsehen – sonst reicht das
             // Signal „neues Dokument“ (und zur Sicherheit einmal pro Minute)
@@ -105,7 +102,9 @@ async fn worker(state: AppState, slot: usize) {
             async move { tokio::time::timeout(Duration::from_secs(1800), process(&state, &id, ocr_now, forced || reread)).await }
         });
         let (status, error) = match task.await {
-            Ok(Ok(Ok(note))) => ("done", note),
+            Ok(Ok(Ok(Some(note)))) => ("done", note),
+            // Währenddessen verschoben: im neuen Bereich noch einmal zuordnen (der Text steht schon)
+            Ok(Ok(Ok(None))) => ("pending", String::new()),
             Ok(Ok(Err(e))) => {
                 tracing::warn!("Dokument {id}: {e:#}");
                 ("failed", plain_failure(&e))
@@ -122,6 +121,59 @@ async fn worker(state: AppState, slot: usize) {
     }
 }
 
+/// Nächstes Dokument übernehmen – reihum je Person, damit ein großer (oder präparierter) Stapel
+/// die Dokumente der anderen nicht aufhält. Neue Dokumente vor aufgeschobener Texterkennung.
+async fn next_job(state: &AppState, ocr_allowed: bool, cutoff: &str) -> sqlx::Result<Option<(String, String, bool, bool)>> {
+    /// Wer kam wann zuletzt dran (laufende Nummer)
+    static SERVED: Mutex<(u64, BTreeMap<String, u64>)> = Mutex::new((0, BTreeMap::new()));
+    const NEW: &str = "status = 'pending'";
+    const LATER: &str = "needs_ocr = 1 AND status = 'done' AND (?1 OR added_at < ?2 OR ocr_force = 1)";
+    for (filter, index) in [(NEW, "documents_queue"), (LATER, "documents_queue_ocr")] {
+        // Mehrmals, falls ein anderer Arbeiter schneller war
+        for _ in 0..MAX_WORKERS + 1 {
+            let groups: Vec<(Option<String>, String, String)> =
+                sqlx::query_as(&format!("SELECT created_by, space_id, MIN(added_at) FROM documents INDEXED BY {index} WHERE {filter} GROUP BY created_by, space_id")).bind(ocr_allowed).bind(cutoff).fetch_all(&state.db).await?;
+            let first = {
+                let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+                let best = groups.into_iter().filter(|g| g.1 != "trash").min_by_key(|(by, space, at)| (served.1.get(by.as_ref().unwrap_or(space)).copied().unwrap_or(0), at.clone()));
+                if let Some((by, space, _)) = &best {
+                    if served.1.len() > 10_000 {
+                        served.1.clear();
+                    }
+                    served.0 += 1;
+                    let n = served.0;
+                    served.1.insert(by.as_ref().unwrap_or(space).clone(), n);
+                }
+                best
+            };
+            let Some((by, space, _)) = first else { break };
+            let job = sqlx::query_as(&format!(
+                "UPDATE documents SET status = 'processing', attempts = attempts + 1, needs_ocr = 0
+                 WHERE id = (SELECT id FROM documents WHERE {filter} AND created_by IS ?3 AND space_id = ?4 ORDER BY added_at LIMIT 1)
+                 RETURNING id, added_at, ocr_force, reread"
+            ))
+            .bind(ocr_allowed)
+            .bind(cutoff)
+            .bind(by)
+            .bind(space)
+            .fetch_optional(&state.db)
+            .await?;
+            if job.is_some() {
+                return Ok(job);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Arbeiter, für die auch der Speicher reicht: Jeder kann eine Texterkennung mit mehreren
+/// Prozessen laufen haben (rund 384 MB je Prozess).
+fn active_workers(f: &crate::features::Features) -> usize {
+    let n = crate::features::workers(f);
+    let jobs = max_jobs(f, crate::features::effective_power(f) == "eco") as u64;
+    n.min((crate::gate::ram_mb() * 5 / 8 / (384 * (jobs + 1))) as usize).max(1)
+}
+
 /// Arbeitsordner für entschlüsselte Zwischenkopien: im (unter systemd privaten, beim Stoppen
 /// geleerten) Temp-Verzeichnis – nicht im Datenverzeichnis, damit sie nie in Backups landen.
 /// Wird nach jedem Dokument automatisch gelöscht.
@@ -131,7 +183,15 @@ fn tmpdir(_state: &AppState) -> Result<tempfile::TempDir> {
 
 /// Externe Werkzeuge bekommen nur eine schlanke Umgebung (keine NV_-Einstellungen) und
 /// legen ihre eigenen Temp-Dateien im Arbeitsordner ab.
-fn tool(name: &str, dir: &Path) -> Command {
+/// `file_mb`: größte Datei, die das Programm schreiben darf
+pub fn tool(name: &str, dir: &Path, file_mb: u64) -> Command {
+    // Speichergrenze je Programm: die Hälfte des Arbeitsspeichers (mind. 768 MB, höchstens 4 GB).
+    // Präparierte Riesenbilder oder -seiten lassen das Programm scheitern statt den Server.
+    // (Alle zusammen begrenzt [`watch`].)
+    tool_with(name, dir, file_mb, (crate::gate::ram_mb() / 2).clamp(768, 4096))
+}
+
+fn tool_with(name: &str, dir: &Path, file_mb: u64, memory_mb: u64) -> Command {
     let mut cmd = Command::new(name);
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()))
@@ -141,18 +201,22 @@ fn tool(name: &str, dir: &Path) -> Command {
         // tesseract soll nicht alle Kerne belegen (empfohlen von ocrmypdf)
         .env("OMP_THREAD_LIMIT", "1")
         .kill_on_drop(true);
-    // Speichergrenze je Programm: die Hälfte des Arbeitsspeichers (mind. 768 MB, höchstens 4 GB).
-    // Präparierte Riesenbilder oder -seiten lassen das Programm scheitern statt den Server.
-    let ram_mb = crate::features::machine().0;
-    let limit: u64 = (ram_mb / 2).clamp(768, 4096) * 1024 * 1024;
+    let (memory, file) = (memory_mb * 1024 * 1024, file_mb * 1024 * 1024);
     // Niedrige Priorität für Prozessor und Festplatte: Die Weboberfläche und andere Dienste
     // auf dem Gerät bleiben flüssig, die Texterkennung nimmt nur, was übrig ist.
     unsafe {
         cmd.pre_exec(move || {
             // Eigene Prozessgruppe: bei Zeitüberschreitung werden auch Unterprozesse beendet
             libc::setpgid(0, 0);
-            let rl = libc::rlimit { rlim_cur: limit as libc::rlim_t, rlim_max: limit as libc::rlim_t };
-            libc::setrlimit(libc::RLIMIT_DATA, &rl);
+            let rl = |n: u64| libc::rlimit { rlim_cur: n as libc::rlim_t, rlim_max: n as libc::rlim_t };
+            libc::setrlimit(libc::RLIMIT_DATA, &rl(memory));
+            libc::setrlimit(libc::RLIMIT_FSIZE, &rl(file));
+            // Wird der Speicher knapp, trifft es zuerst das Hilfsprogramm, nie den Dienst
+            let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY);
+            if fd >= 0 {
+                libc::write(fd, b"1000".as_ptr().cast(), 4);
+                libc::close(fd);
+            }
             libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
             // ioprio_set(IOPRIO_WHO_PROCESS, selbst, Klasse „best effort“, niedrigste Stufe)
             libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
@@ -170,9 +234,10 @@ fn tool(name: &str, dir: &Path) -> Command {
 /// `ocr_now`: Texterkennung darf jetzt laufen (sonst wird sie laut Einstellung verschoben).
 /// `reread`: „Erneut verarbeiten“ oder „Vorhandene neu lesen“ – mit der Einstellung „Text immer
 /// selbst neu lesen“ wird der Text dann frisch aus dem Original gelesen.
-async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Result<String> {
-    let (space, mime, name, content, has_archive, doc_date, title, matched, pdfa_before): (String, String, String, String, bool, Option<String>, String, bool, i64) =
-        sqlx::query_as("SELECT space_id, mime, original_name, content, has_archive, doc_date, title, matched, pdfa FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
+/// `None`: wurde währenddessen verschoben und muss noch einmal dran.
+async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Result<Option<String>> {
+    let (space, mime, name, content, has_archive, doc_date, title, matched, pdfa_before, created_by): (String, String, String, String, bool, Option<String>, String, bool, i64, Option<String>) =
+        sqlx::query_as("SELECT space_id, mime, original_name, content, has_archive, doc_date, title, matched, pdfa, created_by FROM documents WHERE id = ?").bind(id).fetch_one(&state.db).await?;
     let data = storage::read(state, id, Variant::Original).await?;
     let dir = tmpdir(state)?;
     let ext = Path::new(&name).extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 5 && e.chars().all(char::is_alphanumeric)).unwrap_or("bin");
@@ -184,7 +249,9 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     let mut text = content;
     let mut archive_pdf: Option<Vec<u8>> = None;
     let is_pdf = mime == "application/pdf";
-    let is_image = mime.starts_with("image/");
+    let is_image = mime.starts_with("image/") && crate::documents::is_image(&data);
+    // Während der Texterkennung nicht im Speicher festhalten
+    let data = if mime.starts_with("text/") { data } else { Vec::new() };
     // PDF/A wie bei Paperless: jede Archivfassung im Langzeitformat (0 offen, 1 fertig, 2 nicht möglich)
     // Versiegelte Dokumente (Modul „Verträge unterschreiben“) nie umwandeln: Eine Archivfassung
     // hätte kein gültiges Siegel mehr.
@@ -203,7 +270,12 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
             // pdftotext (poppler) ist um ein Vielfaches schneller und sparsamer; die eingebaute
             // Auslese bleibt als Rückfall, falls es fehlt oder scheitert.
             if tools().pdftotext {
-                text = pdftotext(&input, dir.path()).await.unwrap_or_default();
+                text = match pdftotext(&input, dir.path()).await {
+                    Ok(t) => t,
+                    // Absichtlich aufwendig gebaut? Dann scheitern auch alle weiteren Schritte erst nach langer Zeit.
+                    Err(e) if e.is::<TooSlow>() => return Err(e),
+                    Err(_) => String::new(),
+                };
             }
             if text.trim().is_empty() {
                 text = extract_text(&input, dir.path()).await;
@@ -246,7 +318,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
                     // Auffällig wenig Text pro Seite (unter ~250 Zeichen) heißt bei einem Brief
                     // meist: schief oder unscharf, und Teile fehlen
                     let sparse = meaningful(&sidecar) < 250 * pages;
-                    if q < 0.62 || sparse {
+                    if (q < 0.62 || sparse) && pages <= MAX_THOROUGH_PAGES {
                         match ocr_archive(state, &input, dir.path(), is_image, ocr_jobs(&f, eco), Read::Thorough, want_pdfa && pdfa_state == 1).await {
                             // Besser = mehr brauchbarer Text (Menge × Qualität), mindestens 10 % mehr
                             Ok((pdf2, text2, _, pdfa2)) if quality(&text2) >= 0.5 && meaningful(&text2) as f32 * quality(&text2) > meaningful(&sidecar) as f32 * q * 1.1 => {
@@ -264,7 +336,10 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
                     if meaningful(&sidecar) > meaningful(&text) {
                         text = sidecar;
                     }
-                    archive_pdf = Some(pdf);
+                    archive_pdf = pdf;
+                    if archive_pdf.is_none() && want_pdfa {
+                        pdfa_state = 2;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("Texterkennung {id}: {e:#} – versuche es direkt mit tesseract");
@@ -309,9 +384,9 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
                             tracing::info!("Texterkennung {id}: neu gelesen, Qualität {:.0} % → {:.0} %", quality(&text) * 100.0, quality(&fresh) * 100.0);
                         }
                         text = fresh;
-                        archive_pdf = Some(pdf);
+                        archive_pdf = pdf;
                         if want_pdfa {
-                            pdfa_state = if is_pdfa { 1 } else { 2 };
+                            pdfa_state = if is_pdfa && archive_pdf.is_some() { 1 } else { 2 };
                         }
                     } else {
                         tracing::info!("Texterkennung {id}: neu gelesen, aber nicht besser – vorhandener Text bleibt");
@@ -348,8 +423,8 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
                         } else if extra >= 40 && !text.contains(sidecar.trim()) {
                             text = format!("{text}\n{}", sidecar.trim());
                         }
-                        archive_pdf = Some(pdf);
-                        pdfa_state = 1;
+                        archive_pdf = pdf;
+                        pdfa_state = if archive_pdf.is_some() { 1 } else { 2 };
                     }
                     Err(e) => {
                         // Passwortgeschützt, digital signiert, beschädigt … – Original bleibt nutzbar
@@ -451,7 +526,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     // gesetzte Absender/Arten/Speicherpfade bleiben dabei unangetastet.
     // Wartet die Texterkennung auf die Nacht, wird erst danach zugeordnet (dann mit Text).
     // Erst berechnen (nur lesen), dann alles in einem Rutsch schreiben.
-    let assign_now = !matched && !deferred;
+    let mut assign_now = !matched && !deferred;
     let mut assignment = if assign_now {
         crate::matching::assign(&state.db, &space, &title, &text).await.map_err(|e| tracing::warn!("Zuordnung {id}: {e:#}")).ok()
     } else {
@@ -460,7 +535,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     let (_, auto_corr, auto_types, _) = crate::matching::auto_flags(&state.db, &space).await;
     let detected = match &assignment {
         Some(a) if f.auto_detect && ((auto_corr && a.correspondent.is_none()) || (auto_types && a.doc_type.is_none())) && meaningful(&text) >= 40 => {
-            let own = own_names(state, &space).await;
+            let own = own_names(state, &space, created_by.as_deref()).await;
             let (t, title2, kind) = (text.clone(), title.clone(), ex.kind.clone());
             let (want_sender, want_type) = (auto_corr && a.correspondent.is_none(), auto_types && a.doc_type.is_none());
             tokio::task::spawn_blocking(move || {
@@ -475,6 +550,15 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     // Schreiben: eine Transaktion statt vieler einzelner Schritte, und nacheinander statt
     // gleichzeitig – das spart auf verschlüsselten Datenbanken viel Rechenzeit.
     let _write = state.write_lock.lock().await;
+    // Inzwischen verschoben? Dann gehört alles Zugeordnete (Tags, Absender, Doppel) zum alten Bereich
+    // und darf nicht in den neuen – dort wird das Dokument gleich noch einmal zugeordnet.
+    let space_now: Option<String> = sqlx::query_scalar("SELECT space_id FROM documents WHERE id = ?").bind(id).fetch_optional(&state.db).await?;
+    let moved = space_now.as_deref() != Some(space.as_str());
+    let (mut mark_other, mut duplicate) = (mark_other, duplicate);
+    if moved {
+        (assignment, similar, mark_other, duplicate) = (None, None, None, None);
+        assign_now = false;
+    }
     // Erkannte Absender/Arten anlegen (oder vorhandene gleichen Namens nehmen). Neu angelegte
     // stehen auf „automatisch“: Künftige Briefe desselben Absenders werden am Namen erkannt.
     if let Some(a) = assignment.as_mut() {
@@ -533,6 +617,9 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     crate::documents::reindex_conn(&mut tx, id).await?;
     crate::sign::document_read(&mut tx, id, &text).await?;
     tx.commit().await?;
+    if moved {
+        return Ok(None);
+    }
     if let Some((newer, older)) = &duplicate {
         // Schreibsperre halten wir hier schon
         if let Err(e) = crate::trash::trash_duplicate(state, newer, older, true).await {
@@ -540,6 +627,8 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
         }
     }
     // Nichtssagenden Titel („Scan 2026-12-01“) durch einen passenden ersetzen – erst wenn Text da ist
+    // (rechnet ohne Schreibsperre und nimmt sie sich nur zum Speichern)
+    drop(_write);
     if f.auto_title && !deferred && meaningful(&text) >= 40 {
         match crate::autotitle::apply(state, id).await {
             Ok(Some(t)) => tracing::info!("Dokument {id}: Titel „{t}“ vergeben"),
@@ -547,6 +636,7 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
             Err(e) => tracing::warn!("Titel für {id}: {e:?}"),
         }
     }
+    let _write = state.write_lock.lock().await;
     crate::mirror::touch(state);
     // Brief zum vorhandenen Vertrag ablegen (Vertrags-/Kundennummer) oder eindeutigen Vertrag anlegen
     // (nicht für unterschriebene Fassungen – die hängen schon am Vertrag des Originals)
@@ -580,15 +670,18 @@ async fn process(state: &AppState, id: &str, ocr_now: bool, reread: bool) -> Res
     } else {
         String::new()
     };
-    Ok(note)
+    Ok(Some(note))
 }
 
 /// Namen, die in Briefen als Empfänger stehen (Bereich, Mitglieder) – nie als Absender anlegen.
-pub(crate) async fn own_names(state: &AppState, space: &str) -> Vec<String> {
+/// Den vollen Namen aus dem Profil nur von dem, der das Dokument selbst hochgeladen hat (`by`):
+/// Am Ergebnis der Erkennung ließe sich sonst der private Name anderer Mitglieder erraten.
+pub(crate) async fn own_names(state: &AppState, space: &str, by: Option<&str>) -> Vec<String> {
     let mut names: Vec<String> = sqlx::query_scalar("SELECT name FROM spaces WHERE id = ?").bind(space).fetch_all(&state.db).await.unwrap_or_default();
     let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT u.username, u.display_name, u.full_name FROM users u JOIN space_members m ON m.user_id = u.id WHERE m.space_id = ?",
+        "SELECT u.username, u.display_name, CASE WHEN u.id = ? THEN u.full_name ELSE '' END FROM users u JOIN space_members m ON m.user_id = u.id WHERE m.space_id = ?",
     )
+    .bind(by)
     .bind(space)
     .fetch_all(&state.db)
     .await
@@ -639,21 +732,39 @@ pub fn quality(text: &str) -> f32 {
 /// Auspacken Gigabytes an Text erzeugen, sollen den Speicher nicht füllen.
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Zeitgrenzen je Programmlauf. Reichlich bemessen auch für einen Raspberry Pi; nur präparierte
+/// Dateien brauchen länger.
+const TEXT_TIME: Duration = Duration::from_secs(180);
+const IMAGE_TIME: Duration = Duration::from_secs(90);
+const PAGE_OCR_TIME: Duration = Duration::from_secs(300);
+/// ocrmypdf: begrenzt ohnehin die Zeit für das ganze Dokument
+const OCR_TIME: Duration = Duration::from_secs(1800);
+/// Gründlich nachlesen (alle Seiten neu, höher aufgelöst) nur bis zu so vielen Seiten
+const MAX_THOROUGH_PAGES: usize = 150;
+
 async fn pdftotext(pdf: &Path, dir: &Path) -> Result<String> {
+    let mut cmd = tool("pdftotext", dir, 1);
+    cmd.args(["-enc", "UTF-8", "-q"]).arg(pdf).arg("-");
+    let o = output_group(cmd, dir, TEXT_TIME).await?;
+    anyhow::ensure!(o.ok, "pdftotext fehlgeschlagen");
+    Ok(String::from_utf8_lossy(&o.stdout).replace('\u{c}', "\n"))
+}
+
+/// Archivfassungen darüber werden nicht übernommen (der erkannte Text schon)
+pub fn max_archive(state: &AppState) -> u64 {
+    (2 * state.cfg.max_upload_bytes as u64).clamp(256 * 1024 * 1024, 1024 * 1024 * 1024)
+}
+
+/// Ergebnis eines Programms lesen, aber nie mehr als `max` Bytes. `None` = größer.
+async fn read_limited(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt;
-    let mut child = tool("pdftotext", dir).args(["-enc", "UTF-8", "-q"]).arg(pdf).arg("-").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+    let f = tokio::fs::File::open(path).await?;
+    if f.metadata().await?.len() > max {
+        return Ok(None);
+    }
     let mut out = Vec::new();
-    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("pdftotext ohne Ausgabe"))?;
-    stdout.take(MAX_TEXT_BYTES).read_to_end(&mut out).await?;
-    let status = if out.len() as u64 >= MAX_TEXT_BYTES {
-        // Genug gelesen: Rest verwerfen
-        let _ = child.kill().await;
-        None
-    } else {
-        Some(child.wait().await?)
-    };
-    anyhow::ensure!(status.is_none_or(|s| s.success()), "pdftotext fehlgeschlagen");
-    Ok(String::from_utf8_lossy(&out).replace('\u{c}', "\n"))
+    f.take(max + 1).read_to_end(&mut out).await?;
+    Ok((out.len() as u64 <= max).then_some(out))
 }
 
 /// Befehl, mit dem sich NexoraVault selbst zum PDF-Auslesen aufruft (siehe main.rs)
@@ -705,27 +816,73 @@ pub fn pdfjob_main(args: &[String]) -> i32 {
     }
 }
 
+/// Platz für eine PDF-Bearbeitung. Vor dem Lesen der Datei holen – so halten Wartende nichts im Speicher.
+pub struct PdfSlot(#[allow(dead_code)] Slot);
+#[allow(dead_code)]
+enum Slot {
+    User(crate::gate::Permit),
+    Seal(tokio::sync::SemaphorePermit<'static>),
+}
+
+/// Zwei gleichzeitig (auf kleinen Geräten eine), je Person eine.
+pub async fn pdf_slot(user: &str) -> std::result::Result<PdfSlot, String> {
+    static SLOTS: OnceLock<crate::gate::Gate> = OnceLock::new();
+    let gate = SLOTS.get_or_init(|| crate::gate::Gate::new(if crate::gate::ram_mb() < 3000 { 1 } else { 2 }, 1));
+    let slot = gate.acquire(user, 1, Duration::from_secs(120)).await;
+    slot.map(|p| PdfSlot(Slot::User(p))).ok_or_else(|| "Gerade werden viele PDFs bearbeitet. Bitte versuche es gleich noch einmal.".into())
+}
+
 /// PDF im Hilfsprozess bearbeiten (Aufgaben: signpdf::job). Präparierte Dateien, die beim Lesen
 /// Gigabytes belegen, lassen nur den Hilfsprozess scheitern, nicht den Dienst.
 pub async fn pdf_helper(mode: &str, input: &[u8], extra: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    if mode == "sheet" {
+        // Versiegeln fertig unterschriebener Verträge hat einen eigenen Platz und wartet nie auf andere
+        static SEAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let slot = PdfSlot(Slot::Seal(SEAL.acquire().await.map_err(|e| e.to_string())?));
+        return pdf_helper_in(&slot, mode, input, extra).await;
+    }
+    pdf_helper_for("", mode, input, extra).await
+}
+
+/// Wie [`pdf_helper`], auf den Anteil dieser Person angerechnet.
+pub async fn pdf_helper_for(user: &str, mode: &str, input: &[u8], extra: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    let slot = pdf_slot(user).await?;
+    pdf_helper_in(&slot, mode, input, extra).await
+}
+
+/// So groß darf das Ergebnis höchstens werden: Verträge wie in sign.rs (25 MB) samt Nachweis-Seiten,
+/// bearbeitete Dokumente das Doppelte des Originals (geprüft wird danach noch die Upload-Grenze).
+fn max_result(mode: &str, input: usize, extra: usize) -> u64 {
+    const MB: u64 = 1024 * 1024;
+    match mode {
+        "prepare" => 25 * MB + 4,
+        "sheet" => 2 * (input + extra) as u64 + 25 * MB,
+        _ => 2 * input as u64 + 25 * MB,
+    }
+}
+
+/// Bearbeiten mit einem Platz aus [`pdf_slot`].
+pub async fn pdf_helper_in(_slot: &PdfSlot, mode: &str, input: &[u8], extra: &[u8]) -> std::result::Result<Vec<u8>, String> {
     const FAILED: &str = "Das PDF ist zu aufwendig aufgebaut oder beschädigt. Drucke es als neues PDF („Als PDF speichern“) und versuche es damit.";
-    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    const TOO_BIG: &str = "Das PDF ist zu groß oder wird beim Aufbereiten zu groß. Drucke es als neues PDF („Als PDF speichern“) und versuche es damit.";
+    let max = max_result(mode, input.len(), extra.len());
     if cfg!(test) {
         // Im Test ist „das eigene Programm“ das Testprogramm
-        return crate::signpdf::job(mode, input, extra);
+        return crate::signpdf::job(mode, input, extra).and_then(|v| if v.len() as u64 > max { Err(TOO_BIG.into()) } else { Ok(v) });
     }
     let run = async {
         let dir = tempfile::Builder::new().prefix("nexoravault-").tempdir()?;
         let p = |n: &str| dir.path().join(n);
         tokio::fs::write(p("in"), input).await?;
         tokio::fs::write(p("extra"), extra).await?;
-        let mut cmd = tool(&std::env::current_exe()?.to_string_lossy(), dir.path());
+        // Dateigrenze knapp über dem Erlaubten: Mehr landet auch nicht im Temp-Verzeichnis
+        let mut cmd = tool_with(&std::env::current_exe()?.to_string_lossy(), dir.path(), max.div_ceil(1024 * 1024) + 1, (crate::gate::ram_mb() / 4).clamp(768, 2048));
         cmd.arg(PDFJOB_ARG).arg(mode).arg(p("in")).arg(p("extra")).arg(p("out"));
-        let o = tokio::time::timeout(Duration::from_secs(120), output_group(cmd)).await??;
-        anyhow::Ok(match o.status.code() {
-            Some(0) => Ok(tokio::fs::read(p("out")).await?),
-            Some(3) => Err(String::from_utf8_lossy(&o.stderr).chars().take(400).collect()),
+        let time = Duration::from_secs(if mode == "edit" { 90 } else { 120 });
+        let o = output_group(cmd, dir.path(), time).await?;
+        anyhow::Ok(match o.code {
+            Some(0) => read_limited(&p("out"), max).await?.ok_or_else(|| TOO_BIG.to_string()),
+            Some(3) => Err(o.stderr.chars().take(400).collect()),
             _ => Err(FAILED.to_string()),
         })
     };
@@ -740,7 +897,8 @@ pub fn pdftext_main(path: &str) {
     use std::io::Write;
     let Ok(data) = std::fs::read(path) else { return };
     let text = if data.starts_with(b"PK") { office_text(&data).unwrap_or_default() } else { pdf_extract::extract_text_from_mem(&data).unwrap_or_default() };
-    let _ = std::io::stdout().write_all(text.as_bytes());
+    let bytes = text.as_bytes();
+    let _ = std::io::stdout().write_all(&bytes[..bytes.len().min(MAX_TEXT_BYTES as usize)]);
 }
 
 /// Text eines PDFs, das (noch) kein Dokument ist, z. B. eine Vorlage. Leer, wenn es keinen gibt.
@@ -765,10 +923,10 @@ async fn extract_text(input: &Path, dir: &Path) -> String {
         return String::new();
     }
     let Ok(exe) = std::env::current_exe() else { return String::new() };
-    let mut cmd = tool(&exe.to_string_lossy(), dir);
+    let mut cmd = tool(&exe.to_string_lossy(), dir, 1);
     cmd.arg(PDFTEXT_ARG).arg(input);
-    match tokio::time::timeout(Duration::from_secs(120), output_group(cmd)).await {
-        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).chars().take(2_000_000).collect(),
+    match output_group(cmd, dir, Duration::from_secs(120)).await {
+        Ok(o) if o.ok => String::from_utf8_lossy(&o.stdout).chars().take(2_000_000).collect(),
         _ => String::new(),
     }
 }
@@ -777,12 +935,17 @@ async fn extract_text(input: &Path, dir: &Path) -> String {
 /// (Sparmodus höchstens 2). Läuft mit niedriger Priorität, bremst also nichts anderes aus.
 fn ocr_jobs(f: &crate::features::Features, eco: bool) -> usize {
     let cpus = crate::features::machine().1.max(1);
-    let jobs = if eco { cpus.min(2) } else { (cpus / crate::features::workers(f).max(1)).clamp(1, 8) };
+    let jobs = max_jobs(f, eco);
     // Was andere Programme gerade brauchen, bleibt frei – so bleibt der Server auch unter Last
     // flüssig, und bei wenig Last wird mit voller Kraft gelesen.
     let busy = crate::features::cpu_busy() as usize;
     let free = (cpus * (100 - busy.min(100))).div_ceil(100).max(1);
     jobs.min(free).max(1)
+}
+
+fn max_jobs(f: &crate::features::Features, eco: bool) -> usize {
+    let cpus = crate::features::machine().1.max(1);
+    if eco { cpus.min(2) } else { (cpus / crate::features::workers(f).max(1)).clamp(1, 8) }
 }
 
 /// `thorough`: zweiter Versuch für schlecht gelesene Scans – alle Seiten neu, geradegezogen
@@ -791,7 +954,7 @@ fn ocr_jobs(f: &crate::features::Features, eco: bool) -> usize {
 /// Texterkennung mit Archivfassung. Mit `pdfa` als PDF/A; klappt das nicht (Ghostscript scheitert
 /// an manchen PDFs), wenigstens als normales durchsuchbares PDF – der Text ist wichtiger.
 /// Ergebnis: (PDF, Text, Seitenzahl, ist PDF/A)
-async fn ocr_archive(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, mode: Read, pdfa: bool) -> Result<(Vec<u8>, String, usize, bool)> {
+async fn ocr_archive(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, mode: Read, pdfa: bool) -> Result<(Option<Vec<u8>>, String, usize, bool)> {
     if pdfa {
         match ocrmypdf(state, input, dir, is_image, jobs, mode, true).await {
             Ok((pdf, text, pages)) => return Ok((pdf, text, pages, true)),
@@ -815,16 +978,16 @@ enum Read {
 
 /// PDF mit vorhandenem Text selbst neu lesen. Ergebnis: (Archiv-PDF, gesamter Text, ist PDF/A)
 /// `known`: der Text, den das PDF schon mitbringt
-async fn redo_text(state: &AppState, input: &Path, dir: &Path, jobs: usize, pdfa: bool, known: &str) -> Result<(Vec<u8>, String, bool)> {
+async fn redo_text(state: &AppState, input: &Path, dir: &Path, jobs: usize, pdfa: bool, known: &str) -> Result<(Option<Vec<u8>>, String, bool)> {
     let (mut pdf, mut sidecar, _, mut is_pdfa) = ocr_archive(state, input, dir, false, jobs, Read::Redo, pdfa).await?;
-    let mut layer = layer_text(&pdf, dir).await;
+    let mut layer = layer_text(pdf.as_deref(), dir).await;
     // Ghostscript verliert beim PDF/A-Umwandeln manchmal die Textschicht (z. B. bei Scanner-PDFs
     // mit fehlerhaften Schriften oder fehlenden Schriftdateien) – dann lieber ein normales
     // durchsuchbares PDF
     if is_pdfa && tools().pdftotext && meaningful(&layer) * 2 < meaningful(&sidecar).max(meaningful(known)) {
         let (p, t, _) = ocrmypdf(state, input, dir, false, jobs, Read::Redo, false).await?;
         (pdf, sidecar, is_pdfa) = (p, t, false);
-        layer = layer_text(&pdf, dir).await;
+        layer = layer_text(pdf.as_deref(), dir).await;
     }
     // Die Textschicht des Ergebnisses enthält beides: digitalen Text und das neu Gelesene.
     // Ohne pdftotext bleibt nur das neu Gelesene (bei rein digitalen PDFs leer).
@@ -832,10 +995,8 @@ async fn redo_text(state: &AppState, input: &Path, dir: &Path, jobs: usize, pdfa
     Ok((pdf, text, is_pdfa))
 }
 
-async fn layer_text(pdf: &[u8], dir: &Path) -> String {
-    if !tools().pdftotext {
-        return String::new();
-    }
+async fn layer_text(pdf: Option<&[u8]>, dir: &Path) -> String {
+    let Some(pdf) = pdf.filter(|_| tools().pdftotext) else { return String::new() };
     let p = dir.join("neu-gelesen.pdf");
     if tokio::fs::write(&p, pdf).await.is_err() {
         return String::new();
@@ -843,7 +1004,8 @@ async fn layer_text(pdf: &[u8], dir: &Path) -> String {
     pdftotext(&p, dir).await.unwrap_or_default()
 }
 
-async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, mode: Read, pdfa: bool) -> Result<(Vec<u8>, String, usize)> {
+/// Das PDF fehlt (`None`), wenn es über [`max_archive`] hinaus gewachsen ist.
+async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jobs: usize, mode: Read, pdfa: bool) -> Result<(Option<Vec<u8>>, String, usize)> {
     let suffix = match (mode, pdfa) {
         (Read::Skip, false) => "",
         (Read::Thorough, false) => "2",
@@ -854,7 +1016,7 @@ async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jo
     };
     let out = dir.join(format!("ocr{suffix}.pdf"));
     let sidecar = dir.join(format!("ocr{suffix}.txt"));
-    let mut cmd = tool("ocrmypdf", dir);
+    let mut cmd = tool("ocrmypdf", dir, 2048);
     // Normalerweise ohne --deskew und --optimize: kosten je Seite mehrere Sekunden, machen die
     // Datei bis zu dreimal so groß und bringen bei ordentlichen Scans nichts (gemessen mit
     // ocrmypdf 14). Handyfotos sind dagegen fast immer schief – dort lohnt das Geradeziehen.
@@ -879,74 +1041,245 @@ async fn ocrmypdf(state: &AppState, input: &Path, dir: &Path, is_image: bool, jo
     }
     cmd.arg("--jobs").arg(jobs.to_string());
     cmd.arg("--sidecar").arg(&sidecar).arg(input).arg(&out);
-    let output = output_group(cmd).await.context("ocrmypdf startet nicht")?;
-    if !output.status.success() {
-        anyhow::bail!("ocrmypdf: {}", String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("Fehler"));
+    let output = output_group(cmd, dir, OCR_TIME).await.context("ocrmypdf")?;
+    if !output.ok {
+        anyhow::bail!("ocrmypdf: {}", output.stderr.lines().last().unwrap_or("Fehler"));
     }
-    let pdf = tokio::fs::read(&out).await?;
-    let raw = tokio::fs::read_to_string(&sidecar).await.unwrap_or_default();
+    let pdf = read_limited(&out, max_archive(state)).await?;
+    if pdf.is_none() {
+        tracing::warn!("Texterkennung: durchsuchbares PDF ist zu groß und wird nicht übernommen, der Text schon");
+    }
+    let raw = read_limited(&sidecar, MAX_TEXT_BYTES).await.unwrap_or_default().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     // Seiten sind im Text durch Seitenvorschub getrennt
     let pages = raw.trim_end_matches('\u{c}').matches('\u{c}').count() + 1;
     let text = raw.replace("[OCR skipped on page(s) ", "").replace('\u{c}', "\n");
     Ok((pdf, text, pages))
 }
 
-/// Wie `output()`, beendet aber am Ende (oder beim Abbruch durch Zeitüberschreitung) die ganze
-/// Prozessgruppe – ocrmypdf startet tesseract und ghostscript, die sonst weiterliefen.
-async fn output_group(mut cmd: Command) -> std::io::Result<std::process::Output> {
-    struct Group(i32);
-    impl Drop for Group {
-        fn drop(&mut self) {
-            if self.0 > 0 {
-                unsafe {
-                    libc::kill(-self.0, libc::SIGKILL);
-                }
+/// Ein Programm hat seine Zeitgrenze überschritten.
+#[derive(Debug, thiserror::Error)]
+#[error("Zeitgrenze überschritten")]
+struct TooSlow;
+
+pub struct Output {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// nur das Ende (höchstens 64 KB)
+    pub stderr: String,
+}
+
+/// Laufende Prozessgruppen und ihr Speicherverbrauch in Bytes
+static GROUPS: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
+
+struct Group(i32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        GROUPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        if self.0 > 0 {
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
             }
         }
     }
-    let child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn()?;
-    let _group = Group(child.id().map(|p| p as i32).unwrap_or(0));
-    child.wait_with_output().await
+}
+
+/// Belegter Speicher je Prozessgruppe (aus /proc)
+fn group_memory(groups: &BTreeMap<i32, u64>) -> HashMap<i32, u64> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let mut out = HashMap::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        if !e.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        // Nach dem Namen in Klammern: Zustand, Eltern, Gruppe … und als 22. Feld die belegten Seiten
+        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let (Some(Ok(group)), Some(Ok(pages))) = (f.get(2).map(|v| v.parse::<i32>()), f.get(21).map(|v| v.parse::<u64>())) else { continue };
+        if groups.contains_key(&group) {
+            *out.entry(group).or_default() += pages * page;
+        }
+    }
+    out
+}
+
+/// Ist im Arbeitsordner fast nichts mehr frei (unter 128 MB bzw. 5 %)?
+fn disk_full(dir: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return false };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    let (free, all) = (st.f_bavail as u64 * st.f_frsize as u64, st.f_blocks as u64 * st.f_frsize as u64);
+    all > 0 && free < (all / 20).min(128 * 1024 * 1024)
+}
+
+/// Passt auf, solange ein Programm läuft: Alle zusammen dürfen höchstens drei Viertel des
+/// Arbeitsspeichers belegen (mind. 768 MB) – sonst muss das größte aufhören. Und die Platte für
+/// Zwischendateien darf nicht volllaufen.
+async fn watch(group: i32, dir: &Path) -> anyhow::Error {
+    let limit = (crate::gate::ram_mb() * 3 / 4).max(768) * 1024 * 1024;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let known = GROUPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let used = group_memory(&known);
+        if used.values().sum::<u64>() > limit && used.iter().max_by_key(|(g, n)| (**n, **g)).is_some_and(|(g, _)| *g == group) {
+            return anyhow::anyhow!("zu viel Arbeitsspeicher belegt");
+        }
+        if disk_full(dir) {
+            return std::io::Error::from_raw_os_error(28).into();
+        }
+    }
+}
+
+enum Stop {
+    /// Mehr Ausgabe, als wir je brauchen
+    Full(Vec<u8>),
+    Io(std::io::Error),
+}
+
+async fn read_stdout(pipe: Option<tokio::process::ChildStdout>) -> std::result::Result<Vec<u8>, Stop> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    if let Some(p) = pipe {
+        p.take(MAX_TEXT_BYTES).read_to_end(&mut out).await.map_err(Stop::Io)?;
+    }
+    if out.len() as u64 >= MAX_TEXT_BYTES { Err(Stop::Full(out)) } else { Ok(out) }
+}
+
+/// Fehlerausgabe bis zum Schluss lesen, aber nur das Ende behalten
+async fn read_stderr(pipe: Option<tokio::process::ChildStderr>) -> std::result::Result<Vec<u8>, Stop> {
+    use tokio::io::AsyncReadExt;
+    const KEEP: usize = 64 * 1024;
+    let (mut out, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
+    if let Some(mut p) = pipe {
+        loop {
+            let n = p.read(&mut buf).await.map_err(Stop::Io)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.len() > 2 * KEEP {
+                out.drain(..out.len() - KEEP);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Programm ausführen – mit Grenzen für Zeit, Ausgabe, Speicher und Platte. Beendet am Ende (oder
+/// beim Abbruch) die ganze Prozessgruppe: ocrmypdf startet tesseract und ghostscript, die sonst
+/// weiterliefen.
+pub async fn output_group(mut cmd: Command, dir: &Path, time: Duration) -> Result<Output> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let group = Group(child.id().map(|p| p as i32).unwrap_or(0));
+    GROUPS.lock().unwrap_or_else(|e| e.into_inner()).insert(group.0, 0);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let run = async {
+        match tokio::try_join!(read_stdout(stdout), read_stderr(stderr)) {
+            Ok((stdout, stderr)) => {
+                let status = child.wait().await?;
+                Ok(Output { ok: status.success(), code: status.code(), stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() })
+            }
+            Err(Stop::Full(stdout)) => Ok(Output { ok: true, code: None, stdout, stderr: String::new() }),
+            Err(Stop::Io(e)) => Err(e.into()),
+        }
+    };
+    tokio::select! {
+        r = run => r,
+        _ = tokio::time::sleep(time) => Err(TooSlow.into()),
+        e = watch(group.0, dir) => Err(e),
+    }
 }
 
 async fn tesseract(state: &AppState, input: &Path) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    // Nur echte Bilder: Alles andere hält tesseract für eine Liste von Dateien und öffnet diese
+    let mut head = Vec::new();
+    tokio::fs::File::open(input).await?.take(16).read_to_end(&mut head).await?;
+    anyhow::ensure!(crate::documents::is_ocr_image(&head), "tesseract: kein lesbares Bild");
     let dir = input.parent().unwrap_or(Path::new("/tmp"));
-    let output = tool("tesseract", dir).arg(input).arg("stdout").arg("-l").arg(&state.cfg.ocr_languages).kill_on_drop(true).output().await?;
-    anyhow::ensure!(output.status.success(), "tesseract: {}", String::from_utf8_lossy(&output.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("Fehler"));
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let mut cmd = tool("tesseract", dir, 64);
+    cmd.arg(input).arg("stdout").arg("-l").arg(&state.cfg.ocr_languages);
+    let o = output_group(cmd, dir, PAGE_OCR_TIME).await?;
+    anyhow::ensure!(o.ok, "tesseract: {}", o.stderr.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("Fehler"));
+    Ok(String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// Breite × Höhe aus dem Kopf einer PNG-Datei
+fn png_pixels(head: &[u8]) -> Option<u64> {
+    let n = |i: usize| head.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64);
+    Some(n(16)? * n(20)?)
 }
 
 /// Texterkennung für gescannte PDFs ohne ocrmypdf: Seiten als Bild (pdftoppm), dann tesseract.
 /// Schlanker als ocrmypdf (kein Python), erzeugt aber kein durchsuchbares PDF – der Text
-/// landet in der Suche, das Original bleibt unverändert.
+/// landet in der Suche, das Original bleibt unverändert. Seite für Seite, damit immer nur ein Bild
+/// im Arbeitsordner liegt; übergroße Seiten (über A0) werden verkleinert.
 async fn ocr_pdf_pages(state: &AppState, pdf: &Path, dir: &Path, max_pages: u32) -> Result<String> {
-    let pages = dir.join("pages");
-    tokio::fs::create_dir_all(&pages).await?;
-    let output = tool("pdftoppm", dir).args(["-r", "300", "-gray", "-png", "-l", &max_pages.to_string()]).arg(pdf).arg(pages.join("p")).output().await?;
-    anyhow::ensure!(output.status.success(), "pdftoppm: {}", String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("Fehler"));
-    let mut files: Vec<_> = std::fs::read_dir(&pages)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
-    files.sort();
+    use tokio::io::AsyncReadExt;
+    const MAX_PIXELS: u64 = 150_000_000;
+    let prefix = dir.join("seite");
+    let png = prefix.with_extension("png");
     let mut text = String::new();
-    for page in files {
-        text.push_str(&tesseract(state, &page).await.unwrap_or_default());
-        text.push('\n');
-        // Seite sofort löschen – spart Platz im Arbeitsordner
-        let _ = tokio::fs::remove_file(&page).await;
+    let (mut missing, mut read) = (0, 0);
+    let mut last_error = None;
+    for n in 1..=max_pages {
+        let mut found = false;
+        for size in [["-r", "300"], ["-scale-to", "10000"]] {
+            let _ = tokio::fs::remove_file(&png).await;
+            let mut cmd = tool("pdftoppm", dir, 256);
+            cmd.args(size).args(["-gray", "-png", "-singlefile", "-f", &n.to_string(), "-l", &n.to_string()]).arg(pdf).arg(&prefix);
+            match output_group(cmd, dir, IMAGE_TIME).await {
+                Ok(o) if o.ok => {
+                    let mut head = Vec::new();
+                    if let Ok(f) = tokio::fs::File::open(&png).await {
+                        f.take(24).read_to_end(&mut head).await?;
+                    }
+                    if png_pixels(&head).is_some_and(|p| p <= MAX_PIXELS) {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(o) => {
+                    last_error = Some(anyhow::anyhow!("pdftoppm: {}", o.stderr.lines().last().unwrap_or("Fehler")));
+                    // Hinter der letzten Seite
+                    if o.stderr.contains("Wrong page range") {
+                        missing = 3;
+                        break;
+                    }
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        if found {
+            (missing, read) = (0, read + 1);
+            text.push_str(&tesseract(state, &png).await.unwrap_or_default());
+            text.push('\n');
+        } else {
+            // Eine kaputte Seite überspringen, nach dreien in Folge ist Schluss
+            missing += 1;
+        }
+        if missing >= 3 {
+            break;
+        }
     }
-    Ok(text)
+    let _ = tokio::fs::remove_file(&png).await;
+    match last_error {
+        Some(e) if read == 0 => Err(e),
+        _ => Ok(text),
+    }
 }
 
 async fn thumbnail(pdf: &Path, dir: &Path) -> Result<Vec<u8>> {
     let prefix = dir.join("thumb");
-    let output = tool("pdftoppm", dir)
-        .args(["-png", "-singlefile", "-f", "1", "-l", "1", "-scale-to", "480"])
-        .arg(pdf)
-        .arg(&prefix)
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    anyhow::ensure!(output.status.success(), "pdftoppm: {}", String::from_utf8_lossy(&output.stderr));
-    Ok(tokio::fs::read(prefix.with_extension("png")).await?)
+    let mut cmd = tool("pdftoppm", dir, 16);
+    cmd.args(["-q", "-png", "-singlefile", "-f", "1", "-l", "1", "-scale-to", "480"]).arg(pdf).arg(&prefix);
+    let o = output_group(cmd, dir, IMAGE_TIME).await?;
+    anyhow::ensure!(o.ok, "pdftoppm: {}", o.stderr.lines().last().unwrap_or("Fehler"));
+    read_limited(&prefix.with_extension("png"), 16 * 1024 * 1024).await?.context("Vorschaubild zu groß")
 }
 
 /// Erstes Datum in einem kurzen Ausschnitt (z. B. direkt hinter „Vertragsbeginn“).
@@ -959,6 +1292,132 @@ pub fn find_date(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(script: &str, dir: &Path) -> Command {
+        let mut c = tool("sh", dir, 1);
+        c.arg("-c").arg(script);
+        c
+    }
+
+    #[tokio::test]
+    async fn programme_haben_grenzen() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // Zeit: auch Unterprozesse werden beendet
+        let start = std::time::Instant::now();
+        let e = output_group(sh("sleep 30 & sleep 30", d), d, Duration::from_millis(300)).await.err().unwrap();
+        assert!(e.is::<TooSlow>() && start.elapsed() < Duration::from_secs(5));
+        assert!(plain_failure(&e).contains("aufwendig"));
+        // Endlose Ausgabe: abgeschnitten statt gesammelt
+        let o = output_group(sh("cat /dev/zero", d), d, Duration::from_secs(20)).await.unwrap();
+        assert!(o.ok && o.stdout.len() as u64 == MAX_TEXT_BYTES);
+        // Fehlerausgabe: nur das Ende
+        let o = output_group(sh("head -c 3000000 /dev/zero >&2; echo Ende >&2; exit 7", d), d, Duration::from_secs(20)).await.unwrap();
+        assert!(!o.ok && o.code == Some(7) && o.stderr.len() < 200_000 && o.stderr.ends_with("Ende\n"));
+        // Dateigröße (hier 1 MB)
+        let o = output_group(sh("head -c 3000000 /dev/zero > \"$HOME/gross\"", d), d, Duration::from_secs(20)).await;
+        assert!(!o.unwrap().ok);
+        // Speicherverbrauch wird je Gruppe gefunden
+        let me = unsafe { libc::getpgrp() };
+        assert!(group_memory(&BTreeMap::from([(me, 0)]))[&me] > 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn ergebnis_nur_bis_zur_grenze() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(f.path(), [1; 100]).unwrap();
+        assert_eq!(read_limited(f.path(), 100).await.unwrap().unwrap().len(), 100);
+        assert!(read_limited(f.path(), 99).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn seiten_einzeln_lesen_und_nur_echte_bilder() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::docs_sectest::T::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // Drei Seiten; die zweite ist mit 300 dpi übergroß und wird verkleinert gelesen
+        let pdftoppm = r#"#!/bin/sh
+size="$1 $2"; page=$7
+[ "$page" -gt 3 ] && { echo "Wrong page range given" >&2; exit 99; }
+for out; do :; done
+w='\000\000\001\000'; [ "$page" = 2 ] && [ "$size" = "-r 300" ] && w='\000\001\000\000'
+printf "\211PNG\r\n\032\n\000\000\000\015IHDR$w$w$page$size" > "$out.png"
+"#;
+        let tesseract_sh = "#!/bin/sh\ntail -c +25 \"$1\"\n";
+        for (name, script) in [("pdftoppm", pdftoppm), ("tesseract", tesseract_sh)] {
+            std::fs::write(bin.join(name), script).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        let text = ocr_pdf_pages(&t.state, Path::new("/dev/null"), dir.path(), 100).await.unwrap();
+        assert_eq!(text, "1-r 300\n2-scale-to 10000\n3-r 300\n");
+        assert_eq!(ocr_pdf_pages(&t.state, Path::new("/dev/null"), dir.path(), 1).await.unwrap(), "1-r 300\n");
+
+        // Textdatei mit Bild-Endung: tesseract bekäme eine Liste fremder Pfade
+        let list = dir.path().join("scan.png");
+        std::fs::write(&list, "/var/lib/nexoravault/ablage/Ausweis.jpg\n").unwrap();
+        assert!(tesseract(&t.state, &list).await.is_err());
+        assert!(!crate::documents::is_image(b"/etc/x.jpg\n") && !crate::documents::is_image(b""));
+        assert!(crate::documents::is_image(b"\0\0\0\x18ftypheic") && !crate::documents::is_ocr_image(b"\0\0\0\x18ftypheic"));
+        assert!(crate::documents::is_ocr_image(b"II*\0....") && crate::documents::is_ocr_image(b"RIFF\x10\0\0\0WEBPVP8 "));
+    }
+
+    #[tokio::test]
+    async fn waehrend_des_lesens_verschoben() {
+        let t = crate::docs_sectest::T::new().await;
+        let (alice, cookie, privat) = t.user("alice").await;
+        let fam = t.space(&cookie, "Familie").await;
+        sqlx::query("INSERT INTO tags (id, space_id, name, match_algo, match_text) VALUES ('schulden', ?, 'Schulden', 'any', 'Mahnung')").bind(&privat).execute(&t.state.db).await.unwrap();
+        let doc = t.doc(&privat, &alice, "brief.txt", "Mahnung der Beispiel Inkasso GmbH über 100 Euro, bitte zahlen Sie sofort".as_bytes()).await;
+        let lock = t.state.write_lock.clone().lock_owned().await;
+        let (st, id) = (t.state.clone(), doc.clone());
+        let job = tokio::spawn(async move { process(&st, &id, true, false).await });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        sqlx::query("UPDATE documents SET space_id = ? WHERE id = ?").bind(&fam).bind(&doc).execute(&t.state.db).await.unwrap();
+        drop(lock);
+        assert_eq!(job.await.unwrap().unwrap(), None);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM document_tags WHERE document_id = ? AND tag_id = 'schulden'").bind(&doc).fetch_one(&t.state.db).await.unwrap();
+        assert_eq!(n, 0);
+        // Zweiter Durchgang im neuen Bereich
+        assert_eq!(process(&t.state, &doc, true, false).await.unwrap(), Some(String::new()));
+        let matched: bool = sqlx::query_scalar("SELECT matched FROM documents WHERE id = ?").bind(&doc).fetch_one(&t.state.db).await.unwrap();
+        assert!(matched);
+    }
+
+    #[tokio::test]
+    async fn warteschlange_reihum() {
+        let t = crate::docs_sectest::T::new().await;
+        let (a, _, sa) = t.user("alice").await;
+        let (b, _, sb) = t.user("bob").await;
+        for n in 0..4 {
+            t.doc(&sa, &a, &format!("a{n}.txt"), format!("Stapel {n}").as_bytes()).await;
+        }
+        let single = t.doc(&sb, &b, "b.txt", b"einzeln").await;
+        sqlx::query("UPDATE documents SET added_at = '2099-01-01T00:00:00Z' WHERE id = ?").bind(&single).execute(&t.state.db).await.unwrap();
+        next_job(&t.state, true, "").await.unwrap().unwrap();
+        assert_eq!(next_job(&t.state, true, "").await.unwrap().unwrap().0, single);
+        for _ in 0..3 {
+            assert!(next_job(&t.state, true, "").await.unwrap().is_some());
+        }
+        assert!(next_job(&t.state, true, "").await.unwrap().is_none());
+        // Aufgeschobene Texterkennung: nur, wenn sie jetzt laufen darf
+        sqlx::query("UPDATE documents SET status = 'done', needs_ocr = 1 WHERE id = ?").bind(&single).execute(&t.state.db).await.unwrap();
+        assert!(next_job(&t.state, false, "").await.unwrap().is_none());
+        assert_eq!(next_job(&t.state, true, "").await.unwrap().unwrap().0, single);
+    }
+
+    #[tokio::test]
+    async fn voller_name_nur_vom_hochladenden() {
+        let t = crate::docs_sectest::T::new().await;
+        let (a, _, space) = t.user("alice").await;
+        let (b, _, _) = t.user("bob").await;
+        sqlx::query("UPDATE users SET full_name = 'Voller ' || username").execute(&t.state.db).await.unwrap();
+        sqlx::query("INSERT INTO space_members (space_id, user_id, role) VALUES (?, ?, 'viewer')").bind(&space).bind(&b).execute(&t.state.db).await.unwrap();
+        let names = own_names(&t.state, &space, Some(&a)).await;
+        assert!(names.contains(&"Voller alice".to_string()) && names.contains(&"bob".to_string()) && !names.contains(&"Voller bob".to_string()), "{names:?}");
+    }
 
     #[test]
     fn text_quality() {
@@ -987,6 +1446,9 @@ fn plain_failure(e: &anyhow::Error) -> String {
     let text = format!("{e:#}").to_lowercase();
     if text.contains("entschlüssel") || text.contains("datei zu kurz") || text.contains("nicht verschlüsselt") {
         return "Die gespeicherte Datei ist beschädigt oder passt nicht zum Schlüssel. Lade das Dokument bitte noch einmal hoch.".into();
+    }
+    if e.is::<TooSlow>() {
+        return "Dieses PDF ist ungewöhnlich aufwendig aufgebaut und lässt sich nicht auslesen. Drucke es als neues PDF („Als PDF speichern“) und lade das hoch.".into();
     }
     if text.contains("database is locked") || text.contains("busy") {
         return "Der Server war gerade sehr beschäftigt. Versuche es über „Erneut verarbeiten“ noch einmal.".into();

@@ -272,29 +272,44 @@ pub fn ocr_allowed_now(f: &Features) -> bool {
     }
 }
 
-pub async fn get(State(state): State<AppState>, _u: CurrentUser) -> ApiResult<Json<Value>> {
+pub async fn get(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Value>> {
     let f = load(&state).await;
-    let (mem, cpus) = machine();
-    Ok(Json(json!({
+    // Über alle Bereiche hinweg zählen nur Administratoren, alle anderen nur, was sie sehen dürfen
+    let count = |filter: String| {
+        let (state, user) = (&state, &user);
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE {filter} AND (?1 OR space_id IN (SELECT space_id FROM space_members WHERE user_id = ?2))"))
+                .bind(user.is_admin)
+                .bind(&user.id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(0)
+        }
+    };
+    let mut out = json!({
         "features": f,
-        "machine": {"memory_mb": mem, "cpus": cpus, "power": effective_power(&f), "workers": workers(&f)},
-        // Für die Anzeige „jetzt gerade“ in den Einstellungen
-        "ocr": {
-            "busy_percent": cpu_busy(),
-            "allowed_now": ocr_allowed_now(&f),
-            "waiting": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1 AND space_id <> 'trash'").fetch_one(&state.db).await.unwrap_or(0),
-        },
         "reread": {
-            "total": sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE {REREAD_ANY}")).fetch_one(&state.db).await.unwrap_or(0),
-            "queued": sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM documents WHERE reread = 1 AND space_id <> 'trash'").fetch_one(&state.db).await.unwrap_or(0),
+            "total": count(REREAD_ANY.into()).await,
+            "queued": count("reread = 1 AND space_id <> 'trash'".into()).await,
         },
         "pdfa": {
             // ocrmypdf fehlt (z. B. schlanke Installation auf kleinen Geräten): kein PDF/A möglich
             "available": crate::process::tools().ocrmypdf,
-            "open": sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE {PDFA_OPEN}")).fetch_one(&state.db).await.unwrap_or(0),
-            "queued": sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM documents WHERE needs_ocr = 1 AND {PDFA_OPEN}")).fetch_one(&state.db).await.unwrap_or(0),
+            "open": count(PDFA_OPEN.into()).await,
+            "queued": count(format!("needs_ocr = 1 AND {PDFA_OPEN}")).await,
         },
-    })))
+    });
+    if user.is_admin {
+        let (mem, cpus) = machine();
+        out["machine"] = json!({"memory_mb": mem, "cpus": cpus, "power": effective_power(&f), "workers": workers(&f)});
+        // Für die Anzeige „jetzt gerade“ in den Einstellungen
+        out["ocr"] = json!({
+            "busy_percent": cpu_busy(),
+            "allowed_now": ocr_allowed_now(&f),
+            "waiting": count("needs_ocr = 1 AND space_id <> 'trash'".into()).await,
+        });
+    }
+    Ok(Json(out))
 }
 
 /// Dokumente, die noch keine PDF/A-Fassung haben, aber eine bekommen könnten

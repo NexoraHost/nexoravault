@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { Eye, FileText, Files, Pencil, Plus, Search, Send, Trash2, Upload } from 'lucide-react'
-import { api, postBuffer, type SignTemplate } from '../api'
+import { api, postBuffer, spaceLabel, type SignTemplate } from '../api'
 import { useApp } from '../app'
 import ContractTabs from '../components/ContractTabs'
 import PdfView from '../components/PdfView'
 import SignDialog, { type SignTarget } from '../components/SignDialog'
 import SignOff from '../components/SignOff'
+import { draftKeyOf } from '../drafts'
 import { useFeatures } from '../features'
 import { Badge, Button, Card, confirmAction, Empty, Field, Input, Loading, Modal, PageHeader, Select, Textarea, useToast } from '../ui'
 
@@ -14,7 +15,7 @@ const DAYS = [3, 7, 14, 30, 60, 90]
 
 /** Feste Verträge: einmal anlegen, immer wieder verschicken */
 export default function Templates() {
-  const { space, spaces, targetSpace } = useApp()
+  const { space, spaces } = useApp()
   const feats = useFeatures()
   const toast = useToast()
   const nav = useNavigate()
@@ -47,7 +48,7 @@ export default function Templates() {
     }
     load()
   }
-  const add = targetSpace && (
+  const add = spaces.some((s) => s.role !== 'viewer') && (
     <Link to="/contracts/templates/new">
       <Button icon={<Plus className="size-4" />}>Vorlage anlegen</Button>
     </Link>
@@ -137,7 +138,7 @@ Datum: {{Datum}}`
 /** Vorlage anlegen oder bearbeiten – eigene Seite, damit kein Text durch einen Klick daneben verschwindet */
 export function TemplateEdit() {
   const { id } = useParams()
-  const { spaces, targetSpace } = useApp()
+  const { me, spaces, targetSpace } = useApp()
   const feats = useFeatures()
   const toast = useToast()
   const nav = useNavigate()
@@ -153,7 +154,7 @@ export function TemplateEdit() {
   const pick = useRef<HTMLInputElement>(null)
   const set = (p: Partial<typeof form>) => setForm((f) => ({ ...f, ...p }))
   // Am Handy ist „Zurück“ schnell getippt: Angefangenes bleibt in diesem Tab erhalten
-  const draftKey = `nv-vorlage-${id ?? 'neu'}`
+  const draftKey = draftKeyOf(me.id, id)
   const restore = (base: typeof form) => {
     try {
       const d = JSON.parse(sessionStorage.getItem(draftKey) ?? 'null') as typeof form | null
@@ -272,12 +273,17 @@ export function TemplateEdit() {
         <Field label="Name des Vertrags" hint="Steht beim Text als Überschrift im Vertrag und in den E-Mails.">
           <Input value={form.title} onChange={(e) => set({ title: e.target.value })} required minLength={2} maxLength={120} placeholder="z. B. Serververtrag" />
         </Field>
-        {!id && writable.length > 1 && (
+        {!id && (writable.length > 1 || !space_id || writable.some((s) => s.invited)) && (
           <Field label="Bereich">
-            <Select value={space_id} onChange={(e) => set({ space_id: e.target.value })}>
+            <Select value={space_id} onChange={(e) => set({ space_id: e.target.value })} required>
+              {!space_id && (
+                <option value="" disabled>
+                  Bitte wählen
+                </option>
+              )}
               {writable.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name}
+                  {spaceLabel(s)}
                 </option>
               ))}
             </Select>

@@ -4,7 +4,11 @@
 
 use crate::state::AppState;
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::PathBuf,
+    sync::Mutex,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
@@ -55,7 +59,32 @@ pub async fn read(state: &AppState, id: &str, v: Variant) -> Result<Vec<u8>> {
     let sealed = tokio::fs::read(&p).await.with_context(|| format!("{} fehlt", p.display()))?;
     let vault = state.vault.clone();
     let ctx = context(id, v);
-    tokio::task::spawn_blocking(move || vault.open(&sealed, ctx.as_bytes())).await?
+    tokio::task::spawn_blocking(move || vault.open_owned(sealed, ctx.as_bytes())).await?
+}
+
+/// Größe der gespeicherten Datei, ohne sie zu lesen (0, wenn sie fehlt)
+pub async fn stored_size(state: &AppState, id: &str, v: Variant) -> u64 {
+    match path(state, id, v) {
+        Ok(p) => tokio::fs::metadata(p).await.map_or(0, |m| m.len()),
+        Err(_) => 0,
+    }
+}
+
+/// Dokumente, deren Dateien schon liegen, die aber noch nicht in der Datenbank stehen.
+static ARRIVING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Solange dieser Wert lebt, lässt das Aufräumen die Dateien des neuen Dokuments in Ruhe.
+pub struct Arriving(String);
+
+pub fn arriving(id: &str) -> Arriving {
+    ARRIVING.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+    Arriving(id.to_string())
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        ARRIVING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
 }
 
 pub async fn remove_all(state: &AppState, id: &str) {
@@ -66,7 +95,6 @@ pub async fn remove_all(state: &AppState, id: &str) {
     }
 }
 
-/// Entfernt Dateien ohne zugehöriges Dokument (z. B. nach Löschen eines ganzen Bereichs).
 /// Dateien im alten Format (ohne Bindung an das Dokument) einmalig neu verschlüsseln.
 /// Erst danach wird das alte Format abgelehnt.
 pub async fn upgrade_legacy(state: &AppState) -> Result<()> {
@@ -84,9 +112,16 @@ pub async fn upgrade_legacy(state: &AppState) -> Result<()> {
                 Err(_) => false,
             };
             if is_legacy {
-                let data = read(state, &id, v).await.with_context(|| format!("{} nicht lesbar", p.display()))?;
-                write(state, &id, v, &data).await?;
-                upgraded += 1;
+                // Eine unlesbare Datei darf den Start nicht verhindern. Ohne Verschlüsselung kann sie
+                // auch einfach so hochgeladen worden sein – dann bleibt sie, wie sie ist.
+                match read(state, &id, v).await {
+                    Ok(data) if state.vault.mode == crate::crypto::FileMode::Plain && crate::crypto::is_legacy_file(&data) => {}
+                    Ok(data) => {
+                        write(state, &id, v, &data).await?;
+                        upgraded += 1;
+                    }
+                    Err(e) => tracing::error!("{} nicht lesbar, wird übersprungen: {e:#}", p.display()),
+                }
             }
         }
     }
@@ -97,18 +132,42 @@ pub async fn upgrade_legacy(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Entfernt Dateien ohne zugehöriges Dokument (z. B. nach Löschen eines ganzen Bereichs).
+///
+/// Reihenfolge ist wichtig: Datei gesehen → gerade im Ankommen? → in der Datenbank? Ein neues
+/// Dokument meldet sich an, bevor es schreibt, und ab, nachdem es in der Datenbank steht – so
+/// wird nie die Datei eines laufenden Uploads für verwaist gehalten.
 pub async fn collect_garbage(state: &AppState) {
+    // Nacheinander: Viele gelöschte Bereiche sollen nicht viele Durchläufe gleichzeitig auslösen
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let root = state.cfg.data_dir.join("files");
     let Ok(mut shards) = tokio::fs::read_dir(&root).await else { return };
     let mut removed = 0;
     while let Ok(Some(shard)) = shards.next_entry().await {
-        let Ok(mut files) = tokio::fs::read_dir(shard.path()).await else { continue };
-        while let Ok(Some(f)) = files.next_entry().await {
+        let Ok(mut dir) = tokio::fs::read_dir(shard.path()).await else { continue };
+        let mut files = Vec::new();
+        while let Ok(Some(f)) = dir.next_entry().await {
             let name = f.file_name().to_string_lossy().to_string();
-            let Some((id, _)) = name.split_once('.') else { continue };
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE id = ?)").bind(id).fetch_one(&state.db).await.unwrap_or(true);
-            if !exists {
-                let _ = tokio::fs::remove_file(f.path()).await;
+            if let Some((id, _)) = name.split_once('.') {
+                files.push((id.to_string(), f.path()));
+            }
+        }
+        {
+            let arriving = ARRIVING.lock().unwrap_or_else(|e| e.into_inner());
+            files.retain(|(id, _)| !arriving.contains(id));
+        }
+        for chunk in files.chunks(300) {
+            let mut q = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM documents WHERE id IN (");
+            let mut sep = q.separated(", ");
+            for (id, _) in chunk {
+                sep.push_bind(id);
+            }
+            q.push(")");
+            let Ok(known) = q.build_query_scalar::<String>().fetch_all(&state.db).await else { continue };
+            let known: HashSet<String> = known.into_iter().collect();
+            for (_, path) in chunk.iter().filter(|(id, _)| !known.contains(id)) {
+                let _ = tokio::fs::remove_file(path).await;
                 removed += 1;
             }
         }

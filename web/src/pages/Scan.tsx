@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ArrowDown, ArrowUp, Camera, Check, FileUp, ImagePlus, Maximize, RotateCw, ScanLine, Trash2, X } from 'lucide-react'
 import { useApp } from '../app'
+import { spaceLabel } from '../api'
 import { findPaper, flatten, loadPhoto, makePdf, rotate, toJpeg, type Filter, type Quad } from '../scan'
 import { Button, Card, cx, Field, Input, PageHeader, Select, Spinner, useToast } from '../ui'
 import { nativeApp } from '../native'
@@ -48,7 +49,7 @@ export default function Scan() {
   const [queue, setQueue] = useState<File[]>([])
   const [filter, setFilter] = useState<Filter>(loadFilter)
   const [busy, setBusy] = useState('')
-  const [spaceId, setSpaceId] = useState(targetSpace?.id && editable.some((s) => s.id === targetSpace.id) ? targetSpace.id : (editable[0]?.id ?? ''))
+  const [spaceId, setSpaceId] = useState(targetSpace?.id ?? '')
   const [name, setName] = useState('')
 
   useEffect(() => {
@@ -261,9 +262,14 @@ export default function Scan() {
                 </Field>
                 <Field label="Ablegen in">
                   <Select value={spaceId} onChange={(e) => setSpaceId(e.target.value)}>
+                    {!spaceId && (
+                      <option value="" disabled>
+                        Bitte wählen
+                      </option>
+                    )}
                     {editable.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.name}
+                        {spaceLabel(s)}
                       </option>
                     ))}
                   </Select>

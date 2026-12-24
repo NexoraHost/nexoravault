@@ -41,8 +41,9 @@ pub async fn security_headers(State(state): State<AppState>, req: Request, next:
     if !h.contains_key("content-security-policy") {
         h.insert(
             "content-security-policy",
+            // 'wasm-unsafe-eval': pdf.js braucht WebAssembly für JPEG-2000-Bilder (erlaubt kein eval)
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
             ),
         );
     }

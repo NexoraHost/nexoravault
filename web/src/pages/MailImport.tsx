@@ -1,7 +1,7 @@
 import { useDocTypes } from '../features'
 import { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Eye, Inbox, Mail, Pencil, Play, Plus, Plug, Trash2, XCircle } from 'lucide-react'
-import { api, type MailAccount, type MailImport, type MailPreview, type MailRule } from '../api'
+import { api, spaceLabel, type MailAccount, type MailImport, type MailPreview, type MailRule } from '../api'
 import { useApp, useMeta } from '../app'
 import { fmtDateTime, fmtSize, fmtTime, relDays } from '../format'
 import { TagPicker } from '../components/Pickers'
@@ -373,7 +373,7 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
     exclude_subject: rule?.exclude_subject ?? '',
     file_types: (rule?.file_types ?? 'pdf').split(',').filter(Boolean),
     consume: rule?.consume ?? ('attachments' as MailRule['consume']),
-    space_id: rule?.space_id ?? editable[0]?.id ?? '',
+    space_id: rule?.space_id ?? editable.find((s) => !s.invited)?.id ?? '',
     title_from: rule?.title_from ?? ('subject' as MailRule['title_from']),
     correspondent_mode: rule?.correspondent_mode ?? ('sender' as MailRule['correspondent_mode']),
     correspondent_id: rule?.correspondent_id ?? null,
@@ -554,9 +554,14 @@ function RuleEditor({ account, rule, folders, onClose, onSaved }: { account: Mai
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Bereich">
               <Select value={form.space_id} onChange={(e) => changeSpace(e.target.value)} required>
+                {!form.space_id && (
+                  <option value="" disabled>
+                    Bitte wählen
+                  </option>
+                )}
                 {editable.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.name}
+                    {spaceLabel(s)}
                   </option>
                 ))}
               </Select>

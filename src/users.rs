@@ -1,12 +1,15 @@
 //! Eigenes Konto und Nutzerverwaltung (Admin).
 
 use crate::{
-    auth::{create_user, hash_password, validate_password, AdminUser, CurrentUser},
+    auth::{create_user, hash_password_async, validate_password, AdminUser, CurrentUser},
     error::{bad, ApiError, ApiResult},
     state::AppState,
+    throttle::{release_attempt, reserve_attempt},
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -29,14 +32,16 @@ pub struct CalendarStatus {
     client: String,
 }
 
-pub async fn me(State(state): State<AppState>, user: CurrentUser) -> ApiResult<Json<Me>> {
+pub async fn me(State(state): State<AppState>, user: CurrentUser, headers: HeaderMap) -> ApiResult<impl IntoResponse> {
     let calendar: Option<CalendarStatus> =
         sqlx::query_as("SELECT ics_created_at AS created_at, ics_last_fetch AS last_fetch, ics_client AS client FROM users WHERE id = ? AND ics_token_hash IS NOT NULL")
             .bind(&user.id)
             .fetch_optional(&state.db)
             .await?;
     let two_factor = crate::twofa::enabled(&state, &user.id).await?;
-    Ok(Json(Me { user, two_factor, has_calendar: calendar.is_some(), calendar }))
+    // Geräte, die schon vor der Einführung angemeldet waren, jetzt merken
+    let device = crate::auth::device_header(&state, &user.id, &headers, false).await;
+    Ok((device, Json(Me { user, two_factor, has_calendar: calendar.is_some(), calendar })))
 }
 
 #[derive(Deserialize)]
@@ -58,7 +63,11 @@ pub async fn update_me(State(state): State<AppState>, user: CurrentUser, Json(b)
     if !b.email.is_empty() && !b.email.contains('@') {
         return Err(bad("Ungültige E-Mail-Adresse"));
     }
-    crate::auth::email_free(&state, b.email.trim(), &user.id).await?;
+    if !b.email.trim().is_empty() && b.email.trim().to_lowercase() != user.email.to_lowercase() {
+        // Wenige Wechsel am Tag – sonst ließe sich ausprobieren, welche Adressen andere Konten haben
+        reserve_attempt(&state, "mailchange", &user.id)?;
+        crate::auth::email_free(&state, b.email.trim(), &user.id).await?;
+    }
     sqlx::query("UPDATE users SET display_name = ?, email = ?, full_name = ?, address = ?, notify_email = ? WHERE id = ?")
         .bind(b.display_name.trim())
         .bind(b.email.trim())
@@ -79,18 +88,24 @@ pub struct PasswordBody {
 
 pub async fn change_password(State(state): State<AppState>, user: CurrentUser, headers: axum::http::HeaderMap, Json(b): Json<PasswordBody>) -> ApiResult<Json<Value>> {
     // Auch mit fremder Sitzung (offenes Gerät) soll niemand das Passwort durchprobieren können
-    let key = format!("pw:{}", user.id);
-    crate::auth::reserve_attempt(&state, &key).await?;
+    reserve_attempt(&state, "pw", &user.id)?;
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?").bind(&user.id).fetch_one(&state.db).await?;
-    if !crate::auth::verify_password_async(&b.current, &hash).await {
+    if !crate::auth::verify_password_async(&b.current, &hash, true).await? {
         return Err(bad("Das aktuelle Passwort stimmt nicht"));
     }
-    crate::auth::release_attempt(&state, &key).await;
+    release_attempt(&state, "pw", &user.id);
     validate_password(&b.new)?;
-    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&b.new)?).bind(&user.id).execute(&state.db).await?;
-    // Alle anderen Anmeldungen beenden (falls das alte Passwort oder ein Gerät in falsche Hände kam)
+    let new = hash_password_async(&b.new).await?;
     let current = crate::auth::session_cookie(&headers).map(|t| crate::crypto::sha256_hex(t.as_bytes())).unwrap_or_default();
-    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id <> ?").bind(&user.id).bind(current).execute(&state.db).await?;
+    let mut tx = state.db.begin().await?;
+    // Nur, wenn das eben geprüfte Passwort noch gilt (es könnte gerade zurückgesetzt worden sein)
+    let n = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?").bind(new).bind(&user.id).bind(&hash).execute(&mut *tx).await?.rows_affected();
+    if n == 0 {
+        return Err(bad("Das aktuelle Passwort stimmt nicht"));
+    }
+    // Alle anderen Anmeldungen beenden (falls das alte Passwort oder ein Gerät in falsche Hände kam)
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id <> ?").bind(&user.id).bind(current).execute(&mut *tx).await?;
+    tx.commit().await?;
     crate::audit::log(&state.db, Some(&user.id), None, "user.password", &user.id, "").await;
     Ok(Json(json!({"ok": true})))
 }
@@ -162,9 +177,17 @@ pub struct CreateBody {
     email: String,
     password: String,
     is_admin: bool,
+    /// Eigenes Passwort (und Code) des Administrators – nötig, wenn es um fremde Zugänge oder Adminrechte geht
+    #[serde(default)]
+    current_password: String,
+    #[serde(default)]
+    code: String,
 }
 
 pub async fn create(State(state): State<AppState>, AdminUser(admin): AdminUser, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
+    if b.is_admin {
+        crate::twofa::confirm(&state, &admin, &b.current_password, &b.code).await?;
+    }
     let id = create_user(&state, b.username.trim(), &b.email, &b.password, b.is_admin).await?;
     crate::audit::log(&state.db, Some(&admin.id), None, "user.create", &id, if b.is_admin { "Administrator" } else { "" }).await;
     Ok(Json(json!({"id": id})))
@@ -178,6 +201,11 @@ pub struct UpdateBody {
     /// Handy verloren: Zwei-Faktor-Anmeldung dieses Kontos abschalten
     #[serde(default)]
     reset_two_factor: bool,
+    /// Eigenes Passwort (und Code) des Administrators – nötig, wenn es um fremde Zugänge oder Adminrechte geht
+    #[serde(default)]
+    current_password: String,
+    #[serde(default)]
+    code: String,
 }
 
 pub async fn update(State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>, Json(b): Json<UpdateBody>) -> ApiResult<Json<Value>> {
@@ -185,57 +213,104 @@ pub async fn update(State(state): State<AppState>, AdminUser(admin): AdminUser, 
         return Err(bad("Du kannst dir die eigenen Adminrechte nicht entziehen"));
     }
     let password = b.password.filter(|p| !p.is_empty());
+    // Der Weg fürs eigene Konto verlangt das bisherige Passwort bzw. den Code – hier nicht umgehbar.
+    // Ausgesperrt? Auf dem Server: nexoravault reset-password bzw. reset-2fa
+    if id == admin.id && (password.is_some() || b.reset_two_factor) {
+        return Err(bad("Dein eigenes Passwort und deine Zwei-Faktor-Anmeldung änderst du unter „Mein Konto“"));
+    }
     if let Some(pw) = &password {
         validate_password(pw)?;
     }
-    let n = sqlx::query("UPDATE users SET is_admin = ?, disabled = ? WHERE id = ?").bind(b.is_admin).bind(b.disabled).bind(&id).execute(&state.db).await?.rows_affected();
+    let (was_admin, was_disabled): (bool, bool) = sqlx::query_as("SELECT is_admin, disabled FROM users WHERE id = ?").bind(&id).fetch_optional(&state.db).await?.ok_or(ApiError::NotFound)?;
+    let new_admin = b.is_admin && !b.disabled && (!was_admin || was_disabled);
+    if new_admin || password.is_some() || b.reset_two_factor {
+        crate::twofa::confirm(&state, &admin, &b.current_password, &b.code).await?;
+    }
+    let hash = match &password {
+        Some(pw) => Some(hash_password_async(pw).await?),
+        None => None,
+    };
+    let mut tx = state.db.begin().await?;
+    let n = sqlx::query("UPDATE users SET is_admin = ?, disabled = ?, password_hash = COALESCE(?, password_hash) WHERE id = ?").bind(b.is_admin).bind(b.disabled).bind(&hash).bind(&id).execute(&mut *tx).await?.rows_affected();
     if n == 0 {
         return Err(ApiError::NotFound);
     }
     if b.reset_two_factor {
-        crate::twofa::clear(&state, &id).await?;
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
+        crate::twofa::clear(&mut *tx, &id).await?;
     }
+    if b.reset_two_factor || hash.is_some() || b.disabled {
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     let detail = format!("Admin: {}, gesperrt: {}, Passwort neu: {}, 2FA zurückgesetzt: {}", b.is_admin, b.disabled, password.is_some(), b.reset_two_factor);
     crate::audit::log(&state.db, Some(&admin.id), None, "user.update", &id, &detail).await;
-    if let Some(pw) = password {
-        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash_password(&pw)?).bind(&id).execute(&state.db).await?;
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
-    }
-    if b.disabled {
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&state.db).await?;
-    }
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+pub struct DeleteQuery {
+    /// Bereiche, in denen sonst nur Leser sind: „handover“ = ein Leser wird Besitzer, „delete“ = löschen
+    readonly_spaces: Option<String>,
+}
+
 /// Löscht den Nutzer. Bereiche, in denen er alleiniger Besitzer war, gehen an einen anderen
-/// Bearbeiter über; ohne weitere Mitglieder werden sie mit allen Daten gelöscht.
-pub async fn delete(State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+/// Bearbeiter über; ohne weitere Mitglieder werden sie mit allen Daten gelöscht. Gibt es nur noch
+/// Leser, entscheidet der Administrator – aus „nur ansehen“ wird nie stillschweigend „Besitzer“.
+pub async fn delete(State(state): State<AppState>, AdminUser(admin): AdminUser, Path(id): Path<String>, Query(q): Query<DeleteQuery>) -> ApiResult<Json<Value>> {
     if id == admin.id {
         return Err(bad("Du kannst dich nicht selbst löschen"));
     }
     let mut tx = state.db.begin().await?;
     let owned: Vec<String> = sqlx::query_scalar("SELECT space_id FROM space_members WHERE user_id = ? AND role = 'owner'").bind(&id).fetch_all(&mut *tx).await?;
     let mut orphaned = Vec::new();
+    let mut heirs: Vec<(String, String)> = Vec::new();
+    let mut readers: Vec<String> = Vec::new();
     for space in owned {
         let other_owner: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_members WHERE space_id = ? AND role = 'owner' AND user_id <> ?").bind(&space).bind(&id).fetch_one(&mut *tx).await?;
         if other_owner > 0 {
             continue;
         }
-        let heir: Option<String> = sqlx::query_scalar("SELECT user_id FROM space_members WHERE space_id = ? AND user_id <> ? ORDER BY role = 'editor' DESC LIMIT 1").bind(&space).bind(&id).fetch_optional(&mut *tx).await?;
+        let others: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT u.id, u.username, m.role = 'editor' AND u.disabled = 0 FROM space_members m JOIN users u ON u.id = m.user_id
+             WHERE m.space_id = ? AND m.user_id <> ? ORDER BY u.disabled, m.role = 'editor' DESC, u.username",
+        )
+        .bind(&space)
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let heir = others.iter().find(|o| o.2).or_else(|| others.first().filter(|_| q.readonly_spaces.as_deref() == Some("handover")));
         match heir {
-            Some(h) => {
-                sqlx::query("UPDATE space_members SET role = 'owner' WHERE space_id = ? AND user_id = ?").bind(&space).bind(h).execute(&mut *tx).await?;
-            }
-            None => orphaned.push(space),
+            Some(h) => heirs.push((space, h.0.clone())),
+            None if others.is_empty() || q.readonly_spaces.as_deref() == Some("delete") => orphaned.push(space),
+            None => readers.push(others[0].1.clone()),
         }
     }
+    if !readers.is_empty() {
+        let n = readers.len();
+        readers.sort();
+        readers.dedup();
+        return Err(ApiError::Conflict(format!(
+            "{} dieses Kontos {} sonst niemanden, der bearbeiten darf (nur ansehen: {}). Entscheide, ob diese Person Besitzer wird oder alles darin gelöscht wird.",
+            if n == 1 { "Ein Bereich".to_string() } else { format!("{n} Bereiche") },
+            if n == 1 { "hat" } else { "haben" },
+            readers.join(", ")
+        )));
+    }
+    for (space, heir) in &heirs {
+        sqlx::query("UPDATE space_members SET role = 'owner' WHERE space_id = ? AND user_id = ?").bind(space).bind(heir).execute(&mut *tx).await?;
+    }
     for space in &orphaned {
+        crate::sign::check_space_delete(&mut tx, space).await?;
         sqlx::query("DELETE FROM spaces WHERE id = ?").bind(space).execute(&mut *tx).await?;
     }
+    // Teilen-Links des Kontos beenden – sonst blieben sie ohne Ersteller weiter gültig
+    sqlx::query("DELETE FROM share_links WHERE created_by = ?").bind(&id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;
     crate::audit::log(&state.db, Some(&admin.id), None, "user.delete", &id, "").await;
+    for (space, heir) in &heirs {
+        crate::audit::log(&state.db, Some(&admin.id), Some(space), "space.owner", heir, "Besitzer gelöscht").await;
+    }
     // Suchindex der mitgelöschten Dokumente entfernen (DSGVO: wirklich weg)
     crate::documents::unindex_orphans(&state.db).await?;
     crate::storage::collect_garbage(&state).await;

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react'
-import { CheckCircle2, Download, FileSignature, Mail, ShieldCheck, TriangleAlert } from 'lucide-react'
+import { CheckCircle2, Download, ExternalLink, FileSignature, Mail, ShieldCheck, TriangleAlert } from 'lucide-react'
 import { api } from '../api'
+import type { PdfCheck } from '../components/PdfView'
 import SignaturePad, { type Strokes } from '../components/SignaturePad'
 import { Button, Field, friendlyError, Input, Loading, Textarea } from '../ui'
 const PdfView = lazy(() => import('../components/PdfView'))
@@ -175,6 +176,34 @@ function Confirm({ token, info, onDone }: { token: string; info: Opened; onDone:
   )
 }
 
+/** Kann nicht alles angezeigt werden, darf auch nicht unterschrieben werden. */
+function Incomplete({ pages, sender, onRetry }: { pages: number[]; sender: string; onRetry: () => void }) {
+  const known = pages.filter((n) => n > 0)
+  return (
+    <div role="alert" className="rounded-xl border border-bad/30 bg-bad/10 px-4 py-3 text-sm">
+      <p className="flex gap-2 font-medium text-bad">
+        <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+        {known.length === 0
+          ? 'Ein Teil des Dokuments lässt sich hier nicht anzeigen.'
+          : known.length === 1
+            ? `Seite ${known[0]} lässt sich hier nicht vollständig anzeigen.`
+            : `Die Seiten ${known.slice(0, 20).join(', ')}${known.length > 20 ? ' …' : ''} lassen sich hier nicht vollständig anzeigen.`}
+      </p>
+      <p className="mt-1.5 text-muted">
+        Damit du nichts unterschreibst, was du nicht sehen konntest, ist das Unterschreiben gesperrt. Öffne die Datei, um sie ganz anzusehen, und bitte {sender}, dir das Dokument als neu erzeugtes PDF zu schicken.
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <a href="/api/sign/file" target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-line bg-surface px-3.5 font-medium">
+          <ExternalLink className="size-4" /> Datei öffnen
+        </a>
+        <Button variant="ghost" className="min-h-11" onClick={onRetry}>
+          Noch einmal versuchen
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 /** Schritt 2: lesen und unterschreiben */
 function Document({ d, reload }: { d: Details; reload: () => Promise<void> }) {
   const [name, setName] = useState(d.me.name)
@@ -185,6 +214,21 @@ function Document({ d, reload }: { d: Details; reload: () => Promise<void> }) {
   const [declining, setDeclining] = useState(false)
   const [reason, setReason] = useState('')
   const [declined, setDeclined] = useState(false)
+  // Unterschreiben erst, wenn jede Seite nachweislich vollständig angezeigt werden kann
+  const [check, setCheck] = useState<PdfCheck | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const onCheck = useCallback((c: PdfCheck) => setCheck(c.state === 'ok' && c.pages !== d.pages ? { state: 'bad', pages: [0] } : c), [d.pages])
+  const incomplete = check?.state === 'bad' && (
+    <Incomplete
+      pages={check.pages}
+      sender={d.sender}
+      onRetry={() => {
+        setCheck(null)
+        setAttempt((n) => n + 1)
+        window.scrollTo(0, 0)
+      }}
+    />
+  )
 
   // Nach der eigenen Unterschrift: nachsehen, ob alle fertig sind
   const waiting = d.me.status === 'signed' && d.status !== 'done'
@@ -242,11 +286,18 @@ function Document({ d, reload }: { d: Details; reload: () => Promise<void> }) {
         Von {d.sender} · {d.pages} {d.pages === 1 ? 'Seite' : 'Seiten'}
       </p>
       {d.message && <p className="mt-4 whitespace-pre-wrap rounded-xl border border-line bg-surface px-4 py-3 text-sm">{d.message}</p>}
+      {incomplete && <div className="mt-5">{incomplete}</div>}
       <div className="mt-5">
         <Suspense fallback={<Loading />}>
-          <PdfView url="/api/sign/file" />
+          <PdfView key={attempt} url="/api/sign/file" onCheck={onCheck} />
         </Suspense>
       </div>
+      <p className="text-center text-xs text-muted">
+        Anzeige unklar?{' '}
+        <a href="/api/sign/file" target="_blank" rel="noreferrer" className="underline hover:text-fg">
+          Datei öffnen
+        </a>
+      </p>
 
       <section className="mt-8 rounded-2xl border border-line bg-surface p-5">
         <h2 className="text-lg font-semibold">Unterschreiben</h2>
@@ -254,6 +305,7 @@ function Document({ d, reload }: { d: Details; reload: () => Promise<void> }) {
           className="mt-4 space-y-5"
           onSubmit={(e) => {
             e.preventDefault()
+            if (check?.state !== 'ok') return
             run('/sign/submit', { signer: d.me.id, name, strokes, consent, sha256: d.sha256 }, reload)
           }}
         >
@@ -269,7 +321,11 @@ function Document({ d, reload }: { d: Details; reload: () => Promise<void> }) {
             {d.consent}
           </label>
           <ErrorText text={error} />
-          <Button type="submit" loading={busy} disabled={!consent || !strokes.length || name.trim().length < 2} icon={<FileSignature className="size-4" />} className="min-h-12 w-full text-base">
+          {incomplete}
+          {check?.state !== 'ok' && !incomplete && (
+            <p className="text-center text-sm text-muted">Dokument wird vollständig geladen{check?.state === 'checking' ? ` – Seite ${check.page} von ${check.pages}` : ''} …</p>
+          )}
+          <Button type="submit" loading={busy} disabled={check?.state !== 'ok' || !consent || !strokes.length || name.trim().length < 2} icon={<FileSignature className="size-4" />} className="min-h-12 w-full text-base">
             Verbindlich unterschreiben
           </Button>
         </form>

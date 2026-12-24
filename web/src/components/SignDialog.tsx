@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
-import { Eye, Plus, Send, X } from 'lucide-react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { Eye, Plus, Send, TriangleAlert, X } from 'lucide-react'
 import { api, type SignTemplate } from '../api'
 import { useApp } from '../app'
 import { Button, Field, Input, Loading, Modal, Select, Textarea, useToast } from '../ui'
@@ -10,6 +10,45 @@ const TemplatePreview = lazy(() => import('../pages/Templates').then((m) => ({ d
 
 /** Dokument oder Vorlage */
 export type SignTarget = { id: string; title: string; template?: SignTemplate }
+
+/** So lange wartet das Senden höchstens auf die Prüfung. Danach schützt die Prüfung beim Empfänger. */
+const CHECK_WAIT = 15_000
+
+type Trouble = { pages: number[]; names: string }
+
+/**
+ * Prüft im Hintergrund, während man die Namen eintippt, ob der Empfänger alles sehen könnte – sonst
+ * wäre das Unterschreiben bei ihm gesperrt. Selbst geschriebene Vorlagen erzeugt der Server; die passen immer.
+ */
+function usePdfCheck(doc: SignTarget | null) {
+  const [trouble, setTrouble] = useState<Trouble | null>(null)
+  const [progress, setProgress] = useState('')
+  const result = useRef<Promise<Trouble | null>>(Promise.resolve(null))
+  const url = !doc || doc.template?.kind === 'text' ? '' : doc.template ? `/api/sign-templates/${doc.id}/file` : `/api/documents/${doc.id}/file`
+  useEffect(() => {
+    setTrouble(null)
+    setProgress('')
+    result.current = Promise.resolve(null)
+    if (!url) return
+    const stop = new AbortController()
+    result.current = (async () => {
+      try {
+        const { checkPdf, pageNames } = await import('./PdfView')
+        if (stop.signal.aborted) return null
+        const pages = await checkPdf(url, stop.signal, (n, all) => !stop.signal.aborted && setProgress(`Seite ${n} von ${all}`))
+        if (stop.signal.aborted || !pages.length) return null
+        const t = { pages, names: pageNames(pages) }
+        setTrouble(t)
+        return t
+      } catch {
+        return null // Nicht zu öffnen (z. B. Passwort): Der Server nennt beim Senden den Grund
+      }
+    })()
+    return () => stop.abort()
+  }, [url])
+  const wait = () => Promise.race([result.current, new Promise<null>((r) => setTimeout(() => r(null), CHECK_WAIT))])
+  return { trouble, progress, wait }
+}
 
 /** Dokument oder Vorlage zum Unterschreiben verschicken */
 export default function SignDialog({ doc, onClose, onSent }: { doc: SignTarget | null; onClose: () => void; onSent: (id: string) => void }) {
@@ -22,6 +61,9 @@ export default function SignDialog({ doc, onClose, onSent }: { doc: SignTarget |
   const [values, setValues] = useState<Record<string, string>>({})
   const [preview, setPreview] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [anyway, setAnyway] = useState(false)
+  const { trouble, progress, wait } = usePdfCheck(doc)
+  const warning = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (doc) {
       setPeople(Array.from({ length: doc.template?.people ?? 1 }, empty))
@@ -29,6 +71,7 @@ export default function SignDialog({ doc, onClose, onSent }: { doc: SignTarget |
       setDays(String(doc.template?.days ?? 14))
       setValues({})
       setPreview(false)
+      setAnyway(false)
     }
   }, [doc?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   const set = (i: number, p: Partial<Person>) => setPeople((l) => l.map((x, n) => (n === i ? { ...x, ...p } : x)))
@@ -38,6 +81,11 @@ export default function SignDialog({ doc, onClose, onSent }: { doc: SignTarget |
     if (!doc) return
     setBusy(true)
     try {
+      if (!anyway && (await wait())) {
+        // Erst nach dem nächsten Zeichnen steht der Hinweis sicher da
+        setTimeout(() => warning.current?.scrollIntoView({ block: 'end' }), 50)
+        return
+      }
       const r = await api<{ id: string; problems: string[] }>('/signatures', { body: { ...(doc.template ? { template_id: doc.id, values } : { document_id: doc.id }), message, days: Number(days), signers: people } })
       if (r.problems.length) r.problems.forEach((p) => toast.error(p))
       else toast.ok('Bereit zum Unterschreiben')
@@ -160,6 +208,26 @@ export default function SignDialog({ doc, onClose, onSent }: { doc: SignTarget |
         <p className="rounded-lg border border-line bg-surface-2/50 px-3 py-2.5 text-xs text-muted">
           Das ist eine <strong>einfache elektronische Signatur</strong> mit Nachweisen. Sie passt für Verträge ohne vorgeschriebene Form, z. B. Server-, Hosting- oder Dienstleistungsverträge. Verlangt das Gesetz die Schriftform (z. B. Kündigung oder Befristung eines Arbeitsvertrags, Bürgschaft von Privatpersonen), reicht sie nicht.
         </p>
+        {busy && !trouble && progress && (
+          <p role="status" className="text-xs text-muted">
+            Das PDF wird noch geprüft: {progress}
+          </p>
+        )}
+        {trouble && (
+          <div ref={warning} role="alert" className="rounded-xl border border-bad/30 bg-bad/10 px-4 py-3 text-sm">
+            <p className="flex gap-2 font-medium text-bad">
+              <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+              {trouble.names ? `${trouble.names} ${trouble.names.startsWith('Die') ? 'lassen' : 'lässt'} sich nicht vollständig anzeigen.` : 'Ein Teil des Dokuments lässt sich nicht anzeigen.'}
+            </p>
+            <p className="mt-1.5 text-muted">
+              Der Empfänger könnte wahrscheinlich nicht unterschreiben. Öffne das Dokument, drucke es als neues PDF („Als PDF speichern“) und verschicke das neue.
+            </p>
+            <label className="mt-2 flex min-h-11 cursor-pointer items-center gap-2.5">
+              <input type="checkbox" checked={anyway} onChange={(e) => setAnyway(e.target.checked)} className="size-4 shrink-0 accent-[var(--color-accent)]" />
+              Trotzdem senden
+            </label>
+          </div>
+        )}
       </form>
     </Modal>
   )

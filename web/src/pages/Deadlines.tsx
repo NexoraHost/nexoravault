@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { CalendarClock, Check, FileText, Handshake, Plus } from 'lucide-react'
-import { api, type Contract, type Deadline } from '../api'
+import { api, spaceLabel, type Contract, type Deadline } from '../api'
 import { useApp } from '../app'
 import { daysUntil, DEADLINE_KINDS, fmtDate, relDays } from '../format'
 import { Badge, Button, Card, confirmAction, cx, Empty, Field, Input, Loading, Modal, PageHeader, Select, Textarea, useToast } from '../ui'
@@ -23,7 +23,7 @@ interface Item {
 export default function Deadlines() {
   const { id } = useParams()
   const nav = useNavigate()
-  const { space, revision, targetSpace, bump } = useApp()
+  const { space, spaces, revision, targetSpace, bump } = useApp()
   const [deadlines, setDeadlines] = useState<Deadline[] | null>(null)
   const [contracts, setContracts] = useState<Contract[]>([])
   const [showDone, setShowDone] = useState(false)
@@ -86,8 +86,8 @@ export default function Deadlines() {
         title="Fristen"
         subtitle="Kündigungsfristen deiner Verträge und eigene Termine – Garantie, TÜV, Rechnungen, Ausweis …"
         actions={
-          targetSpace && (
-            <Button icon={<Plus className="size-4" />} onClick={() => setEdit({ space_id: targetSpace.id })}>
+          spaces.some((s) => s.role !== 'viewer') && (
+            <Button icon={<Plus className="size-4" />} onClick={() => setEdit({ space_id: targetSpace?.id })}>
               Frist eintragen
             </Button>
           )
@@ -184,14 +184,14 @@ function Row({ item, onToggle, onOpen }: { item: Item; onToggle: (d: Deadline) =
 }
 
 export function DeadlineModal({ open, initial, onClose, onSaved }: { open: boolean; initial: Partial<Deadline>; onClose: () => void; onSaved: () => void }) {
-  const { spaces } = useApp()
+  const { spaces, targetSpace } = useApp()
   const toast = useToast()
   const [form, setForm] = useState({ space_id: '', title: '', kind: 'other' as Deadline['kind'], due_date: '', remind_days: 7, notes: '', document_id: null as string | null, done: false, in_calendar: true })
   const [busy, setBusy] = useState(false)
   useEffect(() => {
     if (open)
       setForm({
-        space_id: initial.space_id ?? spaces.find((s) => s.role !== 'viewer')?.id ?? '',
+        space_id: initial.space_id ?? targetSpace?.id ?? '',
         title: initial.title ?? '',
         kind: initial.kind ?? 'other',
         due_date: initial.due_date ?? '',
@@ -270,12 +270,17 @@ export function DeadlineModal({ open, initial, onClose, onSaved }: { open: boole
         <Field label="Erinnern" hint="Tage vorher per E-Mail (und im Kalender-Abo)">
           <Input type="number" min={0} max={365} value={form.remind_days} onChange={(e) => set('remind_days', Number(e.target.value))} />
         </Field>
-        {editable.length > 1 && !form.document_id && (
+        {(editable.length > 1 || !form.space_id || editable.some((s) => s.invited)) && !form.document_id && (
           <Field label="Bereich">
-            <Select value={form.space_id} onChange={(e) => set('space_id', e.target.value)}>
+            <Select value={form.space_id} onChange={(e) => set('space_id', e.target.value)} required>
+              {!form.space_id && (
+                <option value="" disabled>
+                  Bitte wählen
+                </option>
+              )}
               {editable.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name}
+                  {spaceLabel(s)}
                 </option>
               ))}
             </Select>

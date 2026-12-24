@@ -1,6 +1,6 @@
 [package]
 name = "nexoravault"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["NexoraHost"]
@@ -12,6 +12,10 @@ anyhow = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["multipart", "macros"] }
+# Direkt statt über axum::serve, um Zeitgrenzen für Verbindungen setzen zu können (bringt axum ohnehin mit)
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "set-header", "limit", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -58,9 +62,6 @@ webpki-roots = "1"
 mail-parser = "0.11"
 # Word-/LibreOffice-Text und ZIP-Anhänge lesen (nur einzelne Einträge, nie auf die Platte entpacken)
 zip = { version = "9", default-features = false, features = ["deflate"] }
-
-[dev-dependencies]
-tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]
 lto = "fat"

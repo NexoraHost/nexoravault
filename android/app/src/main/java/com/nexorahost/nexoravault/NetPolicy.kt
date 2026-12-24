@@ -29,6 +29,28 @@ object NetPolicy {
 
     fun hostOf(url: String): String? = runCatching { URI(url).host }.getOrNull()
 
+    private val ADDRESS = Regex("(https?)://([a-z0-9._-]+|\\[[0-9a-f:.]+])(:\\d{1,5})?(/[a-z0-9._~/-]*)?", RegexOption.IGNORE_CASE)
+
+    /**
+     * Server-Adresse aus einem Link: nur Schema, Host, Port und Pfad. Alles, was im Dialog einen
+     * anderen Host vortäuschen könnte (`https://bank.de@boese.example`, `\\`, `#` …), fällt durch.
+     */
+    fun cleanAddress(raw: String?): String? {
+        val m = ADDRESS.matchEntire(raw?.trim() ?: return null) ?: return null
+        val (scheme, host, port, path) = m.destructured
+        return scheme.lowercase() + "://" + host.lowercase() + port + path.trimEnd('/')
+    }
+
+    /** Host einer (geprüften) Adresse, auch mit Unterstrich – den lehnt java.net.URI ab. */
+    fun hostPart(url: String): String = url.substringAfter("://").substringBefore('/').let { if (it.startsWith("[")) it.substringBefore(']') + "]" else it.substringBefore(':') }.lowercase()
+
+    /**
+     * Darf die App ohne Rückfrage auf diese Adresse wechseln? Nur auf die gemerkte Internet-Adresse:
+     * Dort beweist das HTTPS-Zertifikat, dass es wirklich dieser Host ist. Die Kennung allein ist kein
+     * Beweis – der Server nennt sie jedem.
+     */
+    fun mayMoveSilently(to: String, publicUrl: String?): Boolean = publicUrl != null && to == publicUrl && to.startsWith("https://")
+
     /** http:// zu einer öffentlichen Adresse? */
     fun blocked(url: String?): Boolean {
         if (url == null || !url.startsWith("http://", ignoreCase = true)) return false

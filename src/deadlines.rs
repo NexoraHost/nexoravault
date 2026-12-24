@@ -111,6 +111,11 @@ async fn validate(state: &AppState, b: &mut Body) -> ApiResult<()> {
 pub async fn create(State(state): State<AppState>, user: CurrentUser, Json(mut b): Json<Body>) -> ApiResult<Json<Value>> {
     require_space(&state, &user, &b.space_id, Role::Editor).await?;
     validate(&state, &mut b).await?;
+    // Übersicht, Kalender und Erinnerungen lesen immer alle Fristen
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deadlines WHERE space_id = ?").bind(&b.space_id).fetch_one(&state.db).await?;
+    if count >= 20_000 {
+        return Err(bad("In diesem Bereich gibt es schon 20.000 Fristen – lösche zuerst alte."));
+    }
     let id = new_id();
     sqlx::query("INSERT INTO deadlines (id, space_id, title, kind, due_date, remind_days, document_id, notes, done_at, in_calendar, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)

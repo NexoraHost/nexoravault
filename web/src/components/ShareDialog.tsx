@@ -181,7 +181,7 @@ export function ShareDialog({ open, onClose, documentIds, title }: { open: boole
                 <option value="90">90 Tage</option>
               </Select>
             </Field>
-            <Field label="Passwort (optional)" hint="Mindestens 6 Zeichen">
+            <Field label="Passwort (optional)" hint="Mindestens 10 Zeichen">
               <Input type="text" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="ohne Passwort" />
             </Field>
           </div>
