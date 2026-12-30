@@ -39,6 +39,8 @@ interface Ctx {
   setSpace: (id: string | null) => void
   reloadSpaces: () => Promise<void>
   reloadMe: () => Promise<void>
+  /** Nach geänderten Einstellungen (z. B. E-Mail-Versand), damit alle Seiten es sofort wissen */
+  reloadStatus: () => Promise<void>
   /** Bereich für neue Einträge: der gewählte oder der erste bearbeitbare */
   targetSpace: Space | undefined
   /** Beim Hochladen wird nach dem Bereich gefragt („Alle Bereiche“ gewählt) */
@@ -145,7 +147,7 @@ function KeyReminder() {
   )
 }
 
-function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onLogout: () => void; reloadMe: () => Promise<void> }) {
+function Shell({ me, status, onLogout, reloadMe, reloadStatus }: { me: Me; status: Status; onLogout: () => void; reloadMe: () => Promise<void>; reloadStatus: () => Promise<void> }) {
   const onDocs = useLocation().pathname === '/documents'
   const [spaces, setSpaces] = useState<Space[]>([])
   const [space, setSpaceState] = useState<string | null>(() => {
@@ -266,7 +268,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
     }
   }, [uploadFiles])
 
-  const ctx: Ctx = { me, status, spaces, spacesLoaded: loaded.current, space, setSpace, reloadSpaces, reloadMe, targetSpace, mustPick, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
+  const ctx: Ctx = { me, status, spaces, spacesLoaded: loaded.current, space, setSpace, reloadSpaces, reloadMe, reloadStatus, targetSpace, mustPick, uploadFiles, uploading, revision, bump: () => setRevision((r) => r + 1), keyBackedUp: () => setKeyReminder(false) }
 
   return (
     <AppCtx.Provider value={ctx}>
@@ -730,7 +732,7 @@ function Gate() {
         }}
       />
     )
-  return <Shell me={me} status={status} onLogout={logout} reloadMe={loadMe} />
+  return <Shell me={me} status={status} onLogout={logout} reloadMe={loadMe} reloadStatus={() => api<Status>('/status').then(setStatus).catch(() => {})} />
 }
 
 export default function App() {

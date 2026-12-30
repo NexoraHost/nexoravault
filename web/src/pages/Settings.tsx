@@ -1735,6 +1735,7 @@ function UsersTab() {
 
 function MailTab() {
   const toast = useToast();
+  const { reloadStatus } = useApp();
   const [form, setForm] = useState<{
     host: string;
     port: number;
@@ -1757,6 +1758,7 @@ function MailTab() {
         method: "PUT",
         body: { ...form, password: form.password || null },
       });
+      await reloadStatus();
       toast.ok("Gespeichert");
     } catch (err) {
       toast.error(err);
@@ -1766,7 +1768,7 @@ function MailTab() {
     <Card className="max-w-2xl">
       <CardHeader
         title="E-Mail-Versand"
-        subtitle="Für Erinnerungen an Fristen. Funktioniert mit jedem Postfach, das SMTP anbietet."
+        subtitle="Für Erinnerungen an Fristen und für Verträge: Einladung, Code und fertiges PDF gehen dann von allein raus. Funktioniert mit jedem Postfach, das SMTP anbietet."
       />
       <form onSubmit={save} className="space-y-4 px-5 py-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_110px_150px]">

@@ -60,7 +60,7 @@ const PAGE = 50
 
 /** Eigener Bereich des Zusatzmoduls: verschicken, verfolgen, herunterladen */
 export default function Signatures() {
-  const { status, space, spaces, uploadFiles } = useApp()
+  const { me, status, space, spaces, uploadFiles } = useApp()
   const nav = useNavigate()
   const feats = useFeatures()
   const toast = useToast()
@@ -173,9 +173,16 @@ export default function Signatures() {
         </p>
       )}
       {!status.mail && (
-        <p className="mb-4 rounded-xl border border-line bg-surface px-4 py-3 text-sm text-muted">
-          Ohne E-Mail-Versand kopierst du Link und Zugangscode selbst. Mit eingerichtetem Versand (Einstellungen → E-Mail-Versand) gehen Einladung, Code und fertiger Vertrag von allein raus.
-        </p>
+        <div className="mb-4 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-sm">
+          <strong>Unterschriebene Verträge gehen noch nicht von allein raus.</strong> Es ist kein E-Mail-Versand eingerichtet. Bis dahin verschickst du Link, Zugangscode und fertiges PDF selbst. Danach bekommt jeder sein Exemplar automatisch, sobald alle unterschrieben haben.
+          {me.is_admin ? (
+            <Link to="/settings?tab=mail" className="mt-2 block font-medium text-accent">
+              E-Mail-Versand einrichten →
+            </Link>
+          ) : (
+            <span className="mt-2 block text-muted">Einrichten kann das nur ein Administrator.</span>
+          )}
+        </div>
       )}
       {all > 0 && (
         <div className="mb-4 space-y-3">
@@ -232,6 +239,7 @@ export default function Signatures() {
                       s={s}
                       onResend={() => act(() => api(`/signatures/${r.id}/signers/${s.id}/resend`, { method: 'POST' }), s.email && status.mail ? 'Einladung noch einmal verschickt' : 'Neuer Zugangscode vergeben')}
                       mail={!!status.mail}
+                      unsent={r.status === 'done' && !status.mail && !s.copy_sent_at}
                     />
                   ))}
                   {r.status === 'open' && <p className="text-xs text-muted">Gültig bis {fmtDateTime(r.expires_at)}</p>}
@@ -300,7 +308,7 @@ export default function Signatures() {
   )
 }
 
-function Person({ s, onResend, mail }: { s: Signer; onResend: () => void; mail: boolean }) {
+function Person({ s, onResend, mail, unsent }: { s: Signer; onResend: () => void; mail: boolean; unsent: boolean }) {
   const toast = useToast()
   const [base, setBase] = useState(location.origin)
   useEffect(() => {
@@ -325,6 +333,7 @@ function Person({ s, onResend, mail }: { s: Signer; onResend: () => void; mail: 
           <Badge tone={s.viewed_at ? 'accent' : 'neutral'}>{s.viewed_at ? `angesehen ${fmtDateTime(s.viewed_at)}` : 'noch nicht geöffnet'}</Badge>
         )}
         {s.code_renewed && s.access_code && <Badge tone="warn">Neuer Zugangscode – bitte weitergeben</Badge>}
+        {unsent && <Badge tone="warn">PDF nicht automatisch verschickt</Badge>}
         {s.copy_sent_at && <span className="text-xs text-muted">PDF verschickt {fmtDateTime(s.copy_sent_at)}</span>}
         {s.locked && <Badge tone="bad">gesperrt – zu oft falscher Code</Badge>}
       </div>
