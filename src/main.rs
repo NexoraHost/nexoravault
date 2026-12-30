@@ -469,6 +469,7 @@ fn router(state: AppState) -> Router {
         .route("/signatures/{id}/cancel", post(sign::cancel))
         .route("/signatures/{id}/file", get(sign::signed_file))
         .route("/signatures/{id}/signers/{signer}/resend", post(sign::resend))
+        .route("/signatures/{id}/signers/{signer}/copy", post(sign::resend_copy))
         .route("/sign-templates", get(signtpl::list).post(signtpl::create))
         .route("/sign-templates/pdf", post(signtpl::upload).layer(DefaultBodyLimit::max(sign::MAX_PDF + 64 * 1024)))
         .route("/sign-templates/preview", post(signtpl::preview))

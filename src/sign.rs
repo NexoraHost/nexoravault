@@ -238,6 +238,8 @@ struct Quota {
 }
 const INVITES: Quota = Quota { kind: "invite", hour: 20, day: 60, address: 60, address_all: 200 };
 const CODES: Quota = Quota { kind: "code", hour: 100, day: 300, address: 24, address_all: 60 };
+/// Fertiges Dokument auf Knopfdruck noch einmal schicken
+const COPIES: Quota = Quota { kind: "copy", hour: 30, day: 100, address: 10, address_all: 40 };
 const NOTICES: Quota = Quota { kind: "notice", hour: 40, day: 120, address: 120, address_all: 240 };
 
 /// Plätze für diese E-Mails belegen – vor dem Versand und in einem Schritt, damit gleichzeitige
@@ -606,6 +608,8 @@ fn passage<'a>(text: &'a str, terms: &[String]) -> Option<&'a str> {
 
 async fn view(state: &AppState, r: Request) -> ApiResult<Value> {
     let (open, reachable) = (r.state() == "open", usable(&r).is_ok());
+    // Wann ging das fertige Dokument zuletzt an wen?
+    let copies: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>("SELECT signer_id, MAX(at) FROM sign_events WHERE request_id = ? AND kind = 'copy_sent' AND signer_id IS NOT NULL GROUP BY signer_id").bind(&r.id).fetch_all(&state.db).await?.into_iter().collect();
     let people: Vec<Value> = signers(state, &r.id)
         .await?
         .into_iter()
@@ -615,7 +619,7 @@ async fn view(state: &AppState, r: Request) -> ApiResult<Value> {
             json!({
                 "id": s.id, "name": s.name, "email": s.email, "verify": s.verify, "status": s.status, "viewed_at": s.viewed_at, "signed_at": s.signed_at,
                 "signed_name": s.signed_name, "decline_reason": s.decline_reason,
-                "code_renewed": s.code_renewed,
+                "code_renewed": s.code_renewed, "copy_sent_at": copies.get(&s.id),
                 "locked": s.verify == "code" && s.fails >= ACCESS_TRIES,
                 "token": if show { state.vault.decrypt_str(&s.token_enc).ok() } else { None },
                 "access_code": if show && !s.access_code.is_empty() { state.vault.decrypt_str(&s.access_code).ok() } else { None },
@@ -673,6 +677,42 @@ pub async fn resend(State(state): State<AppState>, user: CurrentUser, Path((id, 
             return Err(bad(e));
         }
     }
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Fertig unterschriebenes Dokument (noch einmal) an eine der Personen schicken – nur an die Adresse,
+/// die beim Verschicken eingetragen wurde.
+pub async fn resend_copy(State(state): State<AppState>, user: CurrentUser, Path((id, signer_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    require_on(&state).await?;
+    let r = mine(&state, &user, &id, Role::Editor).await?;
+    let s = signer(&state, &signer_id).await?;
+    if s.request_id != r.id {
+        return Err(ApiError::NotFound);
+    }
+    if r.status != "done" {
+        return Err(bad("Das geht erst, wenn alle unterschrieben haben"));
+    }
+    if s.email.is_empty() {
+        return Err(bad(format!("Für {} ist keine E-Mail-Adresse eingetragen. Lade das PDF herunter und schick es selbst.", s.name)));
+    }
+    if !crate::mail::configured(&state).await {
+        return Err(bad("Es ist noch kein E-Mail-Versand eingerichtet (Einstellungen → E-Mail-Versand). Lade das PDF bis dahin herunter und schick es selbst."));
+    }
+    // Jeder Versand hält das ganze PDF im Speicher
+    let _slot = limit::gate(format!("copy:{}", user.id), 1).await?;
+    let place = reserve(&state, &COPIES, &user.id, &[&s.email]).await?.ok_or_else(|| bad("Dieses Dokument wurde gerade schon sehr oft verschickt – bitte später noch einmal versuchen"))?.pop();
+    let sent = match file_data(&state, &r.id, "signed").await {
+        Ok(pdf) => send_copy(&state, &r, &s, pdf).await.map_err(|e| bad(format!("Die E-Mail an {} ging nicht raus: {}", s.email, crate::mail::smtp_plain(&e)))),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = sent {
+        release(&state, place).await;
+        return Err(e);
+    }
+    // Ein noch ausstehender automatischer Versand hat sich damit erledigt
+    sqlx::query("UPDATE sign_signers SET copy_due = '' WHERE id = ?").bind(&s.id).execute(&state.db).await?;
+    event(&state, &r.id, Some(&s.id), "copy_sent", "", &s.email).await?;
+    crate::audit::log(&state.db, Some(&user.id), Some(&r.space_id), "sign.copy", &r.id, &s.email).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1167,6 +1207,7 @@ fn event_text(kind: &str) -> &'static str {
         "declined" => "Abgelehnt",
         "cancelled" => "Vom Absender zurückgezogen",
         "completed" => "Fertiges Dokument versiegelt",
+        "copy_sent" => "Exemplar per E-Mail verschickt",
         "copy_failed" => "Exemplar konnte nicht zugestellt werden",
         "downloaded" => "Fertiges Dokument heruntergeladen",
         _ => "Ereignis",
@@ -1266,6 +1307,12 @@ async fn deliver_copies(state: &AppState, only: Option<&str>) {
     }
 }
 
+/// Das fertige Dokument als Anhang an eine Person schicken
+async fn send_copy(state: &AppState, r: &Request, s: &Signer, pdf: Vec<u8>) -> anyhow::Result<()> {
+    let body = format!("Guten Tag {},\n\nalle haben „{}“ unterschrieben. Anbei dein Exemplar mit allen Unterschriften und dem Ablaufprotokoll.\n\nBitte bewahre die Datei auf. Sie ist digital versiegelt: Nachträgliche Änderungen lassen sich erkennen.", s.name, r.title);
+    crate::mail::send_with_attachment(state, &s.email, &format!("Unterschrieben: {}", r.title), body, &signed_name(r).1, "application/pdf", pdf).await
+}
+
 async fn deliver_copy(state: &AppState, id: &str, request_id: &str, was: &str, file: &mut Option<(Request, Vec<u8>)>) -> ApiResult<bool> {
     let tries: Option<i64> = sqlx::query_scalar("UPDATE sign_signers SET copy_tries = copy_tries + 1, copy_due = ? WHERE id = ? AND copy_due = ? RETURNING copy_tries").bind(stamp(chrono::Utc::now() + chrono::Duration::minutes(COPY_RETRY[0]))).bind(id).bind(was).fetch_optional(&state.db).await?;
     let Some(tries) = tries else { return Ok(true) };
@@ -1274,10 +1321,12 @@ async fn deliver_copy(state: &AppState, id: &str, request_id: &str, was: &str, f
     }
     let Some((r, pdf)) = file.as_ref() else { return Ok(true) };
     let s = signer(state, id).await?;
-    let body = format!("Guten Tag {},\n\nalle haben „{}“ unterschrieben. Anbei dein Exemplar mit allen Unterschriften und dem Ablaufprotokoll.\n\nBitte bewahre die Datei auf. Sie ist digital versiegelt: Nachträgliche Änderungen lassen sich erkennen.", s.name, r.title);
-    let sent = crate::mail::send_with_attachment(state, &s.email, &format!("Unterschrieben: {}", r.title), body, &signed_name(r).1, "application/pdf", pdf.clone()).await;
-    let Err(e) = sent else {
+    let Err(e) = send_copy(state, r, &s, pdf.clone()).await else {
         sqlx::query("UPDATE sign_signers SET copy_due = '' WHERE id = ?").bind(id).execute(&state.db).await?;
+        // Schon verschickt: Klappt nur der Eintrag nicht, darf das keinen zweiten Versand auslösen
+        if let Err(e) = event(state, request_id, Some(id), "copy_sent", "", &s.email).await {
+            tracing::warn!("Protokolleintrag zum Exemplar für {id}: {e}");
+        }
         return Ok(true);
     };
     tracing::warn!("Exemplar an {} (Versuch {tries}): {e:#}", s.email);
@@ -1765,12 +1814,35 @@ mod tests {
             assert!(mail_parser::MimeHeaders::attachment_name(p.attachment(0).unwrap()).is_some() && p.attachment(0).unwrap().contents().starts_with(b"%PDF"));
         }
         assert_eq!(t.count(due).await, 0);
+        // Auf Knopfdruck noch einmal: nur mit Bearbeitungsrecht, an die eingetragene Adresse, mit Protokoll
+        let person = t.call(&a, "GET", &format!("/signatures/{id}"), None).await.1["signers"][1].clone();
+        assert!(person["copy_sent_at"].is_string());
+        let again = format!("/signatures/{id}/signers/{}/copy", person["id"].as_str().unwrap());
+        let (_, b, _) = t.user("bob").await;
+        assert!(!t.call(&b, "POST", &again, None).await.0);
+        assert_eq!(mails.lock().await.len(), 2);
+        let (ok, r) = t.call(&a, "POST", &again, None).await;
+        assert!(ok, "{r}");
+        let last = mails.lock().await.last().unwrap().clone();
+        assert!(last.0.contains("zwei@example.org"), "{}", last.0);
+        assert!(mail_parser::MessageParser::default().parse(last.1.as_bytes()).unwrap().attachment(0).unwrap().contents().starts_with(b"%PDF"));
+        assert_eq!(protocol(&t.state, &id).await.unwrap().iter().filter(|e| e.contains("Exemplar per E-Mail verschickt") && e.contains("zwei@example.org")).count(), 2);
+        // Mailserver weg: klare Meldung, kein falscher Eintrag, Platz wieder frei
+        t.smtp(1).await;
+        assert!(!t.call(&a, "POST", &again, None).await.0);
+        assert_eq!(t.count("SELECT COUNT(*) FROM sign_events WHERE kind = 'copy_sent'").await, 3);
+        assert_eq!(t.count("SELECT COUNT(*) FROM sign_mails WHERE kind = 'copy'").await, 1);
         // Endgültig unzustellbar: nach dem letzten Versuch ist Schluss, und es steht im Protokoll
         t.smtp(1).await;
         t.exec(&format!("UPDATE sign_signers SET copy_due = '2000-01-01T00:00:00Z', copy_tries = {} WHERE position = 0", COPY_RETRY.len())).await;
         deliver_copies(&t.state, None).await;
         assert_eq!(t.count(due).await, 0);
         assert!(protocol(&t.state, &id).await.unwrap().iter().any(|e| e.contains("nicht zugestellt")));
+        // Noch nicht fertig unterschrieben: geht nicht
+        let half = t.send(&a, &doc, json!([{"name": "Kunde", "email": "kunde@example.org", "verify": "code"}])).await;
+        let p = t.call(&a, "GET", &format!("/signatures/{half}"), None).await.1["signers"][0]["id"].as_str().unwrap().to_string();
+        assert!(!t.call(&a, "POST", &format!("/signatures/{half}/signers/{p}/copy"), None).await.0);
+        assert!(!t.call(&a, "POST", &format!("/signatures/{id}/signers/{p}/copy"), None).await.0);
         assert!(t.call(&a, "DELETE", &format!("/signatures/{id}"), None).await.0);
     }
 

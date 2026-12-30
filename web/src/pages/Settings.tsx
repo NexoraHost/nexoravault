@@ -818,6 +818,7 @@ const ACTIONS: Record<string, string> = {
   "contract.delete": "Vertrag gelöscht",
   "sign.create": "Vertrag zum Unterschreiben angelegt",
   "sign.invite": "Einladung zum Unterschreiben verschickt",
+  "sign.copy": "Unterschriebenes Dokument per E-Mail verschickt",
   "sign.signed": "unterschrieben",
   "sign.done": "Vertrag fertig unterschrieben",
   "sign.cancel": "Unterschrift zurückgezogen",

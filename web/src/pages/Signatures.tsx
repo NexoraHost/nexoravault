@@ -1,7 +1,7 @@
 import { copyText } from '../clipboard'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router'
-import { Ban, ChevronDown, Copy, Download, FileSignature, FileText, Files, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
+import { Ban, ChevronDown, Copy, Download, FileSignature, FileText, Files, RefreshCw, Search, Send, Trash2, Upload } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app'
 import ContractTabs from '../components/ContractTabs'
@@ -28,6 +28,8 @@ type Signer = {
   access_code: string | null
   /** Der Server musste den Code erneuern – die Person kennt ihn noch nicht */
   code_renewed: boolean
+  /** Wann das fertige Dokument zuletzt per E-Mail an die Person ging */
+  copy_sent_at: string | null
 }
 type Req = {
   id: string
@@ -107,6 +109,34 @@ export default function Signatures() {
       toast.error(e)
     }
     load()
+  }
+  /** Fertiges Dokument an alle Beteiligten schicken; ohne Mailserver über das Teilen-Menü des Handys */
+  const [sending, setSending] = useState('')
+  const sendCopies = async (r: Req) => {
+    const to = r.signers.filter((s) => s.email)
+    setSending(r.id)
+    try {
+      if (!status.mail || !to.length) return await sharePdf(r)
+      if (!confirmAction(`Unterschriebenes PDF „${r.title}“ per E-Mail schicken an:\n\n${to.map((s) => `${s.name} (${s.email})`).join('\n')}`)) return
+      for (const s of to) await api(`/signatures/${r.id}/signers/${s.id}/copy`, { method: 'POST' })
+      toast.ok(to.length === 1 ? `Verschickt an ${to[0].email}` : `An ${to.length} Personen verschickt`)
+    } catch (e) {
+      toast.error(e)
+    } finally {
+      setSending('')
+      load()
+    }
+  }
+  const sharePdf = async (r: Req) => {
+    const why = status.mail ? 'Bei dieser Person ist keine E-Mail-Adresse eingetragen.' : 'Es ist noch kein E-Mail-Versand eingerichtet (Einstellungen → E-Mail-Versand).'
+    const manual = `${why} Lade das PDF herunter und schick es selbst.`
+    if (!navigator.canShare) return toast.error(manual)
+    const res = await fetch(`/api/signatures/${r.id}/file`)
+    if (!res.ok) return toast.error('Das PDF ließ sich nicht laden. Bitte versuche es noch einmal.')
+    const pdf = new File([await res.blob()], `${r.title.replace(/[\\/:*?"<>|]/g, '-').slice(0, 120)} – unterschrieben.pdf`, { type: 'application/pdf' })
+    if (!navigator.canShare({ files: [pdf] })) return toast.error(manual)
+    // Abgebrochen ist kein Fehler; alles andere (z. B. vom Browser verboten) sagt, wie es anders geht
+    await navigator.share({ files: [pdf], title: r.title }).catch((e: Error) => e.name !== 'AbortError' && toast.error(manual))
   }
   const pick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0]
@@ -211,6 +241,11 @@ export default function Signatures() {
                         <Download className="size-4" /> Unterschriebenes PDF
                       </a>
                     )}
+                    {r.status === 'done' && (
+                      <Button variant="secondary" loading={sending === r.id} icon={<Send className="size-4" />} onClick={() => sendCopies(r)}>
+                        {r.signers.some((s) => s.copy_sent_at) ? 'Erneut senden' : 'PDF senden'}
+                      </Button>
+                    )}
                     {(r.result_document_id || r.document_id) && (
                       <Link to={`/documents/${r.result_document_id || r.document_id}`} className="inline-flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-2 text-sm font-medium">
                         <FileText className="size-4" /> Dokument öffnen
@@ -231,7 +266,7 @@ export default function Signatures() {
                       </Button>
                     )}
                   </div>
-                  <Events id={r.id} rev={signed + r.status} />
+                  <Events id={r.id} rev={signed + r.status + r.signers.map((s) => s.copy_sent_at).join()} />
                 </div>
               )}
             </div>
@@ -290,6 +325,7 @@ function Person({ s, onResend, mail }: { s: Signer; onResend: () => void; mail: 
           <Badge tone={s.viewed_at ? 'accent' : 'neutral'}>{s.viewed_at ? `angesehen ${fmtDateTime(s.viewed_at)}` : 'noch nicht geöffnet'}</Badge>
         )}
         {s.code_renewed && s.access_code && <Badge tone="warn">Neuer Zugangscode – bitte weitergeben</Badge>}
+        {s.copy_sent_at && <span className="text-xs text-muted">PDF verschickt {fmtDateTime(s.copy_sent_at)}</span>}
         {s.locked && <Badge tone="bad">gesperrt – zu oft falscher Code</Badge>}
       </div>
       {s.decline_reason && <p className="mt-1 text-muted">Begründung: {s.decline_reason}</p>}
