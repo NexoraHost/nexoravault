@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { ShieldCheck } from 'lucide-react'
+import { Copy, ShieldCheck, Smartphone } from 'lucide-react'
 import { api } from '../api'
 import { useApp } from '../app'
+import { copyText } from '../clipboard'
 import { Badge, Button, Card, CardHeader, Field, Input, useToast } from '../ui'
 
 /** Mein Konto: Zwei-Faktor-Anmeldung ein- und ausschalten */
@@ -11,7 +12,7 @@ export default function TwoFactorCard() {
   const [step, setStep] = useState<'idle' | 'password' | 'scan' | 'codes' | 'off'>('idle')
   const [password, setPassword] = useState('')
   const [code, setCode] = useState('')
-  const [setup, setSetup] = useState<{ secret: string; svg: string } | null>(null)
+  const [setup, setSetup] = useState<{ secret: string; svg: string; uri: string } | null>(null)
   const [codes, setCodes] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const run = (f: () => Promise<void>) => async (e: React.FormEvent) => {
@@ -51,7 +52,7 @@ export default function TwoFactorCard() {
   )
   const codeField = (label: string) => (
     <Field label={label}>
-      <Input value={code} onChange={(e) => setCode(e.target.value)} autoComplete="one-time-code" required autoFocus={step === 'scan'} className="font-mono tracking-wider" />
+      <Input value={code} onChange={(e) => setCode(e.target.value)} autoComplete="one-time-code" required className="font-mono tracking-wider" />
     </Field>
   )
   const passwordField = (
@@ -86,11 +87,25 @@ export default function TwoFactorCard() {
         )}
         {step === 'scan' && setup && (
           <form onSubmit={enable} className="space-y-3">
-            <p>Scanne den Code mit einer Authenticator-App (z. B. Aegis, Google oder Microsoft Authenticator).</p>
-            <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(setup.svg)}`} alt="QR-Code für die Authenticator-App" className="size-48 rounded-lg bg-white p-2" />
-            <p className="text-xs text-muted">
-              Am selben Gerät? Diesen Schlüssel eintippen: <span className="font-mono break-all text-fg select-all">{setup.secret}</span>
+            <p>
+              Du brauchst eine Authenticator-App auf dem Handy, z. B. Aegis, Google oder Microsoft Authenticator. NexoraVault bringt keine eigene mit. Scanne damit diesen Code:
             </p>
+            <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(setup.svg)}`} alt="QR-Code für die Authenticator-App" className="size-48 rounded-lg bg-white p-2" />
+            <div className="space-y-2 rounded-lg border border-line p-3">
+              <p className="font-medium">Authenticator-App auf diesem Gerät?</p>
+              <div className="flex flex-wrap gap-2">
+                {/* Nur am Handy: Am PC gibt es dafür meist kein Programm, der Klick täte nichts */}
+                <a href={setup.uri} className="hidden min-h-10 items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 font-medium text-on-accent [@media(pointer:coarse)]:inline-flex">
+                  <Smartphone className="size-4" /> In Authenticator-App öffnen
+                </a>
+                <Button type="button" variant="secondary" icon={<Copy className="size-4" />} onClick={() => copyText(setup.secret).then(() => toast.ok('Schlüssel kopiert')).catch(toast.error)}>
+                  Schlüssel kopieren
+                </Button>
+              </div>
+              <p className="text-xs text-muted">
+                Öffnet sich nichts? Kopiere den Schlüssel und füge ihn in der App über „+“ → „Schlüssel eingeben“ (zeitbasiert) ein: <span className="font-mono break-all text-fg select-all">{setup.secret}</span>
+              </p>
+            </div>
             {codeField('6-stelliger Code aus der App')}
             <div className="flex gap-2">
               <Button type="submit" loading={busy}>

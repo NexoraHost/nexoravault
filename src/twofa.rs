@@ -213,7 +213,7 @@ pub async fn start(State(state): State<AppState>, user: CurrentUser, Json(b): Js
     let svg = qrcode::QrCode::with_error_correction_level(uri.as_bytes(), qrcode::EcLevel::M)
         .map(|c| c.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).quiet_zone(true).build())
         .map_err(|_| bad("QR-Code ließ sich nicht erzeugen"))?;
-    Ok(Json(json!({"secret": text, "svg": svg})))
+    Ok(Json(json!({"secret": text, "svg": svg, "uri": uri})))
 }
 
 #[derive(Deserialize)]

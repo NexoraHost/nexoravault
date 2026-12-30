@@ -525,6 +525,8 @@ async fn zwei_faktor_anmeldung() {
     assert_eq!(t.call(&c, "POST", "/me/2fa/start", Some(json!({"password": "falsch"})), &[]).await.0, StatusCode::BAD_REQUEST);
     let (s, _, r) = t.call(&c, "POST", "/me/2fa/start", Some(json!({"password": pw})), &[]).await;
     assert_eq!(s, StatusCode::OK, "{r}");
+    // Link für die Authenticator-App am selben Handy: gleicher Schlüssel wie im Text
+    assert_eq!(r["uri"], json!(format!("otpauth://totp/NexoraVault:alice?secret={}&issuer=NexoraVault", r["secret"].as_str().unwrap())));
     // Noch nicht bestätigt: Anmeldung geht weiter ohne Code
     assert_eq!(login(String::new()).await.2["ok"], json!(true));
     let code = crate::twofa::current_code(&t.state, &id, 0).await;
