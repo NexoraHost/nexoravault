@@ -1,24 +1,25 @@
-import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, Fragment, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
 import { Tags, ArrowUpCircle, CalendarClock, Camera, FileText, FolderLock, KeyRound, LayoutDashboard, Layers, ListFilter, LogOut, Settings as SettingsIcon, Upload as UploadIcon, Handshake, Share2, LockOpen } from 'lucide-react'
 import { api, ApiError, loadViews, onViewsChanged, setUnauthorizedHandler, spaceLabel, upload, type Me, type SavedView, type Space, type SpaceMeta, type Status } from './api'
 import { Button, cx, Loading, Modal, Select, ToastProvider, useToast } from './ui'
 import Login from './pages/Login'
-const Overview = lazy(() => import('./pages/Overview'))
-const Documents = lazy(() => import('./pages/Documents'))
-const DocumentView = lazy(() => import('./pages/DocumentView'))
-const Contracts = lazy(() => import('./pages/Contracts'))
-const ContractEdit = lazy(() => import('./pages/ContractEdit'))
-const Deadlines = lazy(() => import('./pages/Deadlines'))
-const Settings = lazy(() => import('./pages/Settings'))
-const Scan = lazy(() => import('./pages/Scan'))
-const Manage = lazy(() => import('./pages/Manage'))
-const Trash = lazy(() => import('./pages/Trash'))
-const Shares = lazy(() => import('./pages/Shares'))
-const Signatures = lazy(() => import('./pages/Signatures'))
-const Templates = lazy(() => import('./pages/Templates'))
-const TemplateEdit = lazy(() => import('./pages/Templates').then((m) => ({ default: m.TemplateEdit })))
-const Sign = lazy(() => import('./pages/Sign'))
+import { lazyPage, PageError } from './lazyPage'
+const Overview = lazyPage(() => import('./pages/Overview'))
+const Documents = lazyPage(() => import('./pages/Documents'))
+const DocumentView = lazyPage(() => import('./pages/DocumentView'))
+const Contracts = lazyPage(() => import('./pages/Contracts'))
+const ContractEdit = lazyPage(() => import('./pages/ContractEdit'))
+const Deadlines = lazyPage(() => import('./pages/Deadlines'))
+const Settings = lazyPage(() => import('./pages/Settings'))
+const Scan = lazyPage(() => import('./pages/Scan'))
+const Manage = lazyPage(() => import('./pages/Manage'))
+const Trash = lazyPage(() => import('./pages/Trash'))
+const Shares = lazyPage(() => import('./pages/Shares'))
+const Signatures = lazyPage(() => import('./pages/Signatures'))
+const Templates = lazyPage(() => import('./pages/Templates'))
+const TemplateEdit = lazyPage(() => import('./pages/Templates').then((m) => ({ default: m.TemplateEdit })))
+const Sign = lazyPage(() => import('./pages/Sign'))
 import { loadUpdate } from './components/UpdateCard'
 import { CONTRACT_PAGES } from './components/ContractTabs'
 import GlobalSearch from './components/GlobalSearch'
@@ -286,6 +287,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <SpacePicker className="mb-4" />
             </div>
             {/* Seiten werden erst beim Öffnen geladen – der Start bleibt klein */}
+            <PageError>
             <Suspense fallback={<Loading />}>
             <Routes>
               <Route path="/" element={<Overview />} />
@@ -308,6 +310,7 @@ function Shell({ me, status, onLogout, reloadMe }: { me: Me; status: Status; onL
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
             </Suspense>
+            </PageError>
           </div>
         </main>
         <BottomNav />

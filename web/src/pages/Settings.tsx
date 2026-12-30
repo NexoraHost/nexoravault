@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import {
-  ArrowRight,
+  ArrowLeft, ArrowRight,
   FileText,
   X,
   Info,
@@ -124,6 +124,19 @@ const GROUPS: { title: string; admin?: boolean; tabs: { id: TabId; label: string
   },
 ];
 
+function MenuRow({ to, icon, label, hint }: { to: string; icon: React.ReactNode; label: string; hint?: string }) {
+  return (
+    <Link to={to} className="flex min-h-12 items-center gap-3 px-4 py-3 text-sm hover:bg-surface-2/50">
+      <span className="shrink-0 text-accent">{icon}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block font-medium">{label}</span>
+        {hint && <span className="block text-xs text-muted">{hint}</span>}
+      </span>
+      <ArrowRight className="size-4 shrink-0 text-muted" />
+    </Link>
+  );
+}
+
 export default function Settings() {
   const { me } = useApp();
   const [params, setParams] = useSearchParams();
@@ -131,37 +144,39 @@ export default function Settings() {
   const all = groups.flatMap((g) => g.tabs);
   const wanted = (params.get("tab") ?? "account") as TabId;
   const tab = all.some((t) => t.id === wanted) ? wanted : "account";
+  const chosen = params.get("tab") === tab;
   const current = all.find((t) => t.id === tab)!;
   const go = (id: string) => setParams({ tab: id }, { replace: true });
   return (
     <>
       <PageHeader title="Einstellungen" />
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[230px_minmax(0,1fr)]">
-        {/* Handy/Tablet: Auswahlliste statt endloser Reiterleiste */}
-        <div className="space-y-3 lg:hidden">
-          <Link
-            to="/manage"
-            className="flex items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm md:hidden"
-          >
-            <Tags className="size-5 shrink-0 text-accent" />
-            <span className="min-w-0 flex-1">
-              <span className="block font-medium">Verwalten</span>
-              <span className="block text-xs text-muted">Tags, Absender und Dokumentarten</span>
-            </span>
-            <ArrowRight className="size-4 shrink-0 text-muted" />
+        {/* Handy/Tablet: erst die Übersicht aller Punkte, dann der gewählte */}
+        {chosen ? (
+          <Link to="/settings" className="flex items-center gap-2 text-sm font-medium text-accent lg:hidden">
+            <ArrowLeft className="size-4" /> Alle Einstellungen
           </Link>
-          <Select value={tab} onChange={(e) => go(e.target.value)} aria-label="Bereich der Einstellungen">
+        ) : (
+          <nav className="space-y-5 lg:hidden" aria-label="Einstellungen">
             {groups.map((g) => (
-              <optgroup key={g.title} label={g.title}>
-                {g.tabs.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.label}
-                  </option>
-                ))}
-              </optgroup>
+              <div key={g.title}>
+                <p className="mb-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-muted">{g.title}</p>
+                <Card className="divide-y divide-line overflow-hidden">
+                  {g.tabs.map((t) => (
+                    <MenuRow key={t.id} to={`/settings?tab=${t.id}`} icon={t.icon} label={t.label} />
+                  ))}
+                </Card>
+              </div>
             ))}
-          </Select>
-        </div>
+            <div className="md:hidden">
+              <p className="mb-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-muted">Ordnung</p>
+              <Card className="overflow-hidden">
+                <MenuRow to="/manage" icon={<Tags className="size-4" />} label="Verwalten" hint="Tags, Absender und Dokumentarten" />
+              </Card>
+            </div>
+            {!me.is_admin && <p className="px-1 text-xs text-muted">E-Mail-Versand, Nutzer und Sicherheit sieht nur ein Administrator.</p>}
+          </nav>
+        )}
         <nav className="hidden lg:block">
           <div className="sticky top-24 space-y-5">
             {groups.map((g) => (
@@ -184,8 +199,8 @@ export default function Settings() {
             ))}
           </div>
         </nav>
-        <div className="min-w-0">
-          <h2 className="mb-4 hidden text-lg font-semibold lg:block">{current.label}</h2>
+        <div className={cx("min-w-0", !chosen && "hidden lg:block")}>
+          <h2 className="mb-4 text-lg font-semibold">{current.label}</h2>
           {tab === "account" && <Account />}
           {tab === "mailimport" && <MailImportTab />}
           {tab === "spaces" && <Spaces />}

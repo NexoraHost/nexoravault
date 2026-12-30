@@ -24,6 +24,10 @@ pub async fn static_handler(req: Request) -> Response {
         let cache = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
         return ([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], Body::from(file.data.into_owned())).into_response();
     }
+    // Alter Tab nach einem Update: klar „gibt es nicht“ statt der Startseite unter falschem Namen
+    if path.starts_with("assets/") {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
     // Single-Page-App: alle anderen Pfade bekommen index.html
     match Assets::get("index.html") {
         Some(index) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], Body::from(index.data.into_owned())).into_response(),
